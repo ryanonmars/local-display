@@ -123,3 +123,63 @@ fn paired_devices_use_the_confirmed_name_or_legacy_local_label() {
     assert_eq!(devices[&legacy_pin].name, "mac");
     assert_eq!(trust.get("pair-a").unwrap().fingerprint(), named_pin);
 }
+
+#[test]
+fn nickname_and_platform_persist_without_changing_the_legacy_pin() {
+    let directory = tempfile::tempdir().unwrap();
+    let identity = Identity::generate().unwrap();
+    let cert = identity.certificate_der();
+    let pin = fingerprint(cert);
+    let trust = TrustStore::new(directory.path().to_owned());
+    trust.add("workspace", cert, pin).unwrap();
+    let original_record = trust.read("workspace").unwrap();
+    assert!(trust.rename_fingerprint(pin, "\n").is_err());
+    assert!(trust.rename_fingerprint([0; 32], "Other Mac").is_err());
+
+    trust.rename_fingerprint(pin, "  Office Mac  ").unwrap();
+    trust.record_platform(pin, DevicePlatform::Mac).unwrap();
+
+    let trust = TrustStore::new(directory.path().to_owned());
+    assert_eq!(trust.fingerprints().unwrap()[&pin].name, "Office Mac");
+    assert_eq!(
+        trust.fingerprints().unwrap()[&pin].platform,
+        Some(DevicePlatform::Mac)
+    );
+    assert_eq!(trust.read("workspace").unwrap(), original_record);
+    assert_eq!(trust.get("workspace").unwrap().fingerprint(), pin);
+}
+
+#[test]
+fn forgetting_an_identity_removes_all_aliases_and_its_nickname() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    let first = Identity::generate().unwrap();
+    let other = Identity::generate().unwrap();
+    let pin = fingerprint(first.certificate_der());
+    let other_pin = fingerprint(other.certificate_der());
+    trust.add("legacy", first.certificate_der(), pin).unwrap();
+    trust
+        .add_record("named", first.certificate_der(), pin, Some("Same Name"))
+        .unwrap();
+    trust
+        .add_record(
+            "other",
+            other.certificate_der(),
+            other_pin,
+            Some("Same Name"),
+        )
+        .unwrap();
+    trust.rename_fingerprint(pin, "Desk monitor").unwrap();
+
+    trust.forget_fingerprint(pin).unwrap();
+
+    assert!(matches!(
+        trust.get("legacy"),
+        Err(PairingError::UnknownPeer)
+    ));
+    assert!(matches!(trust.get("named"), Err(PairingError::UnknownPeer)));
+    assert_eq!(trust.get("other").unwrap().fingerprint(), other_pin);
+    assert!(!trust.fingerprints().unwrap().contains_key(&pin));
+    trust.add("legacy", first.certificate_der(), pin).unwrap();
+    assert_eq!(trust.fingerprints().unwrap()[&pin].name, "legacy");
+}

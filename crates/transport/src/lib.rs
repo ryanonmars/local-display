@@ -4,6 +4,7 @@
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
 pub mod pairing;
+pub mod presence;
 pub mod video;
 
 use quinn::{Connection, Endpoint, TransportConfig, VarInt};
@@ -89,6 +90,7 @@ pub fn fingerprint(certificate_der: &[u8]) -> [u8; 32] {
     Sha256::digest(certificate_der).into()
 }
 
+#[derive(Clone)]
 pub struct TrustedPeer(CertificateDer<'static>);
 
 impl TrustedPeer {
@@ -302,6 +304,8 @@ pub enum TransportError {
     Retry,
     #[error("local endpoint is closed")]
     Closed,
+    #[error("invalid authenticated presence exchange")]
+    PresenceProtocol,
 }
 
 #[cfg(test)]
