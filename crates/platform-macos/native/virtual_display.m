@@ -53,19 +53,21 @@ static bool has_methods(Class cls, const SEL *methods, size_t count) {
     return true;
 }
 
-static bool display_is_online(CGDirectDisplayID display, bool *online) {
+static bool display_is_listed(CGDirectDisplayID display, bool active_list, bool *listed) {
     CGDirectDisplayID ids[64];
-    uint32_t count;
-    CGError error = CGGetOnlineDisplayList(64, ids, &count);
+    uint32_t count = 0;
+    CGError error = active_list ? CGGetActiveDisplayList(64, ids, &count)
+                                : CGGetOnlineDisplayList(64, ids, &count);
     if (error != kCGErrorSuccess || count == 64) {
-        fprintf(stderr, "Could not enumerate online displays (%d).\n", error);
+        fprintf(stderr, "Could not enumerate %s displays (%d).\n",
+                active_list ? "active" : "online", error);
         return false;
     }
 
-    *online = false;
+    *listed = false;
     for (uint32_t i = 0; i < count; i++) {
         if (ids[i] == display) {
-            *online = true;
+            *listed = true;
             break;
         }
     }
@@ -75,11 +77,18 @@ static bool display_is_online(CGDirectDisplayID display, bool *online) {
 static bool wait_for_display(CGDirectDisplayID display, bool expected) {
     for (unsigned attempt = 0; attempt < 100; attempt++) {
         bool online;
-        if (!display_is_online(display, &online)) {
+        if (!display_is_listed(display, false, &online)) {
             return false;
         }
-        if (online == expected && (!expected || CGDisplayIsActive(display))) {
-            return true;
+        if (online == expected) {
+            if (!expected) {
+                return true;
+            }
+            // CGDisplayIsActive can return a nonzero error for an unknown ID.
+            bool active;
+            if (display_is_listed(display, true, &active) && active) {
+                return true;
+            }
         }
         usleep(20 * 1000);
     }
@@ -105,7 +114,8 @@ typedef struct {
 } DisplayVirtualInfo;
 
 static bool is_independent_display(CGDirectDisplayID display) {
-    if (display == CGMainDisplayID() || CGDisplayIsInMirrorSet(display)) {
+    if (display == kCGNullDirectDisplay || display == CGMainDisplayID() ||
+        CGDisplayIsInMirrorSet(display)) {
         return false;
     }
     CGDirectDisplayID ids[64];
@@ -117,17 +127,19 @@ static bool is_independent_display(CGDirectDisplayID display) {
     if (CGRectIsEmpty(bounds)) {
         return false;
     }
+    bool listed = false;
     for (uint32_t index = 0; index < count; index++) {
-        if (ids[index] != display &&
-            !CGRectIsEmpty(CGRectIntersection(bounds, CGDisplayBounds(ids[index])))) {
+        if (ids[index] == display) {
+            listed = true;
+        } else if (!CGRectIsEmpty(CGRectIntersection(bounds, CGDisplayBounds(ids[index])))) {
             return false;
         }
     }
-    return true;
+    return listed;
 }
 
 bool display_virtual_inspect(CGDirectDisplayID display, DisplayVirtualInfo *info) {
-    if (!CGDisplayIsActive(display) || !is_independent_display(display)) {
+    if (!is_independent_display(display)) {
         return false;
     }
     CGRect bounds = CGDisplayBounds(display);
@@ -168,9 +180,8 @@ static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned he
         usleep(20 * 1000);
     }
     CGRect bounds = CGDisplayBounds(display);
-    fprintf(stderr, "Display %u geometry: %ux%u pixels, %gx%g bounds, active=%d.\n",
-            display, info->width, info->height, bounds.size.width, bounds.size.height,
-            CGDisplayIsActive(display));
+    fprintf(stderr, "Display %u geometry: %ux%u pixels, %gx%g bounds.\n",
+            display, info->width, info->height, bounds.size.width, bounds.size.height);
     return false;
 }
 
@@ -249,10 +260,12 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
             fprintf(stderr, "CoreGraphics rejected the mode list for display %u.\n", display_id);
         } else if (!wait_for_display(display_id, true)) {
             bool online = false;
-            bool observed = display_is_online(display_id, &online);
-            fprintf(stderr, "Display %u activation timed out after applying its mode (online=%s, active=%u).\n",
-                    display_id, observed ? (online ? "yes" : "no") : "unknown",
-                    CGDisplayIsActive(display_id));
+            bool active = false;
+            bool has_online_list = display_is_listed(display_id, false, &online);
+            bool has_active_list = display_is_listed(display_id, true, &active);
+            fprintf(stderr, "Display %u activation timed out after applying its mode (online=%s, active=%s).\n",
+                    display_id, has_online_list ? (online ? "yes" : "no") : "unknown",
+                    has_active_list ? (active ? "yes" : "no") : "unknown");
             status = display_virtual_activation_timeout;
         } else {
             if (wait_for_mode(display_id, width, height, refresh_hz, hi_dpi, info)) {
