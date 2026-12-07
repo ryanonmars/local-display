@@ -1,13 +1,23 @@
 # Status
 
+## First physical Mac-to-Windows session
+
+Automatic Wi-Fi discovery and eight-digit interactive pairing worked on the Apple Silicon Mac and Windows 11 PC. The 720p/60 extended desktop was visually confirmed and ran for ten minutes without disconnecting. Windows reported hardware decode and Direct3D presentation at 1080p/60 and 1440p/60 as well. The user described the experience as noticeably glitchy, with visible frame drops and inconsistent responsiveness. [Physical test results](testing/test-results.md#physical-mac-to-windows-wi-fi)
+
+During playback, the Windows receiver averaged 32.7, 32.0, and 20.3 presentations/s at 720p, 1080p, and 1440p respectively. Average decoder turnaround was 138.3, 115.5, and 332.6 ms. The turnaround includes waiting for output. The source of that wait and the gap between decoded and presented frames remain unresolved. The next session starts with stage-by-stage tracing and controlled replay. Smooth 1080p/60 and 1440p/60 reception take priority over Windows hosting, mobile, and additional features. [Investigation procedure](testing/windows-receiver.md#next-performance-investigation)
+
+At shutdown the user stopped the session and confirmed that macOS Displays listed only the usual screens. The Windows video receiver exited, the control window closed normally, and the Windows Local Display processes and their sockets were gone. [Shutdown check](testing/test-results.md#shutdown-check)
+
+The locked MSVC build, Windows capability probe, GPUI smoke, and 960-frame Media Foundation DXVA and Direct3D 11 synthetic run passed during bring-up. The Mac Keychain and Windows DPAPI backends passed native tests on their respective systems. [Native Windows bring-up](testing/test-results.md#native-windows-bring-up)
+
+## macOS baseline and display activation
+
 The second development slice wires a macOS ScreenCaptureKit capture worker, required hardware VideoToolbox H.264 codec, authenticated QUIC media stream and GPUI Metal receiver. The developer commands start extend or mirror, disconnect, and reconnect with bounded retry and native display/codec teardown. Each new mode is negotiated on a new lease. The signed developer bundle at `target/dev/Local Display.app` now opens the native Screen Recording onboarding from Extend or Mirror. On macOS 27.0 arm64 the app visibly displayed the explanation and Allow button. Consent and relaunch succeeded through the built-in setup. The grant survived a rebuild with the same signing identity. The local receiver visibly showed a real AppKit window and an ordinary TextEdit document moved to the virtual display, including scrolled text, window movement and video. The host and receiver used mutual TLS over IPv4 loopback.
 
 - CoreGraphics independently confirmed a separate display and native AppKit window placement on it. See [native test results](testing/test-results.md) for tested sizes, refresh rates, and teardown paths.
 - Live testing covered ten minutes at 720p/60, 160 seconds each at 1080p/60, 1440p/60 and 4K/60, and 80 seconds at 4K/30. Native mirror, fullscreen, host stop, receiver close and forced process termination were also exercised. The 4K/60 video workload averaged 31 receiver scene submissions per second. VideoToolbox encode turnaround was the largest measured stage at that setting. Measurements used a debug build with both endpoints on one Mac.
 - The original receiver close released virtual displays and left AppKit views with Metal layers alive. The native close observer now detaches the AppKit view after window close. The repeated-session regression restored the receiver drawable count to baseline.
 - Host/receiver transport and control tests cover rejected peers, malformed or oversized messages, an independent media stream, a failed connection followed by a retry, and host rejection. A hardware test exercised the new AVCC encode/decode bridge. These are partial pipeline evidence.
-- The desktop apps discovered each other and paired over Wi-Fi after eight-digit code comparison and confirmation on both computers. The shared protocol passed Windows loopback tests. The Mac Keychain and Windows DPAPI backends passed native tests on their respective systems.
-- Native MSVC build, Windows capability probe, GPUI smoke, and a 960-frame Media Foundation DXVA and Direct3D 11 synthetic run passed on Windows 11. The same receiver displayed a real extended Mac desktop over Wi-Fi for a ten-minute 720p/60 session and reported live decoding and presentation after reconnecting at 1080p/60 and 1440p/60. [Mac-to-Windows measurements](testing/test-results.md#physical-mac-to-windows-wi-fi)
 
 The roadmap is wireless-first. Ethernet and other IP-capable interfaces share the QUIC transport. Dedicated direct USB-C is optional.
 
@@ -15,4 +25,4 @@ See [real macOS desktop test](testing/macos-desktop-session.md), [test results](
 
 The macOS teardown check rendered real desktop frames in 25 consecutive 720p sessions. The backing drawable count returned to baseline after the last close. The pinned GPUI stopped-display-link retention remains separate. [Windows handoff](testing/windows-receiver.md)
 
-A 1080p retest before the Windows bring-up hit intermittent CoreGraphics activation timeouts and the Mac subsequently rebooted. The reason for the reboot remains unresolved. Post-restart work tightened display enumeration checks. The later physical Windows sessions successfully negotiated 1080p/60 and 1440p/60. The 25-cycle teardown evidence was collected at 720p before the restart.
+A 1080p retest before the Windows bring-up hit intermittent CoreGraphics activation timeouts. WindowServer recorded the displays while the creating process missed them in its activation check. The Mac subsequently rebooted and the cause remains unknown. Post-restart work tightened display enumeration checks. The later physical Windows sessions negotiated 1080p/60 and 1440p/60. Reliable repeated activation at those modes remains open. The 25-cycle teardown evidence covers 720p. [Mac restart and activation evidence](testing/test-results.md#mac-restart-during-follow-up-mode-checks)
