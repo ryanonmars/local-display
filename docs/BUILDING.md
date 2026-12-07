@@ -62,7 +62,7 @@ open "$PWD/target/dev/Local Display.app"
 
 On the Mac, choose **Connect…** beside a trusted display, select **Extend** or **Mirror**, and choose **Start sharing**. If asked, read the explanation and choose **Allow Screen Recording**. Follow the macOS prompt or use **Open System Settings** to enable Local Display in **Screen & System Audio Recording**. Return to the app and use **Quit & Relaunch** if offered. The app remembers the selected mode and waits for you to resume. The receiver can run without this permission.
 
-To try local streaming, open **Settings → Advanced → Troubleshooting → Show**, then choose **Start test** under **Test on this Mac**. The test uses the saved default display settings. Make sure the signed bundle has Screen Recording access first.
+To try local streaming, open **Settings → Diagnostics**, then choose **Start test** under **Test on this Mac**. The test uses the saved default display settings. Make sure the signed bundle has Screen Recording access first.
 
 The script also supports ad-hoc development signing. macOS may require a new approval when an ad-hoc build changes. The bundled executable is `target/dev/Local Display.app/Contents/MacOS/display-desktop`. See the [real desktop test](testing/macos-desktop-session.md) for verification and measurement.
 

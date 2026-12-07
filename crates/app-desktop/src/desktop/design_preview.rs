@@ -59,6 +59,7 @@ pub(super) enum Session {
 pub(super) struct Preview {
     pub index: usize,
     pub menu: bool,
+    pub toolbar_hidden: bool,
     pub pair: Pair,
     pub session: Option<Session>,
     pub overlay: Option<bool>,
@@ -74,7 +75,7 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     preview.session = None;
     view.dialog = None;
     view.page = Page::Displays;
-    view.picker = None;
+    view.advanced = false;
     view.receive_session = false;
     view.kind = view.config.default_kind;
     view.mode = view.config.default_mode;

@@ -3,7 +3,7 @@ mod preview;
 mod settings;
 
 use super::{
-    Desktop, Dialog, Dismiss, NextControl, Page, Picker, Pin, PreviousControl,
+    Desktop, Dialog, Dismiss, NextControl, Page, Pin, PreviousControl,
     design::{
         self, Button, Palette, button, control, detail, device_icon, heading, icon, on_activate,
         panel, status, title,
@@ -25,9 +25,6 @@ fn mode_label(kind: SessionKind) -> &'static str {
     }
 }
 
-fn resolution(mode: DisplayMode) -> String {
-    format!("{} × {}", mode.width, mode.height)
-}
 fn refresh(mode: DisplayMode) -> String {
     format!("{} Hz", mode.refresh_millihertz / 1000)
 }
@@ -36,7 +33,6 @@ impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.config.appearance, window.appearance());
         let dialog = self.dialog.is_some();
-        let compact = window.viewport_size().height < px(470.);
         let workspace_id = match self.dialog {
             Some(Dialog::Add) => "pairing",
             Some(Dialog::Device(_)) => "device",
@@ -46,6 +42,7 @@ impl Render for Desktop {
             None => match self.page {
                 Page::Displays => "displays",
                 Page::Devices => "my-devices",
+                Page::Settings if self.advanced => "diagnostics",
                 Page::Settings => "settings",
             },
         };
@@ -53,7 +50,7 @@ impl Render for Desktop {
             self.render_dialog(p, cx)
         } else {
             match self.page {
-                Page::Displays => self.displays(p, cx, compact),
+                Page::Displays => self.displays(p, cx),
                 Page::Devices => self.devices(p, cx),
                 Page::Settings => self.settings(p, cx),
             }
@@ -99,13 +96,13 @@ impl Render for Desktop {
             .overflow_y_scroll()
             .child(
                 div()
-                    .max_w(px(790.))
+                    .max_w(px(824.))
                     .mx_auto()
                     .w_full()
                     .min_h_full()
-                    .px(px(28.))
-                    .pt(px(if cfg!(target_os = "macos") { 13. } else { 25. }))
-                    .pb(px(28.))
+                    .px(px(22.))
+                    .pt(px(if cfg!(target_os = "macos") { 14. } else { 20. }))
+                    .pb(px(18.))
                     .child(main),
             );
         div()
@@ -113,7 +110,8 @@ impl Render for Desktop {
             .track_focus(&self.focus)
             .bg(p.background)
             .text_color(p.text)
-            .text_size(px(14.))
+            .text_size(px(13.))
+            .line_height(px(18.))
             .size_full()
             .flex()
             .flex_col()
@@ -124,24 +122,50 @@ impl Render for Desktop {
                 cx.listener(|_: &mut Desktop, _: &PreviousControl, window, _| window.focus_prev()),
             )
             .on_action(cx.listener(|view, _: &super::PreviewResize, window, cx| {
-                if view.preview.is_some() {
-                    let compact = window.viewport_size().width > px(650.);
-                    let bounds = if compact {
-                        gpui::size(px(600.), px(420.))
+                if let Some(preview) = &view.preview {
+                    let compact = window.viewport_size().width
+                        > px((design::WINDOW_WIDTH + design::MIN_WINDOW_WIDTH) / 2.);
+                    let (width, height) = if compact {
+                        (design::MIN_WINDOW_WIDTH, design::MIN_WINDOW_HEIGHT)
                     } else {
-                        gpui::size(px(820.), px(570.))
+                        (design::WINDOW_WIDTH, design::WINDOW_HEIGHT)
                     };
-                    window.resize(bounds);
+                    let toolbar = if preview.toolbar_hidden {
+                        0.
+                    } else {
+                        design::PREVIEW_BAR_HEIGHT
+                    };
+                    window.resize(gpui::size(px(width), px(height + toolbar)));
                     cx.notify();
                 }
             }))
-            .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
-                if view.picker.take().is_some() {
-                    cx.notify();
-                } else if view.preview.as_ref().is_some_and(|preview| preview.menu) {
+            .on_action(
+                cx.listener(|view, _: &super::PreviewToggleToolbar, window, cx| {
                     if let Some(preview) = &mut view.preview {
+                        preview.toolbar_hidden = !preview.toolbar_hidden;
                         preview.menu = false;
+                        let delta = px(design::PREVIEW_BAR_HEIGHT);
+                        let viewport = window.viewport_size();
+                        let height = if preview.toolbar_hidden {
+                            (viewport.height - delta).max(px(design::MIN_WINDOW_HEIGHT))
+                        } else {
+                            viewport.height + delta
+                        };
+                        window.resize(gpui::size(viewport.width, height));
+                        cx.notify();
                     }
+                }),
+            )
+            .on_action(cx.listener(|view, _: &Dismiss, window, cx| {
+                if let Some(preview) = &mut view.preview
+                    && preview.menu
+                {
+                    preview.menu = false;
+                    window.focus(&view.focus);
+                    cx.notify();
+                } else if view.dialog.is_none() && view.page == Page::Settings && view.advanced {
+                    view.advanced = false;
+                    window.focus(&view.focus);
                     cx.notify();
                 } else {
                     view.close_dialog(window, cx);
@@ -151,9 +175,32 @@ impl Render for Desktop {
                 root.child(
                     div()
                         .id("title-drag")
-                        .h(px(34.))
+                        .h(px(30.))
                         .flex_shrink_0()
-                        .bg(p.sidebar)
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(design::SIDEBAR_WIDTH))
+                                .h_full()
+                                .flex_shrink_0()
+                                .bg(p.sidebar)
+                                .border_r_1()
+                                .border_color(p.border),
+                        )
+                        .when(
+                            self.preview
+                                .as_ref()
+                                .is_some_and(|preview| preview.toolbar_hidden),
+                            |bar| {
+                                bar.child(
+                                    detail("Design preview", p)
+                                        .ml_auto()
+                                        .mr_3()
+                                        .text_size(px(11.)),
+                                )
+                            },
+                        )
                         .on_mouse_down(MouseButton::Left, |event, window, _| {
                             if event.click_count == 2 {
                                 window.zoom_window();
@@ -171,6 +218,12 @@ impl Render for Desktop {
                     .child(self.sidebar(p, cx))
                     .child(content),
             )
+            .when_some(
+                self.preview
+                    .as_ref()
+                    .filter(|preview| !preview.toolbar_hidden),
+                |root, preview| root.child(self.preview_controls(p, preview, cx)),
+            )
     }
 }
 
@@ -181,15 +234,20 @@ impl Desktop {
             ("devices-nav", Page::Devices, "devices", "My Devices"),
             ("settings-nav", Page::Settings, "settings", "Settings"),
         ];
-        let mut sidebar = div()
+        let ready = self.preview.is_some()
+            || self
+                .live
+                .as_ref()
+                .is_some_and(|live| live.presence.is_some());
+        div()
             .flex()
             .flex_col()
             .flex_shrink_0()
             .w(px(design::SIDEBAR_WIDTH))
             .h_full()
-            .px(px(12.))
-            .pt(px(8.))
-            .pb(px(14.))
+            .px(px(10.))
+            .pt(px(7.))
+            .pb(px(12.))
             .bg(p.sidebar)
             .border_r_1()
             .border_color(p.border)
@@ -199,21 +257,21 @@ impl Desktop {
                     .items_center()
                     .gap(px(8.))
                     .px_2()
-                    .mb(px(24.))
+                    .mb(px(16.))
                     .child(
                         div()
-                            .size(px(30.))
+                            .size(px(25.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(8.))
+                            .rounded(px(6.))
                             .bg(p.tint)
-                            .child(icon("mark", p.accent, 20.)),
+                            .child(icon("mark", p.accent, 17.)),
                     )
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(14.))
+                            .text_size(px(13.))
                             .child("Local Display"),
                     ),
             )
@@ -229,12 +287,15 @@ impl Desktop {
                     },
                 )
                 .justify_start()
-                .mb(px(4.))
-                .child(icon(glyph, if selected { p.accent } else { p.muted }, 16.))
+                .min_h(px(33.))
+                .px_2()
+                .mb(px(2.))
+                .child(icon(glyph, if selected { p.accent } else { p.muted }, 15.))
                 .child(label);
                 on_activate(el, cx, move |view, window, cx| {
                     view.close_dialog(window, cx);
                     view.page = page;
+                    view.advanced = false;
                     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
                     if page != Page::Settings
                         && let Some(receiver) = view.receiver()
@@ -245,31 +306,15 @@ impl Desktop {
                     cx.notify();
                 })
             }))
-            .child(div().flex_1());
-        if let Some(preview) = &self.preview {
-            sidebar = sidebar.child(self.preview_controls(p, preview, cx));
-        } else {
-            let ready = self
-                .live
-                .as_ref()
-                .is_some_and(|live| live.presence.is_some());
-            sidebar = sidebar.child(
-                div()
-                    .px_2()
-                    .border_t_1()
-                    .border_color(p.border)
-                    .pt_3()
-                    .child(status(
-                        if ready {
-                            "Local discovery"
-                        } else {
-                            "Discovery unavailable"
-                        },
-                        if ready { p.success } else { p.muted },
-                    )),
-            );
-        }
-        sidebar
+            .child(div().flex_1())
+            .child(div().px_2().child(status(
+                if ready {
+                    "Local discovery"
+                } else {
+                    "Discovery unavailable"
+                },
+                if ready { p.success } else { p.muted },
+            )))
     }
 
     fn add_button(&self, p: Palette, cx: &Context<Self>, id: &'static str) -> gpui::Stateful<Div> {
@@ -294,38 +339,34 @@ impl Desktop {
             .flex()
             .justify_between()
             .gap_3()
-            .items_start()
+            .items_center()
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .min_w_0()
-                    .gap_1()
+                    .gap(px(2.))
                     .child(title(name))
                     .child(detail(copy, p)),
             )
             .when(add, |row| {
-                row.child(self.add_button(p, cx, "add-device").mt_1().flex_shrink_0())
+                row.child(self.add_button(p, cx, "add-device").flex_shrink_0())
             })
     }
 
-    fn displays(&self, p: Palette, cx: &Context<Self>, compact: bool) -> Div {
-        let mut body = div()
-            .flex()
-            .flex_col()
-            .gap(px(if compact { 13. } else { 19. }))
-            .child(self.screen_title(
-                p,
-                cx,
-                "Displays",
-                "Extend or mirror your desktop over your local network.",
-                true,
-            ));
+    fn displays(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let mut body = div().flex().flex_col().gap_4().child(self.screen_title(
+            p,
+            cx,
+            "Displays",
+            "Extend or mirror to a trusted device.",
+            true,
+        ));
         #[cfg(target_os = "macos")]
         if let Some(stats) = self.preview.as_ref().and_then(|preview| preview.overlay) {
             return body.child(crate::session::receiver_overlay_preview(stats));
         }
-        body = body.child(self.this_computer(p, compact));
+        body = body.child(self.this_computer(p));
         if let Some(session) = self.preview.as_ref().and_then(|preview| preview.session) {
             body = body.child(self.preview_session(session, p, cx));
         }
@@ -348,85 +389,71 @@ impl Desktop {
             .gap_2()
             .child(heading("Available displays"));
         let section = if online.is_empty() {
-            section.child(
-                panel(p).p_0().child(
-                    design::empty(
-                        "devices",
-                        "No displays available",
-                        "Your trusted devices will appear here when they’re ready.",
-                        p,
-                    )
-                    .when(compact, |state| state.min_h(px(130.)).py_3()),
-                ),
-            )
+            section.child(design::empty(
+                "devices",
+                "No displays available",
+                "Your trusted devices will appear here when they’re ready.",
+                p,
+            ))
         } else {
-            section.child(
-                div()
-                    .rounded(px(design::PANEL_RADIUS))
-                    .border_1()
-                    .border_color(p.border)
-                    .bg(p.surface)
-                    .children(online.into_iter().enumerate().map(|(i, (pin, device))| {
-                        let pin = *pin;
-                        let mut row = self.device_row(
-                            &device.name,
-                            known_platform(device)
-                                .or_else(|| self.available.get(&pin).map(|a| a.os)),
-                            "Local network",
-                            p,
-                        );
-                        if i > 0 {
-                            row = row.border_t_1().border_color(p.border);
-                        }
-                        row.child(button(
-                            gpui::SharedString::from(format!("connect-{}", device.label)),
-                            "Connect…",
-                            p,
-                            Button::Primary,
-                            cx,
-                            move |view, _, cx| {
-                                view.kind = view.config.default_kind;
-                                view.mode = view.config.default_mode;
-                                view.receive_session = cfg!(windows)
-                                    || view.available.get(&pin).is_some_and(|device| {
-                                        !device.can_receive && device.can_host
-                                    });
-                                view.dialog = Some(Dialog::Connect(pin));
-                                view.picker = None;
-                                cx.notify();
-                            },
-                        ))
-                    })),
-            )
+            section.child(div().children(online.into_iter().map(|(pin, device)| {
+                let pin = *pin;
+                self.device_row(
+                    &device.name,
+                    known_platform(device).or_else(|| self.available.get(&pin).map(|a| a.os)),
+                    "Local network",
+                    p,
+                )
+                .border_t_1()
+                .border_color(p.border)
+                .child(button(
+                    gpui::SharedString::from(format!("connect-{}", device.label)),
+                    "Connect…",
+                    p,
+                    Button::Secondary,
+                    cx,
+                    move |view, _, cx| {
+                        view.kind = view.config.default_kind;
+                        view.mode = view.config.default_mode;
+                        view.receive_session = cfg!(windows)
+                            || view
+                                .available
+                                .get(&pin)
+                                .is_some_and(|device| !device.can_receive && device.can_host);
+                        view.dialog = Some(Dialog::Connect(pin));
+                        cx.notify();
+                    },
+                ))
+            })))
         };
         body.child(section)
     }
 
-    fn this_computer(&self, p: Palette, compact: bool) -> Div {
-        // Vector silhouettes use native shapes and follow the UI scale.
+    fn this_computer(&self, p: Palette) -> Div {
         let glyph = if desktop_os() == OperatingSystem::Mac {
             "laptop"
         } else {
             "display"
         };
         div()
-            .min_h(px(if compact { 80. } else { 105. }))
+            .min_h(px(58.))
             .flex()
             .items_center()
-            .gap(px(18.))
-            .px(px(18.))
-            .py(px(if compact { 9. } else { 14. }))
-            .rounded(px(design::PANEL_RADIUS))
-            .bg(p.elevated)
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(p.border)
             .child(
                 div()
-                    .size(px(if compact { 52. } else { 70. }))
-                    .rounded(px(15.))
-                    .bg(p.surface)
+                    .w(px(48.))
+                    .h(px(36.))
+                    .flex_shrink_0()
+                    .rounded(px(design::RADIUS))
+                    .bg(p.tint)
                     .flex()
                     .items_center()
                     .justify_center()
-                    .child(icon(glyph, p.accent, if compact { 31. } else { 43. })),
+                    .child(icon(glyph, p.accent, 26.)),
             )
             .child(
                 div()
@@ -434,21 +461,19 @@ impl Desktop {
                     .flex_1()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(2.))
                     .child(
                         div()
-                            .text_size(px(12.))
-                            .text_color(p.muted)
-                            .child("This computer"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(19.))
+                            .text_size(px(15.))
+                            .line_height(px(19.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
                             .child(self.config.device_name().to_owned()),
                     )
-                    .child(detail(desktop_os().label(), p)),
+                    .child(detail(
+                        format!("This computer · {}", desktop_os().label()),
+                        p,
+                    )),
             )
     }
 
@@ -465,10 +490,9 @@ impl Desktop {
         div()
             .flex()
             .items_center()
-            .gap_3()
-            .px_3()
-            .py_3()
-            .min_h(px(62.))
+            .gap(px(10.))
+            .py(px(7.))
+            .min_h(px(48.))
             .child(device_icon(os, p))
             .child(
                 div()
@@ -484,24 +508,21 @@ impl Desktop {
 
     fn devices(&self, p: Palette, cx: &Context<Self>) -> Div {
         let list = if self.trusted.is_empty() {
-            panel(p).p_0().child(design::empty(
+            design::empty(
                 "lock",
                 "No trusted devices",
                 "Pair a computer once to use it again without a code.",
                 p,
-            ))
+            )
         } else {
             div()
                 .w_full()
-                .bg(p.surface)
-                .rounded(px(design::PANEL_RADIUS))
-                .border_1()
-                .border_color(p.border)
-                .children(self.trusted.iter().enumerate().map(|(i, (pin, device))| {
+                .children(self.trusted.iter().map(|(pin, device)| {
                     let pin = *pin;
                     let online = self.available.contains_key(&pin);
                     self.device_row(&device.name, known_platform(device), "Trusted device", p)
-                        .when(i > 0, |row| row.border_t_1().border_color(p.border))
+                        .border_t_1()
+                        .border_color(p.border)
                         .child(status(
                             if online { "Online" } else { "Offline" },
                             if online { p.success } else { p.muted },
@@ -516,8 +537,9 @@ impl Desktop {
                                     p,
                                     Button::Quiet,
                                 )
-                                .child(icon("chevron", p.muted, 15.)),
-                                "Device details",
+                                .px(px(7.))
+                                .child(icon("more", p.muted, 16.)),
+                                "Manage device",
                                 p,
                             ),
                             cx,
@@ -531,7 +553,7 @@ impl Desktop {
         div()
             .flex()
             .flex_col()
-            .gap_5()
+            .gap_4()
             .child(self.screen_title(
                 p,
                 cx,
@@ -543,36 +565,50 @@ impl Desktop {
     }
 
     fn render_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap_4().child(on_activate(
-            control("back-from-dialog", p, Button::Quiet)
-                .mr_auto()
-                .px_2()
-                .child(icon("back", p.muted, 14.))
-                .child("Back"),
-            cx,
-            |view, window, cx| {
-                match view.dialog {
-                    Some(Dialog::Forget(pin) | Dialog::Nickname(pin)) => {
-                        view.dialog = Some(Dialog::Device(pin))
-                    }
-                    _ => view.close_dialog(window, cx),
-                }
-                view.notice = None;
-                cx.notify();
-            },
-        ));
-        body = body.child(match self.dialog {
+        let content = match self.dialog {
+            Some(Dialog::Connect(pin)) => {
+                return div()
+                    .w_full()
+                    .max_w(px(450.))
+                    .mx_auto()
+                    .pt(px(10.))
+                    .child(self.connection_dialog(pin, p, cx));
+            }
             Some(Dialog::Add) => self.pair_dialog(p, cx).into_any_element(),
             Some(Dialog::Device(pin) | Dialog::Forget(pin)) => {
                 self.device_dialog(pin, p, cx).into_any_element()
             }
-            Some(Dialog::Connect(pin)) => self.connection_dialog(pin, p, cx).into_any_element(),
             Some(Dialog::DeviceName | Dialog::Nickname(_)) => {
                 self.edit_dialog(p, cx).into_any_element()
             }
             None => div().into_any_element(),
-        });
-        body
+        };
+        div()
+            .w_full()
+            .max_w(px(564.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(on_activate(
+                control("back-from-dialog", p, Button::Quiet)
+                    .mr_auto()
+                    .px_2()
+                    .child(icon("back", p.muted, 14.))
+                    .child("Back"),
+                cx,
+                |view, window, cx| {
+                    match view.dialog {
+                        Some(Dialog::Forget(pin) | Dialog::Nickname(pin)) => {
+                            view.dialog = Some(Dialog::Device(pin))
+                        }
+                        _ => view.close_dialog(window, cx),
+                    }
+                    view.notice = None;
+                    cx.notify();
+                },
+            ))
+            .child(content)
     }
 
     fn device_dialog(&self, pin: Pin, p: Palette, cx: &Context<Self>) -> Div {
@@ -648,74 +684,82 @@ impl Desktop {
                 peer.can_receive && peer.can_host && peer.os == OperatingSystem::Mac
             });
         let role = |i: usize, label, receive| {
-            button(
-                ("desktop-role", i),
-                label,
-                p,
-                if self.receive_session == receive {
-                    Button::Selected
-                } else {
-                    Button::Quiet
-                },
+            on_activate(
+                design::segment(("desktop-role", i), p, self.receive_session == receive)
+                    .child(label),
                 cx,
                 move |view, _, cx| {
                     view.receive_session = receive;
-                    view.picker = None;
                     cx.notify();
                 },
             )
         };
+
         panel(p)
-            .child(
-                self.device_row(&device.name, known_platform(device), "Local network", p)
-                    .px_0(),
-            )
+            .gap_2()
+            .child(title("Connect to display"))
+            .child(self.device_row(&device.name, known_platform(device), "Local network", p))
             .child(
                 div()
                     .border_t_1()
                     .border_color(p.border)
-                    .pt_3()
+                    .pt_2()
                     .flex()
                     .flex_col()
-                    .gap_3()
-                    .when(both_roles, |panel| {
-                        panel.child(
-                            div()
-                                .flex()
-                                .gap_2()
-                                .child(role(0, "Share this Mac", false))
-                                .child(role(1, "Receive", true)),
+                    .when(both_roles, |form| {
+                        form.child(
+                            design::settings_row("Direction", None, p).child(
+                                design::segments(p)
+                                    .child(role(0, "Share this Mac", false))
+                                    .child(role(1, "Receive", true)),
+                            ),
                         )
                     })
-                    .child(self.mode_control(p, cx, self.kind, false))
-                    .when(choose_mode, |view| {
-                        view.child(self.mode_options(p, cx, self.mode, false))
+                    .child(
+                        design::settings_row("Mode", None, p)
+                            .child(self.mode_control(p, cx, self.kind, false)),
+                    )
+                    .when(choose_mode, |form| {
+                        form.child(
+                            design::settings_row("Resolution", None, p)
+                                .child(self.resolution_control(p, cx, self.mode, false)),
+                        )
+                        .child(
+                            design::settings_row("Refresh rate", None, p)
+                                .child(self.refresh_control(p, cx, self.mode, false)),
+                        )
                     })
-                    .child(detail(
-                        if choose_mode {
-                            if self.kind == SessionKind::Extend {
-                                "Use this screen as additional desktop space."
-                            } else {
-                                "Show a copy of the host’s main display."
-                            }
-                        } else {
-                            "Choose the resolution and refresh rate on the receiving computer."
-                        },
-                        p,
-                    )),
+                    .when(!choose_mode, |form| {
+                        form.child(
+                            detail(
+                                "Set the resolution and refresh rate on the receiving computer.",
+                                p,
+                            )
+                            .mt_1(),
+                        )
+                    }),
             )
+            .when(!ready, |form| {
+                form.child(detail(
+                    "Device unavailable or a session is already running.",
+                    p,
+                ))
+            })
             .child(
                 div()
                     .flex()
                     .justify_end()
                     .gap_2()
                     .items_center()
-                    .when(!ready, |row| {
-                        row.child(detail(
-                            "Device unavailable or a session is already running.",
-                            p,
-                        ))
-                    })
+                    .pt_2()
+                    .child(button(
+                        "cancel-connection",
+                        "Cancel",
+                        p,
+                        Button::Quiet,
+                        cx,
+                        |view, window, cx| view.close_dialog(window, cx),
+                    ))
                     .when(ready, |row| {
                         row.child(button(
                             "start-connection",
@@ -740,143 +784,124 @@ impl Desktop {
         selected: SessionKind,
         persist: bool,
     ) -> Div {
-        div()
-            .flex()
-            .gap_1()
-            .p_1()
-            .rounded(px(design::RADIUS))
-            .bg(p.elevated)
-            .mr_auto()
-            .children(
-                [SessionKind::Extend, SessionKind::Mirror]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, kind)| {
-                        button(
-                            ("kind", i),
-                            mode_label(kind),
-                            p,
-                            if kind == selected {
-                                Button::Selected
-                            } else {
-                                Button::Quiet
-                            },
-                            cx,
-                            move |view, _, cx| {
-                                if persist {
-                                    let mut candidate = view.config.clone();
-                                    candidate.default_kind = kind;
-                                    view.apply_config(candidate, cx);
+        design::segments(p).children(
+            [SessionKind::Extend, SessionKind::Mirror]
+                .into_iter()
+                .enumerate()
+                .map(|(i, kind)| {
+                    let control = design::segment(("kind", i), p, kind == selected)
+                        .when(!persist, |control| {
+                            control.child(icon(
+                                if kind == SessionKind::Extend {
+                                    "extend"
                                 } else {
-                                    view.kind = kind;
-                                    cx.notify();
-                                }
-                            },
-                        )
-                    }),
-            )
+                                    "mirror"
+                                },
+                                if kind == selected { p.accent } else { p.muted },
+                                15.,
+                            ))
+                        })
+                        .child(mode_label(kind));
+                    let control = design::tooltip(
+                        control,
+                        if kind == SessionKind::Extend {
+                            "Use the receiver as additional desktop space"
+                        } else {
+                            "Show a copy of the host’s main display"
+                        },
+                        p,
+                    );
+                    on_activate(control, cx, move |view, _, cx| {
+                        if persist {
+                            let mut candidate = view.config.clone();
+                            candidate.default_kind = kind;
+                            view.apply_config(candidate, cx);
+                        } else {
+                            view.kind = kind;
+                            cx.notify();
+                        }
+                    })
+                }),
+        )
     }
 
-    fn mode_options(
+    fn resolution_control(
         &self,
         p: Palette,
         cx: &Context<Self>,
         mode: DisplayMode,
         persist: bool,
     ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_3()
-                    .child(self.selector(Picker::Resolution, "Resolution", resolution(mode), p, cx))
-                    .child(self.selector(Picker::Refresh, "Refresh rate", refresh(mode), p, cx)),
-            )
-            .when_some(self.picker, |body, picker| {
-                let modes: Vec<_> = match picker {
-                    Picker::Resolution => DISPLAY_RESOLUTIONS
-                        .iter()
-                        .map(|&(width, height)| DisplayMode {
+        let names = [
+            ("720p", "1280 × 720"),
+            ("1080p", "1920 × 1080"),
+            ("1440p", "2560 × 1440"),
+            ("4K", "3840 × 2160"),
+        ];
+        design::segments(p).children(DISPLAY_RESOLUTIONS.into_iter().zip(names).enumerate().map(
+            |(i, ((width, height), (label, description)))| {
+                let control = design::segment(
+                    ("resolution", i),
+                    p,
+                    (mode.width, mode.height) == (width, height),
+                )
+                .child(label);
+                on_activate(
+                    design::tooltip(control, description, p),
+                    cx,
+                    move |view, _, cx| {
+                        view.change_display_mode(persist, cx, |mode| DisplayMode {
                             width,
                             height,
                             ..mode
-                        })
-                        .collect(),
-                    Picker::Refresh => DISPLAY_REFRESH_RATES
-                        .iter()
-                        .map(|&refresh_millihertz| DisplayMode {
-                            refresh_millihertz,
-                            ..mode
-                        })
-                        .collect(),
-                };
-                body.child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .p_2()
-                        .rounded(px(design::RADIUS))
-                        .bg(p.elevated)
-                        .children(modes.into_iter().enumerate().map(|(i, new)| {
-                            button(
-                                ("select-mode", i),
-                                if picker == Picker::Resolution {
-                                    resolution(new)
-                                } else {
-                                    refresh(new)
-                                },
-                                p,
-                                if new == mode {
-                                    Button::Selected
-                                } else {
-                                    Button::Quiet
-                                },
-                                cx,
-                                move |view, _, cx| {
-                                    view.picker = None;
-                                    if persist {
-                                        let mut candidate = view.config.clone();
-                                        candidate.default_mode = new;
-                                        view.apply_config(candidate, cx);
-                                    } else {
-                                        view.mode = new;
-                                        cx.notify();
-                                    }
-                                },
-                            )
-                        })),
+                        });
+                    },
                 )
-            })
+            },
+        ))
     }
 
-    fn selector(
+    fn refresh_control(
         &self,
-        picker: Picker,
-        label: &'static str,
-        value: String,
         p: Palette,
         cx: &Context<Self>,
+        mode: DisplayMode,
+        persist: bool,
     ) -> Div {
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(detail(label, p))
-            .child(on_activate(
-                control(label, p, Button::Secondary)
-                    .justify_between()
-                    .child(value)
-                    .child(icon("down", p.muted, 14.)),
-                cx,
-                move |view, _, cx| {
-                    view.picker = (view.picker != Some(picker)).then_some(picker);
-                    cx.notify();
-                },
-            ))
+        design::segments(p).children(DISPLAY_REFRESH_RATES.into_iter().enumerate().map(
+            |(i, refresh_millihertz)| {
+                let control = design::segment(
+                    ("refresh", i),
+                    p,
+                    mode.refresh_millihertz == refresh_millihertz,
+                )
+                .child(refresh(DisplayMode {
+                    refresh_millihertz,
+                    ..mode
+                }));
+                on_activate(control, cx, move |view, _, cx| {
+                    view.change_display_mode(persist, cx, |mode| DisplayMode {
+                        refresh_millihertz,
+                        ..mode
+                    });
+                })
+            },
+        ))
+    }
+
+    fn change_display_mode(
+        &mut self,
+        persist: bool,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(DisplayMode) -> DisplayMode,
+    ) {
+        if persist {
+            let mut candidate = self.config.clone();
+            candidate.default_mode = change(candidate.default_mode);
+            self.apply_config(candidate, cx);
+        } else {
+            self.mode = change(self.mode);
+            cx.notify();
+        }
     }
 }

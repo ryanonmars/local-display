@@ -1,4 +1,16 @@
 use super::*;
+use display_core::config::Appearance;
+use gpui::{Stateful, deferred};
+
+fn toolbar_control(control: Stateful<Div>) -> Stateful<Div> {
+    control
+        .h(px(26.))
+        .min_h(px(26.))
+        .rounded(px(6.))
+        .px_2()
+        .py_0()
+        .text_size(px(12.))
+}
 
 impl Desktop {
     pub(super) fn preview_controls(
@@ -8,111 +20,163 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Div {
         let total = design_preview::SCENARIOS.len();
+        let theme = match self.config.appearance {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        };
         div()
+            .h(px(design::PREVIEW_BAR_HEIGHT))
+            .flex_shrink_0()
             .flex()
-            .flex_col()
+            .items_center()
+            .justify_center()
             .gap_2()
             .border_t_1()
             .border_color(p.border)
-            .pt_3()
+            .bg(p.sidebar)
             .child(
                 div()
-                    .px_2()
-                    .text_size(px(12.))
+                    .pr_1()
+                    .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.accent)
                     .child("Design preview"),
             )
-            .when(preview.menu, |panel| {
-                panel.child(
-                    div()
-                        .id("preview-scenarios")
-                        .max_h(px(230.))
-                        .overflow_y_scroll()
-                        .rounded(px(design::RADIUS))
-                        .border_1()
-                        .border_color(p.border)
-                        .bg(p.surface)
-                        .p_1()
-                        .children(design_preview::SCENARIOS.iter().enumerate().map(
-                            |(i, label)| {
-                                button(
-                                    ("preview-state", i),
-                                    *label,
-                                    p,
-                                    if i == preview.index {
-                                        Button::Selected
-                                    } else {
-                                        Button::Quiet
-                                    },
-                                    cx,
-                                    move |view, _, cx| {
-                                        design_preview::select(view, i);
-                                        cx.notify();
-                                    },
-                                )
-                                .w_full()
-                                .justify_start()
-                                .text_left()
-                                .px_2()
-                            },
-                        )),
-                )
-            })
-            .child(on_activate(
-                control("preview-picker", p, Button::Secondary)
-                    .w_full()
-                    .justify_between()
-                    .child(
-                        div()
-                            .min_w_0()
-                            .text_ellipsis()
-                            .child(design_preview::SCENARIOS[preview.index]),
-                    )
-                    .child(icon("down", p.muted, 13.)),
-                cx,
-                |view, _, cx| {
-                    if let Some(preview) = &mut view.preview {
-                        preview.menu = !preview.menu;
-                    }
-                    cx.notify();
-                },
-            ))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px_1()
-                    .child(on_activate(
-                        control("preview-previous", p, Button::Quiet)
-                            .px_2()
-                            .child(icon("back", p.secondary, 14.)),
-                        cx,
-                        move |view, _, cx| {
-                            if let Some(preview) = &view.preview {
-                                design_preview::select(view, (preview.index + total - 1) % total);
-                            }
-                            cx.notify();
-                        },
+                    .gap_1()
+                    .child(design::tooltip(
+                        on_activate(
+                            toolbar_control(control("preview-previous", p, Button::Quiet))
+                                .w(px(26.))
+                                .px_0()
+                                .child(icon("back", p.secondary, 14.)),
+                            cx,
+                            move |view, _, cx| {
+                                if let Some(preview) = &view.preview {
+                                    design_preview::select(
+                                        view,
+                                        (preview.index + total - 1) % total,
+                                    );
+                                }
+                                cx.notify();
+                            },
+                        ),
+                        "Previous scenario",
+                        p,
                     ))
-                    .child(detail(format!("{} / {total}", preview.index + 1), p))
-                    .child(on_activate(
-                        control("preview-next", p, Button::Quiet).px_2().child(icon(
-                            "chevron",
-                            p.secondary,
-                            14.,
-                        )),
-                        cx,
-                        move |view, _, cx| {
-                            if let Some(preview) = &view.preview {
-                                design_preview::select(view, (preview.index + 1) % total);
-                            }
-                            cx.notify();
-                        },
+                    .child(
+                        div()
+                            .relative()
+                            .child(on_activate(
+                                toolbar_control(control("preview-picker", p, Button::Secondary))
+                                    .w(px(186.))
+                                    .justify_between()
+                                    .child(design_preview::SCENARIOS[preview.index])
+                                    .child(icon("down", p.muted, 13.)),
+                                cx,
+                                |view, _, cx| {
+                                    if let Some(preview) = &mut view.preview {
+                                        preview.menu = !preview.menu;
+                                    }
+                                    cx.notify();
+                                },
+                            ))
+                            .when(preview.menu, |picker| {
+                                picker.child(deferred(self.preview_scenarios(p, preview.index, cx)))
+                            }),
+                    )
+                    .child(design::tooltip(
+                        on_activate(
+                            toolbar_control(control("preview-next", p, Button::Quiet))
+                                .w(px(26.))
+                                .px_0()
+                                .child(icon("chevron", p.secondary, 14.)),
+                            cx,
+                            move |view, _, cx| {
+                                if let Some(preview) = &view.preview {
+                                    design_preview::select(view, (preview.index + 1) % total);
+                                }
+                                cx.notify();
+                            },
+                        ),
+                        "Next scenario",
+                        p,
                     )),
             )
-            .child(self.appearance_control(p, cx, true))
+            .child(
+                div()
+                    .w(px(36.))
+                    .text_size(px(11.))
+                    .text_color(p.muted)
+                    .text_center()
+                    .child(format!("{} / {total}", preview.index + 1)),
+            )
+            .child(design::tooltip(
+                toolbar_control(button(
+                    "preview-theme",
+                    theme,
+                    p,
+                    Button::Quiet,
+                    cx,
+                    |view, _, cx| {
+                        let mut candidate = view.config.clone();
+                        candidate.appearance = match candidate.appearance {
+                            Appearance::System => Appearance::Light,
+                            Appearance::Light => Appearance::Dark,
+                            Appearance::Dark => Appearance::System,
+                        };
+                        view.apply_config(candidate, cx);
+                    },
+                ))
+                .w(px(56.)),
+                "Preview appearance",
+                p,
+            ))
+    }
+
+    fn preview_scenarios(&self, p: Palette, selected: usize, cx: &Context<Self>) -> Div {
+        div()
+            .absolute()
+            .bottom(px(32.))
+            .left(px(-67.))
+            .w(px(320.))
+            .grid()
+            .grid_cols(2)
+            .gap_x_1()
+            .p_1()
+            .rounded(px(design::RADIUS))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .shadow_lg()
+            .children(
+                design_preview::SCENARIOS
+                    .iter()
+                    .enumerate()
+                    .map(|(i, label)| {
+                        toolbar_control(button(
+                            ("preview-state", i),
+                            *label,
+                            p,
+                            if i == selected {
+                                Button::Selected
+                            } else {
+                                Button::Quiet
+                            },
+                            cx,
+                            move |view, _, cx| {
+                                design_preview::select(view, i);
+                                cx.notify();
+                            },
+                        ))
+                        .justify_start()
+                        .text_left()
+                    }),
+            )
     }
 
     pub(super) fn preview_session(

@@ -410,7 +410,7 @@ impl Render for ReceiverControl {
             );
             panel = panel
                 .child(div().text_sm().child(self.target.as_ref().map_or_else(
-                    || "Select a paired Mac above.".into(),
+                    || "Choose a paired Mac in Displays, or connect by address.".into(),
                     |name| format!("Selected host: {name}"),
                 )))
                 .child(

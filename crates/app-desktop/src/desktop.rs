@@ -26,7 +26,13 @@ use tracing_subscriber::EnvFilter;
 
 actions!(
     local_display,
-    [NextControl, PreviousControl, Dismiss, PreviewResize]
+    [
+        NextControl,
+        PreviousControl,
+        Dismiss,
+        PreviewResize,
+        PreviewToggleToolbar
+    ]
 );
 
 type Pin = [u8; 32];
@@ -49,12 +55,6 @@ enum Dialog {
     Nickname(Pin),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Picker {
-    Resolution,
-    Refresh,
-}
-
 struct Desktop {
     config: Config,
     page: Page,
@@ -63,7 +63,6 @@ struct Desktop {
     kind: SessionKind,
     receive_session: bool,
     mode: DisplayMode,
-    picker: Option<Picker>,
     focus: FocusHandle,
     input_focus: FocusHandle,
     input: String,
@@ -123,7 +122,6 @@ impl Desktop {
             select_all: false,
             notice: None,
             advanced: false,
-            picker: None,
             live: None,
             preview: preview.then(design_preview::Preview::default),
             trusted: BTreeMap::new(),
@@ -233,7 +231,6 @@ impl Desktop {
 
     fn add_device(&mut self, cx: &mut Context<Self>) {
         self.dialog = Some(Dialog::Add);
-        self.picker = None;
         let Some(live) = &mut self.live else {
             if let Some(preview) = &mut self.preview {
                 preview.pair = design_preview::Pair::Nearby;
@@ -371,7 +368,6 @@ impl Desktop {
             live.nearby.clear();
         }
         self.dialog = None;
-        self.picker = None;
         window.focus(&self.focus);
         cx.notify();
     }
@@ -678,11 +674,19 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             KeyBinding::new("shift-tab", PreviousControl, None),
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new(if cfg!(target_os = "macos") { "cmd-0" } else { "ctrl-0" }, PreviewResize, None),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-shift-p" } else { "ctrl-shift-p" }, PreviewToggleToolbar, None),
         ]);
-        let bounds = Bounds::centered(None, size(px(820.), px(570.)), cx);
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(design::WINDOW_WIDTH),
+                px(design::WINDOW_HEIGHT + if design_preview { design::PREVIEW_BAR_HEIGHT } else { 0. }),
+            ),
+            cx,
+        );
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_min_size: Some(size(px(600.), px(420.))),
+            window_min_size: Some(size(px(design::MIN_WINDOW_WIDTH), px(design::MIN_WINDOW_HEIGHT))),
             titlebar: Some(TitlebarOptions {
                 title: Some(if design_preview { "Local Display – Design Preview" } else { "Local Display" }.into()),
                 appears_transparent: cfg!(target_os = "macos"),

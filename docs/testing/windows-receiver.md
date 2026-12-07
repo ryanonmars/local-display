@@ -27,7 +27,7 @@ Connect both computers to the same Wi-Fi network. Open Local Display and choose 
 3. In Mac Display Settings, confirm that **Local Display** is separate from the physical display. Move a TextEdit window onto it and check static text, scrolling, window motion, and local video on Windows.
 4. Use **Alt+Enter** in the Windows video window for fullscreen and **Esc** to return to windowed mode. Close the video window or select **Disconnect** to end the session. Verify the temporary display disappears on the Mac. After 720p passes, reconnect at 1080p and then 1440p.
 
-Normal discovery uses IPv4 DNS-SD and exact mutual certificate authentication on the local network. If discovery is unavailable, the Windows manual connection under **Settings → Advanced** can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
+Normal discovery uses IPv4 DNS-SD and exact mutual certificate authentication on the local network. If discovery is unavailable, the Windows manual connection under **Settings → Diagnostics** can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
 
 ## Terminal diagnostics
 
@@ -79,7 +79,7 @@ On Windows, run the GUI with local logs:
 .\display-desktop.exe 2> .\windows-wireless-receiver.log
 ```
 
-Open **Settings → Advanced**, choose **Show** under **Troubleshooting**, and open **Manual connection**. Paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and choose **Extend**. The command-line equivalent is:
+Open **Settings → Diagnostics**, then open **Manual connection**. Paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and choose **Extend**. The command-line equivalent is:
 
 ```powershell
 .\display-desktop.exe --receive 192.168.1.20:45820 mac extend 1280 720 60 2> .\windows-wireless-receiver.log

@@ -1,93 +1,78 @@
 use super::*;
 
+fn settings_group(label: &'static str, p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .child(heading(label).pb(px(2.)).text_color(p.secondary))
+}
+
 impl Desktop {
-    pub(super) fn appearance_control(&self, p: Palette, cx: &Context<Self>, compact: bool) -> Div {
-        if compact {
-            let label = match self.config.appearance {
-                Appearance::System => "System appearance",
-                Appearance::Light => "Light appearance",
-                Appearance::Dark => "Dark appearance",
-            };
-            return div().child(
-                button(
-                    "preview-theme",
-                    label,
-                    p,
-                    Button::Quiet,
+    fn appearance_control(&self, p: Palette, cx: &Context<Self>) -> Div {
+        design::segments(p).children(
+            [
+                ("System", Appearance::System),
+                ("Light", Appearance::Light),
+                ("Dark", Appearance::Dark),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (label, appearance))| {
+                on_activate(
+                    design::segment(("appearance", i), p, appearance == self.config.appearance)
+                        .child(label),
                     cx,
-                    |view, _, cx| {
+                    move |view, _, cx| {
                         let mut candidate = view.config.clone();
-                        candidate.appearance = match candidate.appearance {
-                            Appearance::System => Appearance::Light,
-                            Appearance::Light => Appearance::Dark,
-                            Appearance::Dark => Appearance::System,
-                        };
+                        candidate.appearance = appearance;
                         view.apply_config(candidate, cx);
                     },
                 )
-                .w_full()
-                .px_1(),
-            );
-        }
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .bg(p.elevated)
-            .p_1()
-            .rounded(px(design::RADIUS))
-            .flex_shrink_0()
-            .children(
-                [
-                    ("System", Appearance::System),
-                    ("Light", Appearance::Light),
-                    ("Dark", Appearance::Dark),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(i, (label, appearance))| {
-                    button(
-                        ("appearance", i),
-                        label,
-                        p,
-                        if appearance == self.config.appearance {
-                            Button::Selected
-                        } else {
-                            Button::Quiet
-                        },
-                        cx,
-                        move |view, _, cx| {
-                            let mut candidate = view.config.clone();
-                            candidate.appearance = appearance;
-                            view.apply_config(candidate, cx);
-                        },
-                    )
-                    .px_2()
-                }),
-            )
+            }),
+        )
     }
 
     pub(super) fn settings(&self, p: Palette, cx: &Context<Self>) -> Div {
+        if self.advanced {
+            return self.diagnostics(p, cx);
+        }
+
         let name = self.config.device_name().to_owned();
-        let group = |label| div().flex().flex_col().gap_1().child(heading(label));
-        let general = group("General")
+        let mode = self.config.default_mode;
+        let general = settings_group("General", p)
             .child(
-                design::settings_row("Device name", Some(&name), p).child(button(
-                    "rename-local",
-                    "Edit",
-                    p,
-                    Button::Secondary,
-                    cx,
-                    move |view, window, cx| {
-                        view.start_edit(Dialog::DeviceName, name.clone(), window, cx)
-                    },
-                )),
+                design::settings_row("Device name", None, p).child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .min_w_0()
+                        .gap_2()
+                        .child(
+                            detail(name.clone(), p)
+                                .min_w_0()
+                                .max_w(px(200.))
+                                .whitespace_nowrap()
+                                .text_ellipsis(),
+                        )
+                        .child(
+                            button(
+                                "rename-local",
+                                "Edit",
+                                p,
+                                Button::Secondary,
+                                cx,
+                                move |view, window, cx| {
+                                    view.start_edit(Dialog::DeviceName, name.clone(), window, cx)
+                                },
+                            )
+                            .flex_shrink_0(),
+                        ),
+                ),
             )
             .child(
-                design::settings_row("Appearance", None, p)
-                    .child(self.appearance_control(p, cx, false)),
+                design::settings_row("Appearance", None, p).child(self.appearance_control(p, cx)),
             );
-        let display = group("Display")
+        let display = settings_group("Display defaults", p)
             .child(
                 design::settings_row("Default mode", None, p).child(self.mode_control(
                     p,
@@ -97,17 +82,17 @@ impl Desktop {
                 )),
             )
             .child(
-                div()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(p.border)
-                    .child(self.mode_options(p, cx, self.config.default_mode, true)),
+                design::settings_row("Resolution", None, p)
+                    .child(self.resolution_control(p, cx, mode, true)),
+            )
+            .child(
+                design::settings_row("Refresh rate", None, p)
+                    .child(self.refresh_control(p, cx, mode, true)),
             );
-        let privacy = group("Privacy & security").child(design::settings_row(
-            "Local connections",
-            Some("Displays use encrypted connections to devices you trust."),
-            p,
-        ));
+        let privacy = settings_group("Privacy & security", p).child(
+            design::settings_row("Local connections", None, p)
+                .child(detail("Encrypted sessions", p)),
+        );
         #[cfg(target_os = "macos")]
         let privacy = {
             let label = self
@@ -115,17 +100,11 @@ impl Desktop {
                 .map(|view| view.read(cx).permission_label())
                 .unwrap_or("Granted");
             privacy.child(
-                design::settings_row(
-                    "Screen Recording",
-                    Some("Required only on the Mac sharing a display."),
-                    p,
-                )
-                .child(
+                design::settings_row("Screen Recording", None, p).child(
                     div()
                         .flex()
-                        .flex_col()
-                        .items_end()
-                        .gap_1()
+                        .items_center()
+                        .gap_2()
                         .child(status(
                             label,
                             if label == "Granted" {
@@ -134,101 +113,125 @@ impl Desktop {
                                 p.warning
                             },
                         ))
-                        .child(button(
-                            "privacy-settings",
-                            "Manage…",
+                        .child(design::tooltip(
+                            button(
+                                "privacy-settings",
+                                "Manage…",
+                                p,
+                                Button::Secondary,
+                                cx,
+                                |view, _, cx| {
+                                    if let Some(hosting) = view.hosting() {
+                                        hosting.update(cx, |host, cx| host.open_settings(cx));
+                                    }
+                                },
+                            ),
+                            "Required for sharing a display from this Mac",
                             p,
-                            Button::Quiet,
-                            cx,
-                            |view, _, cx| {
-                                if let Some(hosting) = view.hosting() {
-                                    hosting.update(cx, |host, cx| host.open_settings(cx));
-                                }
-                            },
                         )),
                 ),
             )
         };
-        let mut advanced = group("Advanced").child(
-            design::settings_row(
-                "Troubleshooting",
-                Some("Local diagnostics and connection tools."),
-                p,
-            )
-            .child(button(
-                "advanced",
-                if self.advanced { "Hide" } else { "Show" },
-                p,
-                Button::Secondary,
-                cx,
-                |view, _, cx| {
-                    view.advanced = !view.advanced;
-                    cx.notify();
-                },
-            )),
-        );
-        if self.advanced {
-            #[cfg(target_os = "macos")]
-            if let Some(hosting) = self.hosting() {
-                let busy = hosting.read(cx).busy();
-                advanced = advanced.child(
-                    design::settings_row(
-                        "Test on this Mac",
-                        Some("Open a receiver window on the same computer."),
-                        p,
-                    )
-                    .when(!busy, |row| {
-                        row.child(button(
-                            "local-test",
-                            "Start test",
-                            p,
-                            Button::Secondary,
-                            cx,
-                            |view, _, cx| {
-                                if let Some(hosting) = view.hosting() {
-                                    hosting.update(cx, |host, cx| {
-                                        host.clear_receiver(cx);
-                                        host.set_preferences(&view.config, cx);
-                                        host.choose(view.config.default_kind, cx);
-                                    });
-                                    view.destination = None;
-                                    view.page = Page::Displays;
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    }),
-                );
-            }
-            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
-            if let Some(receiver) = self.receiver() {
-                advanced = advanced.child(receiver);
-            }
-        }
+
         div()
+            .w_full()
+            .max_w(px(544.))
             .flex()
             .flex_col()
-            .gap_5()
-            .child(self.screen_title(
-                p,
-                cx,
-                "Settings",
-                "Appearance, display defaults and privacy.",
-                false,
-            ))
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(title("Settings"))
+                    .child(button(
+                        "advanced",
+                        "Diagnostics",
+                        p,
+                        Button::Quiet,
+                        cx,
+                        |view, _, cx| {
+                            view.advanced = true;
+                            cx.notify();
+                        },
+                    )),
+            )
             .child(general)
             .child(display)
             .child(privacy)
-            .child(advanced)
-            .child(group("About").child(design::settings_row(
-                "Local Display",
-                Some(concat!(
+    }
+
+    fn diagnostics(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let diagnostics = div().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(title("Diagnostics"))
+                .child(button(
+                    "advanced-back",
+                    "Back",
+                    p,
+                    Button::Quiet,
+                    cx,
+                    |view, _, cx| {
+                        view.advanced = false;
+                        cx.notify();
+                    },
+                )),
+        );
+        #[cfg(target_os = "macos")]
+        let diagnostics = if let Some(hosting) = self.hosting() {
+            let busy = hosting.read(cx).busy();
+            diagnostics.child(
+                design::settings_row(
+                    "Test on this Mac",
+                    Some("Open a receiver window on this computer."),
+                    p,
+                )
+                .when(!busy, |row| {
+                    row.child(button(
+                        "local-test",
+                        "Start test",
+                        p,
+                        Button::Secondary,
+                        cx,
+                        |view, _, cx| {
+                            if let Some(hosting) = view.hosting() {
+                                hosting.update(cx, |host, cx| {
+                                    host.clear_receiver(cx);
+                                    host.set_preferences(&view.config, cx);
+                                    host.choose(view.config.default_kind, cx);
+                                });
+                                view.destination = None;
+                                view.page = Page::Displays;
+                                view.advanced = false;
+                                cx.notify();
+                            }
+                        },
+                    ))
+                }),
+            )
+        } else {
+            diagnostics
+        };
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+        let diagnostics = if let Some(receiver) = self.receiver() {
+            diagnostics.child(receiver)
+        } else {
+            diagnostics
+        };
+        diagnostics.child(settings_group("About", p).child(
+            design::settings_row("Local Display", None, p).child(detail(
+                concat!(
                     "Version ",
                     env!("CARGO_PKG_VERSION"),
                     " · Development build"
-                )),
+                ),
                 p,
-            )))
+            )),
+        ))
     }
 
     pub(super) fn start_edit(
