@@ -2,6 +2,8 @@
 mod hosting;
 #[cfg(target_os = "macos")]
 mod permission;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod receiver;
 
 use display_core::config::Config;
 use display_discovery::NearbyDevice;
@@ -19,6 +21,8 @@ struct Desktop {
     scan: Scan,
     #[cfg(target_os = "macos")]
     hosting: gpui::Entity<hosting::Hosting>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    receiver: gpui::Entity<receiver::ReceiverControl>,
 }
 
 enum Scan {
@@ -171,23 +175,36 @@ impl Render for Desktop {
             )
             .child(div().text_sm().text_color(palette.muted).child(status));
         if let Scan::Done(peers) = &self.scan {
-            for peer in peers {
-                content = content.child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .gap_3()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(palette.border)
-                        .child(div().truncate().child(peer.name.clone()))
-                        .child(
-                            div()
-                                .text_sm()
-                                .text_color(palette.muted)
-                                .child(peer.os.label()),
-                        ),
-                );
+            for (index, peer) in peers.iter().enumerate() {
+                let row = div()
+                    .id(("nearby-device", index))
+                    .flex()
+                    .justify_between()
+                    .gap_3()
+                    .py_3()
+                    .border_b_1()
+                    .border_color(palette.border)
+                    .child(div().truncate().child(peer.name.clone()))
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.muted)
+                            .child(peer.os.label()),
+                    );
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                let row = if let Some(address) = peer.addresses.iter().copied().find(|route| {
+                    display_transport::is_local_route(route.ip()) && !route.ip().is_loopback()
+                }) {
+                    let receiver = self.receiver.clone();
+                    row.cursor_pointer()
+                        .hover(|row| row.bg(palette.border))
+                        .on_click(move |_, _, cx| {
+                            receiver.update(cx, |receiver, cx| receiver.set_address(address, cx));
+                        })
+                } else {
+                    row
+                };
+                content = content.child(row);
             }
         }
         let body = div()
@@ -198,16 +215,14 @@ impl Render for Desktop {
             .text_color(palette.text)
             .p_6()
             .child(content);
-        #[cfg(target_os = "windows")]
+        #[cfg(all(windows, target_arch = "x86_64"))]
         let body = body.child(
             div()
                 .mt_6()
                 .border_t_1()
                 .border_color(palette.border)
-                .pt_3()
-                .text_sm()
-                .text_color(palette.muted)
-                .child("Development build · Display connections are unavailable"),
+                .pt_4()
+                .child(self.receiver.clone()),
         );
         body
     }
@@ -227,6 +242,18 @@ fn system_name() -> String {
     name.and_then(|name| Config::new(&name).ok())
         .map(|config| config.device_name().to_owned())
         .unwrap_or_else(|| "Local computer".into())
+}
+
+pub(crate) fn device_name() -> String {
+    let prefs = Config::path().and_then(|path| Config::load(&path));
+    match prefs {
+        Ok(Some(config)) => config.device_name().to_owned(),
+        Ok(None) => system_name(),
+        Err(error) => {
+            tracing::warn!(%error, "could not load saved preferences");
+            system_name()
+        }
+    }
 }
 
 pub fn init_tracing() {
@@ -259,22 +286,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 "Usage: display-desktop [--smoke-test | --set-name NAME]"
             }.into()),
     };
-    let prefs = Config::path().and_then(|path| Config::load(&path));
-    let name = match prefs {
-        Ok(Some(config)) => config.device_name().to_owned(),
-        Ok(None) => system_name(),
-        Err(error) => {
-            tracing::warn!(%error, "could not load saved preferences");
-            system_name()
-        }
-    };
+    let name = device_name();
 
     let opened = Rc::new(Cell::new(false));
     let result = opened.clone();
     let drawn = Rc::new(Cell::new(!preview));
     let presented = drawn.clone();
     Application::new().run(move |cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(540.), px(390.)), cx);
+        let height = if cfg!(windows) { 560. } else { 390. };
+        let bounds = Bounds::centered(None, size(px(540.), px(height)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
@@ -288,11 +308,15 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             let hosting = cx.new(|cx| hosting::Hosting::new(window, cx));
             #[cfg(not(target_os = "macos"))]
             let _ = window;
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let receiver = cx.new(receiver::ReceiverControl::new);
             cx.new(|_| Desktop {
                 name,
                 scan: Scan::Idle,
                 #[cfg(target_os = "macos")]
                 hosting,
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                receiver,
             })
         });
         match window {

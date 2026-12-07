@@ -3,7 +3,7 @@ mod desktop;
 
 #[cfg(target_os = "macos")]
 mod preview;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod session;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -31,7 +31,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if command == "--pair" {
             return display_pairing::run_cli(rest);
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
         if let Some(result) = session::command(command, rest) {
             return result.map_err(|error| error as Box<dyn std::error::Error>);
         }

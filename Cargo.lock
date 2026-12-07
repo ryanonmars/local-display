@@ -1235,6 +1235,7 @@ dependencies = [
  "display-discovery",
  "display-pairing",
  "display-platform-macos",
+ "display-platform-windows",
  "display-protocol",
  "display-transport",
  "gpui",

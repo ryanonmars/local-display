@@ -76,6 +76,11 @@ pub fn load_trusted_peer(label: &str) -> Result<TrustedPeer, PairingError> {
     TrustStore::user()?.get(label)
 }
 
+/// Read local trust labels created by explicit pairing.
+pub fn trusted_labels() -> Result<Vec<String>, PairingError> {
+    TrustStore::user()?.labels()
+}
+
 fn data_dir() -> Result<PathBuf, PairingError> {
     let project =
         ProjectDirs::from("local", "", "Local Display").ok_or(PairingError::NoLocalDirectory)?;
