@@ -1,5 +1,6 @@
 use super::{
     Palette,
+    design::{self, Button},
     permission::{Access, Onboarding, Preferences},
 };
 use display_platform_macos::{
@@ -7,14 +8,17 @@ use display_platform_macos::{
     stream::{capture_access_available, request_capture_access},
 };
 use display_protocol::SessionKind;
-use gpui::{Context, Div, ElementId, Render, Window, div, prelude::*};
+use gpui::{Context, Render, Window, div, prelude::*};
 use tokio::sync::watch;
 
 pub(super) struct Hosting {
     onboarding: Onboarding,
     host: Option<watch::Sender<bool>>,
-    receiver: Option<(String, String)>,
+    receiver: Option<([u8; 32], String, String)>,
     notice: Option<String>,
+    session: Option<crate::session::HostProgress>,
+    theme: display_core::config::Appearance,
+    local_mode: display_protocol::DisplayMode,
 }
 
 impl Hosting {
@@ -39,12 +43,23 @@ impl Hosting {
             host: None,
             receiver: None,
             notice: None,
+            session: None,
+            theme: Default::default(),
+            local_mode: display_core::config::Config::new("Local Display")
+                .expect("valid name")
+                .default_mode,
         }
     }
 
-    pub(super) fn set_receiver(&mut self, label: &str, name: &str, cx: &mut Context<Self>) {
+    pub(super) fn set_receiver(
+        &mut self,
+        pin: [u8; 32],
+        label: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
         if self.host.is_none() {
-            self.receiver = Some((label.to_owned(), name.to_owned()));
+            self.receiver = Some((pin, label.to_owned(), name.to_owned()));
             if self.onboarding.prefs.pending.is_some() {
                 self.onboarding.prefs.pending_remote = true;
                 self.persist();
@@ -63,9 +78,6 @@ impl Hosting {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
-        if self.onboarding.prefs.pending.is_none() && self.host.is_none() {
-            return;
-        }
         let before = self.onboarding.prefs;
         let available = capture_access_available();
         self.onboarding.check(available);
@@ -79,7 +91,7 @@ impl Hosting {
         cx.notify();
     }
 
-    fn choose(&mut self, selection: SessionKind, cx: &mut Context<Self>) {
+    pub(super) fn choose(&mut self, selection: SessionKind, cx: &mut Context<Self>) {
         if self.host.is_some() {
             return;
         }
@@ -144,13 +156,39 @@ impl Hosting {
         if self.onboarding.prefs.pending_remote && self.receiver.is_none() {
             return;
         }
+        let (send, mut progress) = watch::channel(crate::session::HostProgress::Waiting);
         let session = match &self.receiver {
-            Some((label, _)) => crate::session::open_paired_host(label, kind),
-            None => crate::session::open_local_host(cx, kind),
+            Some((pin, label, _)) => crate::session::open_paired_host(label, *pin, kind, send),
+            None => crate::session::open_local_host(
+                cx,
+                crate::session::Request {
+                    kind,
+                    mode: self.local_mode,
+                },
+                send,
+            ),
         };
         match session {
             Ok((completion, stop)) => {
                 self.host = Some(stop);
+                self.session = Some(crate::session::HostProgress::Waiting);
+                cx.spawn(async move |view, cx| {
+                    while progress.changed().await.is_ok() {
+                        let state = progress.borrow_and_update().clone();
+                        if view
+                            .update(cx, |view, cx| {
+                                if view.host.as_ref().is_some_and(|stop| !*stop.borrow()) {
+                                    view.session = Some(state);
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
                 self.onboarding.prefs.pending = None;
                 self.onboarding.prefs.pending_remote = false;
                 self.notice = None;
@@ -159,10 +197,10 @@ impl Hosting {
                     let result = completion.await;
                     let _ = view.update(cx, |view, cx| {
                         view.host = None;
+                        view.session = None;
                         match result {
                             Ok(Ok(())) => {
-                                if view.notice.as_deref() == Some("Stopping the display session…")
-                                {
+                                if view.notice.as_deref() == Some("Disconnecting…") {
                                     view.notice = None;
                                 }
                             }
@@ -183,153 +221,233 @@ impl Hosting {
     }
 }
 
-fn button(
-    id: impl Into<ElementId>,
-    label: &'static str,
-    palette: &Palette,
-    primary: bool,
-) -> gpui::Stateful<Div> {
-    let (background, text) = if primary {
-        (palette.accent, palette.button_text)
-    } else {
-        (palette.background, palette.text)
-    };
-    div()
-        .id(id)
-        .cursor_pointer()
-        .rounded_md()
-        .px_3()
-        .py_2()
-        .text_sm()
-        .border_1()
-        .border_color(if primary { background } else { palette.border })
-        .bg(background)
-        .text_color(text)
-        .hover(|button| button.opacity(0.86))
-        .child(label)
+impl Hosting {
+    pub(super) fn show_session(&self) -> bool {
+        self.host.is_some() || self.onboarding.prefs.pending.is_some() || self.notice.is_some()
+    }
+
+    pub(super) fn set_preferences(
+        &mut self,
+        config: &display_core::config::Config,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme = config.appearance;
+        self.local_mode = config.default_mode;
+        cx.notify();
+    }
+
+    pub(super) fn permission_label(&self) -> &'static str {
+        match self.onboarding.access() {
+            Access::Explain => "Not requested",
+            Access::Settings if self.onboarding.prefs.had_access() => "Access revoked",
+            Access::Settings => "Approval needed",
+            Access::Relaunch => "Relaunch required",
+            Access::Ready => "Granted",
+        }
+    }
+
+    pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
+        self.settings(cx);
+    }
+
+    pub(super) fn clear_receiver(&mut self, cx: &mut Context<Self>) {
+        if let Some(stop) = &self.host {
+            stop.send_replace(true);
+        }
+        self.receiver = None;
+        self.cancel(cx);
+    }
+
+    pub(super) fn forget_receiver(&mut self, forgotten: [u8; 32], cx: &mut Context<Self>) {
+        if self
+            .receiver
+            .as_ref()
+            .is_some_and(|(pin, _, _)| *pin == forgotten)
+        {
+            self.clear_receiver(cx);
+        }
+    }
+
+    pub(super) fn busy(&self) -> bool {
+        self.host.is_some()
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(stop) = &self.host {
+            stop.send_replace(true);
+            self.notice = Some("Disconnecting…".into());
+        }
+        cx.notify();
+    }
 }
 
 impl Render for Hosting {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::system(window.appearance());
-        let mut section = div().flex().flex_col().gap_2().child(
-            div()
-                .text_lg()
-                .font_weight(gpui::FontWeight::SEMIBOLD)
-                .child("Host a display"),
-        );
-
-        let row = div().flex().flex_wrap().gap_2().items_center().mt_1();
-        let destination = self.receiver.as_ref().map_or_else(
-            || "Test on this Mac or select a paired receiver below.".into(),
-            |(_, name)| format!("Receiver: {name}"),
-        );
-        section = section.child(div().text_sm().text_color(palette.muted).child(destination));
+        let p = Palette::new(self.theme, window.appearance());
+        let mut section = design::panel(p);
+        let name = self
+            .receiver
+            .as_ref()
+            .map_or("This Mac", |(_, _, name)| name.as_str())
+            .to_owned();
+        let mut actions = div().flex().flex_wrap().gap_2().items_center();
         if self.host.is_some() {
+            let (state, copy, tone) = match self.session.as_ref() {
+                Some(crate::session::HostProgress::Active { kind, mode }) => {
+                    let label = if *kind == SessionKind::Extend {
+                        "Extended display"
+                    } else {
+                        "Mirrored display"
+                    };
+                    (
+                        "Connected",
+                        format!(
+                            "{label} · {} × {} · {} Hz",
+                            mode.width,
+                            mode.height,
+                            mode.refresh_millihertz / 1000
+                        ),
+                        p.success,
+                    )
+                }
+                Some(crate::session::HostProgress::Interrupted) => (
+                    "Ready to reconnect",
+                    "Waiting for the receiver to return.".into(),
+                    p.warning,
+                ),
+                Some(crate::session::HostProgress::Starting) => (
+                    "Connecting",
+                    "Preparing the requested display.".into(),
+                    p.accent,
+                ),
+                _ => (
+                    "Waiting for receiver",
+                    "Open Displays on the other computer and select this Mac.".into(),
+                    p.accent,
+                ),
+            };
             section = section
                 .child(
                     div()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .child("Display hosting is on."),
+                        .flex()
+                        .justify_between()
+                        .gap_2()
+                        .child(design::heading(name))
+                        .child(design::status(state, tone)),
                 )
-                .child(row.child(
-                    button("stop-host", "Stop session", &palette, false).on_click(cx.listener(
-                        |view, _, _, cx| {
-                            if let Some(host) = &view.host {
-                                host.send_replace(true);
-                                view.notice = Some("Stopping the display session…".into());
-                                cx.notify();
-                            }
-                        },
-                    )),
-                ));
+                .child(design::detail(copy, p))
+                .child(actions.child(design::button(
+                    "stop-host",
+                    "Disconnect",
+                    p,
+                    Button::Secondary,
+                    cx,
+                    |view, _, cx| view.stop(cx),
+                )));
         } else if let Some(kind) = self.onboarding.prefs.pending {
-            let action = match kind {
-                SessionKind::Extend => "Start extended display",
-                SessionKind::Mirror => "Start mirroring",
-            };
-            let cancel = button("cancel-host", "Cancel", &palette, false)
-                .on_click(cx.listener(|view, _, _, cx| view.cancel(cx)));
-            let (message, actions) = match self.onboarding.access() {
-                Access::Explain => (
-                    "Local Display needs Screen Recording to send the display you choose to the receiver. This session sends video only.",
-                    row.child(
-                        button(
-                            "request-recording",
-                            "Allow Screen Recording",
-                            &palette,
-                            true,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.request(cx))),
-                    ),
-                ),
-                Access::Settings => (
-                    "In Screen & System Audio Recording, turn on Local Display. If you already enabled it, quit and relaunch.",
-                    row.child(
-                        button(
-                            "open-recording-settings",
-                            "Open System Settings",
-                            &palette,
-                            true,
-                        )
-                        .on_click(cx.listener(|view, _, _, cx| view.settings(cx))),
+            let (title, message) = match self.onboarding.access() {
+                Access::Explain => {
+                    actions = actions.child(design::button(
+                        "request-recording",
+                        "Allow Screen Recording",
+                        p,
+                        Button::Primary,
+                        cx,
+                        |view, _, cx| view.request(cx),
+                    ));
+                    (
+                        "Allow Screen Recording",
+                        "macOS needs your permission to share a display. Receiving a display works without Screen Recording.",
                     )
-                    .child(
-                        button("relaunch-host", "Quit & Relaunch", &palette, false)
-                            .on_click(cx.listener(|view, _, _, cx| view.relaunch(cx))),
-                    ),
-                ),
-                Access::Relaunch => (
-                    "Screen Recording is enabled. Quit and relaunch to use it. Your selected session will be here when you return.",
-                    row.child(
-                        button("relaunch-host", "Quit & Relaunch", &palette, true)
-                            .on_click(cx.listener(|view, _, _, cx| view.relaunch(cx))),
-                    ),
-                ),
+                }
+                Access::Settings => {
+                    actions = actions
+                        .child(design::button(
+                            "recording-settings",
+                            "Open System Settings",
+                            p,
+                            Button::Primary,
+                            cx,
+                            |view, _, cx| view.settings(cx),
+                        ))
+                        .child(design::button(
+                            "retry-relaunch",
+                            "Quit & Relaunch",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            |view, _, cx| view.relaunch(cx),
+                        ));
+                    (
+                        self.permission_label(),
+                        "Enable Local Display in Screen & System Audio Recording. If you already enabled it, quit and relaunch.",
+                    )
+                }
+                Access::Relaunch => {
+                    actions = actions.child(design::button(
+                        "relaunch-host",
+                        "Quit & Relaunch",
+                        p,
+                        Button::Primary,
+                        cx,
+                        |view, _, cx| view.relaunch(cx),
+                    ));
+                    (
+                        "Restart Local Display",
+                        "Screen Recording is enabled. Your chosen mode will be ready when you reopen Local Display.",
+                    )
+                }
                 Access::Ready
                     if self.onboarding.prefs.pending_remote && self.receiver.is_none() =>
                 {
-                    ("Select the paired receiver again to resume hosting.", row)
+                    (
+                        "Resume hosting",
+                        "Select your paired receiver again to resume hosting.",
+                    )
                 }
-                Access::Ready => (
-                    "Screen Recording is ready.",
-                    row.child(
-                        button("resume-host", action, &palette, true)
-                            .on_click(cx.listener(|view, _, _, cx| view.start(cx))),
-                    ),
-                ),
+                Access::Ready => {
+                    let label = if kind == SessionKind::Extend {
+                        "Start extended display"
+                    } else {
+                        "Start mirroring"
+                    };
+                    actions = actions.child(design::button(
+                        "resume-host",
+                        label,
+                        p,
+                        Button::Primary,
+                        cx,
+                        |view, _, cx| view.start(cx),
+                    ));
+                    ("Ready to share", "Screen Recording is allowed on this Mac.")
+                }
             };
+            actions = actions.child(design::button(
+                "cancel-host",
+                "Cancel",
+                p,
+                Button::Quiet,
+                cx,
+                |view, _, cx| view.cancel(cx),
+            ));
             section = section
-                .child(div().text_sm().text_color(palette.muted).child(message))
-                .child(actions.child(cancel));
+                .child(design::heading(title))
+                .child(design::detail(message, p))
+                .child(actions);
         } else {
-            section =
-                section.child(
-                    row.child(button("extend-host", "Extend", &palette, true).on_click(
-                        cx.listener(|view, _, _, cx| view.choose(SessionKind::Extend, cx)),
-                    ))
-                    .child(
-                        button("mirror-host", "Mirror", &palette, false).on_click(
-                            cx.listener(|view, _, _, cx| view.choose(SessionKind::Mirror, cx)),
-                        ),
-                    ),
-                );
-        }
-        if self.host.is_none() && self.receiver.is_some() {
-            section = section.child(
-                button("local-test", "Use this Mac", &palette, false).on_click(cx.listener(
-                    |view, _, _, cx| {
-                        view.receiver = None;
-                        view.onboarding.prefs.pending_remote = false;
-                        view.persist();
-                        cx.notify();
-                    },
-                )),
-            );
+            section = section
+                .child(design::heading("Display session ended"))
+                .child(design::button(
+                    "dismiss-host-notice",
+                    "Dismiss",
+                    p,
+                    Button::Quiet,
+                    cx,
+                    |view, _, cx| view.cancel(cx),
+                ));
         }
         section.when_some(self.notice.clone(), |section, notice| {
-            section.child(div().text_sm().text_color(palette.text).child(notice))
+            section.child(design::notification(notice, p.warning, p))
         })
     }
 }

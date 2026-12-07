@@ -65,6 +65,7 @@ Screen\ Shot*.png
 !/docs/ROADMAP.md
 !/docs/SECURITY.md
 !/docs/STATUS.md
+!/docs/UI.md
 !/docs/architecture/
 /docs/architecture/*
 !/docs/architecture/0001-native-architecture.md

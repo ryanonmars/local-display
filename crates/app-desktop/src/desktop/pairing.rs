@@ -40,6 +40,7 @@ impl Status {
 
 pub(super) struct Service {
     pub requests: mpsc::Sender<NearbyDevice>,
+    stop: watch::Sender<bool>,
     pub states: watch::Receiver<Status>,
     pub local_fingerprint: [u8; 32],
 }
@@ -50,6 +51,7 @@ impl Service {
         let local_fingerprint = fingerprint(identity.certificate_der());
         let (requests, request_rx) = mpsc::channel(1);
         let (status, states) = watch::channel(Status::Ready);
+        let (stop, mut shutdown) = watch::channel(false);
         thread::Builder::new()
             .name("local-display-pairing".into())
             .spawn(move || {
@@ -58,7 +60,13 @@ impl Service {
                     .build()
                     .map_err(Into::into)
                     .and_then(|runtime| {
-                        runtime.block_on(serve(&name, os, &identity, &status, request_rx))
+                        runtime.block_on(async {
+                            tokio::select! {
+                                biased;
+                                _ = shutdown.wait_for(|closed| *closed) => Ok(()),
+                                result = serve(&name, os, &identity, &status, request_rx) => result,
+                            }
+                        })
                     });
                 if let Err(error) = result {
                     status.send_replace(Status::Unavailable(error.to_string()));
@@ -66,10 +74,23 @@ impl Service {
             })?;
         Ok(Self {
             requests,
+            stop,
             states,
             local_fingerprint,
         })
     }
+}
+
+impl Drop for Service {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
+}
+
+enum Attempt {
+    Closed,
+    Ignored,
+    Paired(String),
 }
 
 async fn serve(
@@ -86,14 +107,16 @@ async fn serve(
         listener.local_addr()?.port(),
         fingerprint(identity.certificate_der()),
     )?;
+    let mut next_incoming = tokio::time::Instant::now();
     loop {
         let result = tokio::select! {
             _ = status.closed() => return Ok(()),
-            result = pair_once(&listener, name, identity, status, &mut requests) => result,
+            result = pair_once(&listener, name, identity, status, &mut requests, &mut next_incoming) => result,
         };
         match result {
-            Ok(None) => return Ok(()),
-            Ok(Some(name)) => status.send_replace(Status::Paired(name)),
+            Ok(Attempt::Closed) => return Ok(()),
+            Ok(Attempt::Paired(name)) => status.send_replace(Status::Paired(name)),
+            Ok(Attempt::Ignored) => continue,
             Err(error) => status.send_replace(Status::Failed(error.to_string())),
         };
     }
@@ -105,15 +128,21 @@ async fn pair_once(
     identity: &Identity,
     status: &watch::Sender<Status>,
     requests: &mut mpsc::Receiver<NearbyDevice>,
-) -> Result<Option<String>> {
+    next_incoming: &mut tokio::time::Instant,
+) -> Result<Attempt> {
     let pending = tokio::select! {
         request = requests.recv() => {
-            let Some(peer) = request else { return Ok(None) };
+            let Some(peer) = request else { return Ok(Attempt::Closed) };
             status.send_replace(Status::Waiting);
             pairing::connect(pairing_routes(&peer), identity, name, peer.fingerprint).await?
         }
         incoming = listener.accept() => {
-            let (stream, _) = incoming?;
+            let (stream, address) = incoming?;
+            let now = tokio::time::Instant::now();
+            if !is_local_route(address.ip()) || now < *next_incoming {
+                return Ok(Attempt::Ignored);
+            }
+            *next_incoming = now + std::time::Duration::from_secs(2);
             let request = IncomingPairing::read(stream).await?;
             if !ask(status, request.name(), None).await {
                 return Err("Pairing request declined or expired.".into());
@@ -128,7 +157,7 @@ async fn pair_once(
     }
     let peer = pending.confirm(approved).await?;
     display_pairing::save_confirmed(&peer)?;
-    Ok(Some(remote_name))
+    Ok(Attempt::Paired(remote_name))
 }
 
 async fn ask(status: &watch::Sender<Status>, name: &str, code: Option<&str>) -> bool {

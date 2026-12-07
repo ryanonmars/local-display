@@ -1,10 +1,16 @@
 # Status
 
+## Desktop redesign
+
+Displays shows authenticated trusted devices that are available for the relevant role. My Devices manages online and offline trust, local nicknames and revocation. Add Device opens an expiring pairing listener only for its workflow. Settings saves the appearance, name and display defaults. The signed Mac app retains the existing host permission path. Design preview runs with in-memory fixtures. [UI and preview guide](UI.md) · [Discovery lifecycle](ARCHITECTURE.md#device-availability-and-trusted-devices)
+
+The compatibility matrix and test log distinguish redesigned UI checks from the previous physical streaming results. Physical Windows retesting of the redesign awaits Windows access. The earlier performance findings still guide the next two-computer investigation. [Compatibility](COMPATIBILITY.md) · [Tests](testing/test-results.md)
+
 ## First physical Mac-to-Windows session
 
 Automatic Wi-Fi discovery and eight-digit interactive pairing worked on the Apple Silicon Mac and Windows 11 PC. The 720p/60 extended desktop was visually confirmed and ran for ten minutes without disconnecting. Windows reported hardware decode and Direct3D presentation at 1080p/60 and 1440p/60 as well. The user described the experience as noticeably glitchy, with visible frame drops and inconsistent responsiveness. [Physical test results](testing/test-results.md#physical-mac-to-windows-wi-fi)
 
-During playback, the Windows receiver averaged 32.7, 32.0, and 20.3 presentations/s at 720p, 1080p, and 1440p respectively. Average decoder turnaround was 138.3, 115.5, and 332.6 ms. The turnaround includes waiting for output. The source of that wait and the gap between decoded and presented frames remain unresolved. The next session starts with stage-by-stage tracing and controlled replay. Smooth 1080p/60 and 1440p/60 reception take priority over Windows hosting, mobile, and additional features. [Investigation procedure](testing/windows-receiver.md#next-performance-investigation)
+During playback, the Windows receiver averaged 32.7, 32.0, and 20.3 presentations/s at 720p, 1080p, and 1440p respectively. Average decoder turnaround was 138.3, 115.5, and 332.6 ms. The turnaround includes waiting for output. The source of that wait and the gap between decoded and presented frames remain unresolved. The next two-computer performance pass starts with stage-by-stage tracing and controlled replay. Smooth 1080p/60 and 1440p/60 reception take priority over Windows hosting and mobile. [Investigation procedure](testing/windows-receiver.md#next-performance-investigation)
 
 At shutdown the user stopped the session and confirmed that macOS Displays listed only the usual screens. The Windows video receiver exited, the control window closed normally, and the Windows Local Display processes and their sockets were gone. [Shutdown check](testing/test-results.md#shutdown-check)
 

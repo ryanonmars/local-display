@@ -1,65 +1,177 @@
+mod design;
+mod design_preview;
 #[cfg(target_os = "macos")]
 mod hosting;
 mod pairing;
 #[cfg(any(target_os = "macos", test))]
 mod permission;
-#[cfg(all(windows, target_arch = "x86_64"))]
+mod presence;
+#[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod receiver;
+mod screens;
 
+use design::Palette;
 use display_core::config::Config;
 use display_discovery::{NearbyDevice, OperatingSystem};
-use display_pairing::PairedDevice;
+use display_pairing::{DevicePlatform, PairedDevice};
+use display_protocol::{DisplayMode, SessionKind};
 use gpui::{
-    App, Application, Bounds, Context, Rgba, TitlebarOptions, Window, WindowAppearance,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    App, AppContext, Application, Bounds, Context, FocusHandle, KeyBinding, TitlebarOptions,
+    Window, WindowBounds, WindowOptions, actions, px, size,
 };
+use presence::{AvailableDevice, PairingDiscovery, Presence};
 use raw_window_handle::HasWindowHandle;
 use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc, time::Duration};
-use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 
-struct Desktop {
-    name: String,
-    scan: Scan,
-    scanning: bool,
-    pairing_status: pairing::Status,
-    pairing_requests: Option<mpsc::Sender<NearbyDevice>>,
-    local_fingerprint: Option<[u8; 32]>,
-    trusted: BTreeMap<[u8; 32], PairedDevice>,
-    #[cfg(target_os = "macos")]
-    hosting: gpui::Entity<hosting::Hosting>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    receiver: gpui::Entity<receiver::ReceiverControl>,
+actions!(
+    local_display,
+    [NextControl, PreviousControl, Dismiss, PreviewResize]
+);
+
+type Pin = [u8; 32];
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Displays,
+    Devices,
+    Settings,
 }
 
-enum Scan {
-    Idle,
-    Done(Vec<NearbyDevice>),
-    Failed,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Dialog {
+    Add,
+    Device(Pin),
+    Forget(Pin),
+    Connect(Pin),
+    DeviceName,
+    Nickname(Pin),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Resolution,
+    Refresh,
+}
+
+struct Desktop {
+    config: Config,
+    page: Page,
+    dialog: Option<Dialog>,
+    destination: Option<Pin>,
+    kind: SessionKind,
+    receive_session: bool,
+    mode: DisplayMode,
+    picker: Option<Picker>,
+    focus: FocusHandle,
+    input_focus: FocusHandle,
+    input: String,
+    select_all: bool,
+    notice: Option<(String, bool)>,
+    advanced: bool,
+    live: Option<Live>,
+    preview: Option<design_preview::Preview>,
+    trusted: BTreeMap<Pin, PairedDevice>,
+    available: BTreeMap<Pin, AvailableDevice>,
+}
+
+#[derive(Default)]
+struct Live {
+    presence: Option<Presence>,
+    pairing: Option<(pairing::Service, PairingDiscovery)>,
+    pair_generation: u64,
+    pair_status: Option<pairing::Status>,
+    nearby: Vec<NearbyDevice>,
+    #[cfg(target_os = "macos")]
+    hosting: Option<gpui::Entity<hosting::Hosting>>,
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    receiver: Option<gpui::Entity<receiver::ReceiverControl>>,
 }
 
 impl Desktop {
-    fn open_network(&mut self, cx: &mut Context<Self>) {
-        self.trusted = display_pairing::trusted_fingerprints().unwrap_or_default();
-        match pairing::Service::start(self.name.clone(), desktop_os()) {
-            Ok(service) => {
-                self.pairing_requests = Some(service.requests);
-                self.local_fingerprint = Some(service.local_fingerprint);
-                let mut states = service.states;
+    fn new(
+        config: Config,
+        preview: bool,
+        use_services: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        if use_services {
+            cx.observe_window_activation(window, |view, window, cx| {
+                if window.is_window_active() {
+                    view.refresh_trust(cx);
+                }
+            })
+            .detach();
+        }
+        let mut this = Self {
+            page: Page::Displays,
+            dialog: None,
+            destination: None,
+            kind: config.default_kind,
+            receive_session: cfg!(windows),
+            mode: config.default_mode,
+            config,
+            focus,
+            input_focus: cx.focus_handle(),
+            input: String::new(),
+            select_all: false,
+            notice: None,
+            advanced: false,
+            picker: None,
+            live: None,
+            preview: preview.then(design_preview::Preview::default),
+            trusted: BTreeMap::new(),
+            available: BTreeMap::new(),
+        };
+        if use_services {
+            this.live = Some(Live {
+                #[cfg(target_os = "macos")]
+                hosting: Some(cx.new(|cx| hosting::Hosting::new(window, cx))),
+                #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+                receiver: Some(cx.new(receiver::ReceiverControl::new)),
+                ..Live::default()
+            });
+            #[cfg(target_os = "macos")]
+            if let Some(hosting) = this.hosting() {
+                hosting.update(cx, |host, cx| host.set_preferences(&this.config, cx));
+            }
+            #[cfg(target_os = "macos")]
+            if let Some(hosting) = this.hosting() {
+                cx.observe(&hosting, |_, _, cx| cx.notify()).detach();
+            }
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            if let Some(receiver) = this.receiver() {
+                receiver.update(cx, |view, cx| {
+                    view.set_theme(this.config.appearance, cx);
+                    view.set_mode(this.config.default_mode);
+                });
+                cx.observe(&receiver, |_, _, cx| cx.notify()).detach();
+            }
+            this.reload_trust(cx);
+            this.start_presence(cx);
+        }
+        this
+    }
+
+    fn start_presence(&mut self, cx: &mut Context<Self>) {
+        let Some(live) = &mut self.live else { return };
+        match Presence::start(desktop_os()) {
+            Ok(presence) => {
+                let mut updates = presence.snapshots();
+                live.presence = Some(presence);
                 cx.spawn(async move |view, cx| {
-                    while states.changed().await.is_ok() {
-                        let state = states.borrow_and_update().clone();
+                    while updates.changed().await.is_ok() {
+                        let available = updates.borrow_and_update().clone();
                         if view
                             .update(cx, |view, cx| {
-                                if matches!(state, pairing::Status::Paired(_)) {
-                                    view.trusted =
-                                        display_pairing::trusted_fingerprints().unwrap_or_default();
-                                    #[cfg(all(windows, target_arch = "x86_64"))]
-                                    view.receiver
-                                        .update(cx, |receiver, cx| receiver.reload_trust(cx));
-                                }
-                                view.pairing_status = state;
-                                cx.notify();
+                                view.available = available;
+                                view.reload_trust(cx);
                             })
                             .is_err()
                         {
@@ -69,90 +181,358 @@ impl Desktop {
                 })
                 .detach();
             }
-            Err(error) => self.pairing_status = pairing::Status::Unavailable(error.to_string()),
+            Err(error) => tracing::warn!(%error, "could not start local device discovery"),
         }
-        self.browse(cx);
-        cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor().timer(Duration::from_secs(8)).await;
-                if view.update(cx, |view, cx| view.browse(cx)).is_err() {
-                    break;
+    }
+
+    fn reload_trust(&mut self, cx: &mut Context<Self>) {
+        if self.live.is_none() {
+            return;
+        }
+        match display_pairing::trusted_fingerprints() {
+            Ok(trusted) => self.trusted = trusted,
+            Err(error) => {
+                self.trusted.clear();
+                tracing::warn!(%error, "could not read trusted devices");
+            }
+        }
+        let platform_updates = self
+            .available
+            .iter()
+            .filter_map(|(pin, peer)| {
+                let platform = match peer.os {
+                    OperatingSystem::Mac => DevicePlatform::Mac,
+                    OperatingSystem::Windows => DevicePlatform::Windows,
+                };
+                self.trusted
+                    .get(pin)
+                    .filter(|device| device.platform != Some(platform))
+                    .map(|_| (*pin, platform))
+            })
+            .collect::<Vec<_>>();
+        for (pin, platform) in platform_updates {
+            if display_pairing::record_trusted_device_platform(pin, platform).is_ok()
+                && let Some(device) = self.trusted.get_mut(&pin)
+            {
+                device.platform = Some(platform);
+            }
+        }
+        cx.notify();
+    }
+
+    fn refresh_trust(&mut self, cx: &mut Context<Self>) {
+        self.reload_trust(cx);
+        if let Some(presence) = self.live.as_ref().and_then(|live| live.presence.as_ref()) {
+            presence.refresh_trust();
+        }
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+        if let Some(receiver) = self.receiver() {
+            receiver.update(cx, |control, cx| control.reload_trust(cx));
+        }
+    }
+
+    fn add_device(&mut self, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::Add);
+        self.picker = None;
+        let Some(live) = &mut self.live else {
+            if let Some(preview) = &mut self.preview {
+                preview.pair = design_preview::Pair::Nearby;
+            }
+            cx.notify();
+            return;
+        };
+        if live.pairing.is_some() {
+            return;
+        }
+        live.pair_status = None;
+        live.nearby.clear();
+        live.pair_generation += 1;
+        let generation = live.pair_generation;
+        let start = || -> Result<_, Box<dyn Error + Send + Sync>> {
+            let discovery = PairingDiscovery::start()?;
+            let service =
+                pairing::Service::start(self.config.device_name().to_owned(), desktop_os())?;
+            Ok((service, discovery))
+        };
+        match start() {
+            Ok((service, discovery)) => {
+                let mut states = service.states.clone();
+                let mut snapshots = discovery.snapshots();
+                live.pairing = Some((service, discovery));
+                cx.spawn(async move |view, cx| {
+                    while states.changed().await.is_ok() {
+                        let state = states.borrow_and_update().clone();
+                        let Ok(keep) =
+                            view.update(cx, |view, cx| view.pair_state(generation, state, cx))
+                        else {
+                            break;
+                        };
+                        if !keep {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                cx.spawn(async move |view, cx| {
+                    while snapshots.changed().await.is_ok() {
+                        let peers = snapshots.borrow_and_update().clone();
+                        let Ok(keep) = view.update(cx, |view, cx| {
+                            let Some(live) = view.live.as_mut().filter(|live| {
+                                live.pair_generation == generation && live.pairing.is_some()
+                            }) else {
+                                return false;
+                            };
+                            live.nearby = peers;
+                            cx.notify();
+                            true
+                        }) else {
+                            break;
+                        };
+                        if !keep {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_secs(180))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        if let Some(live) = view.live.as_mut().filter(|live| {
+                            live.pair_generation == generation && live.pairing.is_some()
+                        }) {
+                            live.pairing = None;
+                            live.nearby.clear();
+                            live.pair_status = Some(pairing::Status::Failed(
+                                "Pairing mode expired. Open it again to add a device.".into(),
+                            ));
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            Err(error) => live.pair_status = Some(pairing::Status::Unavailable(error.to_string())),
+        }
+        cx.notify();
+    }
+
+    fn pair_state(
+        &mut self,
+        generation: u64,
+        state: pairing::Status,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(live) = self
+            .live
+            .as_mut()
+            .filter(|live| live.pair_generation == generation && live.pairing.is_some())
+        else {
+            return false;
+        };
+        let paired = matches!(state, pairing::Status::Paired(_));
+        let stopped = paired || matches!(state, pairing::Status::Unavailable(_));
+        live.pair_status = Some(state);
+        if stopped {
+            live.pairing = None;
+        }
+        if paired {
+            self.refresh_trust(cx);
+        }
+        cx.notify();
+        !stopped
+    }
+
+    fn begin_pairing(&mut self, device: NearbyDevice, cx: &mut Context<Self>) {
+        if let Some(preview) = &mut self.preview {
+            preview.pair = design_preview::Pair::Code;
+        } else if let Some(live) = &mut self.live
+            && !live.pair_status.as_ref().is_some_and(pairing::Status::busy)
+            && let Some((service, _)) = &live.pairing
+            && service.requests.try_send(device).is_ok()
+        {
+            live.pair_status = Some(pairing::Status::Waiting);
+        }
+        cx.notify();
+    }
+
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::Add)
+            && let Some(live) = &mut self.live
+        {
+            if let Some(pairing::Status::Paired(name)) = &live.pair_status {
+                self.notice = Some((format!("{name} was added to My Devices."), false));
+                self.page = Page::Displays;
+            }
+            live.pair_generation += 1;
+            live.pair_status = None;
+            live.pairing = None;
+            live.nearby.clear();
+        }
+        self.dialog = None;
+        self.picker = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn connect(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if let Some(preview) = &mut self.preview {
+            preview.session = Some(design_preview::Session::Connecting);
+            self.destination = Some(pin);
+            self.dialog = None;
+            cx.notify();
+            return;
+        }
+        let Some((trusted, available)) = self.trusted.get(&pin).zip(self.available.get(&pin))
+        else {
+            self.notice = Some((
+                "This device is offline. It will reappear when it is available.".into(),
+                true,
+            ));
+            self.dialog = None;
+            cx.notify();
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        if !self.receive_session {
+            if !available.can_receive {
+                return;
+            }
+            let Some(hosting) = self.hosting().filter(|view| !view.read(cx).busy()) else {
+                return;
+            };
+            hosting.update(cx, |host, cx| {
+                host.set_receiver(pin, &trusted.label, &trusted.name, cx);
+                host.choose(self.kind, cx);
+            });
+            self.dialog = None;
+            self.destination = Some(pin);
+            cx.notify();
+            return;
+        }
+        if available.can_host
+            && let Some(receiver) = self.receiver().filter(|view| !view.read(cx).busy())
+        {
+            receiver.update(cx, |view, cx| {
+                view.set_target(
+                    available.addresses.clone(),
+                    pin,
+                    &trusted.label,
+                    &trusted.name,
+                    cx,
+                );
+                view.set_mode(self.mode);
+                view.connect(self.kind, cx);
+            });
+        } else {
+            return;
+        }
+        self.dialog = None;
+        self.destination = Some(pin);
+        cx.notify();
+    }
+
+    fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = match self.dialog {
+            Some(Dialog::DeviceName) => {
+                let mut new = self.config.clone();
+                match new.set_device_name(&self.input) {
+                    Ok(()) => {
+                        if self.apply_config(new, cx) {
+                            Ok(())
+                        } else {
+                            return;
+                        }
+                    }
+                    Err(error) => Err(error.to_string()),
                 }
             }
-        })
-        .detach();
-    }
-
-    fn browse(&mut self, cx: &mut Context<Self>) {
-        if self.scanning {
-            return;
-        }
-        self.scanning = true;
-        cx.notify();
-
-        let (send, receive) = oneshot::channel();
-        let worker = std::thread::Builder::new()
-            .name("local-display-discovery".into())
-            .spawn(move || {
-                let result = display_discovery::scan_pairing().inspect_err(|error| {
-                    tracing::warn!(%error, "local discovery failed");
-                });
-                let _ = send.send(result);
-            });
-        if let Err(error) = worker {
-            tracing::warn!(%error, "could not start discovery worker");
-            self.scan = Scan::Failed;
-            self.scanning = false;
-            return;
-        }
-
-        cx.spawn(async move |this, cx| {
-            let result = receive.await;
-            let _ = this.update(cx, |this, cx| {
-                this.scanning = false;
-                this.scan = match result {
-                    Ok(Ok(mut peers)) => {
-                        peers.retain(|peer| {
-                            peer.fingerprint != this.local_fingerprint
-                                && pairing::pairing_routes(peer).next().is_some()
-                        });
-                        Scan::Done(peers)
-                    }
-                    _ => Scan::Failed,
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn select_device(&mut self, peer: NearbyDevice, cx: &mut Context<Self>) {
-        if self.pairing_status.busy() {
-            return;
-        }
-        if let Some(device) = peer.fingerprint.and_then(|pin| self.trusted.get(&pin)) {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if peer.os == OperatingSystem::Mac {
-                let routes = pairing::pairing_routes(&peer)
-                    .map(|mut route| {
-                        route.set_port(crate::session::DISPLAY_PORT);
-                        route
-                    })
-                    .collect();
-                self.receiver.update(cx, |receiver, cx| {
-                    receiver.set_target(routes, &device.label, &device.name, cx)
-                });
+            Some(Dialog::Nickname(pin)) => {
+                if self.preview.is_some() {
+                    Config::new(&self.input)
+                        .map(|validated| {
+                            if let Some(device) = self.trusted.get_mut(&pin) {
+                                device.name = validated.device_name().to_owned();
+                            }
+                        })
+                        .map_err(|e| e.to_string())
+                } else {
+                    display_pairing::rename_trusted_device(pin, &self.input)
+                        .map_err(|e| e.to_string())
+                }
             }
-            #[cfg(target_os = "macos")]
-            self.hosting.update(cx, |hosting, cx| {
-                hosting.set_receiver(&device.label, &device.name, cx)
-            });
-        } else if let Some(requests) = &self.pairing_requests
-            && requests.try_send(peer).is_ok()
-        {
-            self.pairing_status = pairing::Status::Waiting;
-            cx.notify();
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                self.reload_trust(cx);
+                self.close_dialog(window, cx);
+            }
+            Err(error) => self.notice = Some((error, true)),
         }
+        cx.notify();
+    }
+
+    fn forget(&mut self, pin: Pin, window: &mut Window, cx: &mut Context<Self>) {
+        if self.preview.is_none() {
+            #[cfg(target_os = "macos")]
+            if let Some(host) = self.hosting() {
+                host.update(cx, |host, cx| host.forget_receiver(pin, cx));
+            }
+            #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+            if let Some(view) = self.receiver() {
+                view.update(cx, |view, cx| view.revoke_peer(pin, cx));
+            }
+            if let Err(error) = display_pairing::forget_trusted_device(pin) {
+                self.notice = Some((error.to_string(), true));
+                cx.notify();
+                return;
+            }
+        }
+        self.available.remove(&pin);
+        self.trusted.remove(&pin);
+        if self.destination == Some(pin) {
+            self.destination = None;
+        }
+        self.refresh_trust(cx);
+        self.close_dialog(window, cx);
+    }
+
+    fn apply_config(&mut self, candidate: Config, cx: &mut Context<Self>) -> bool {
+        if self.live.is_some()
+            && let Err(error) = Config::path().and_then(|path| candidate.save(&path))
+        {
+            self.notice = Some((error.to_string(), true));
+            cx.notify();
+            return false;
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(hosting) = self.hosting() {
+            hosting.update(cx, |host, cx| host.set_preferences(&candidate, cx));
+        }
+        #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+        if let Some(receiver) = self.receiver() {
+            receiver.update(cx, |view, cx| {
+                view.set_theme(candidate.appearance, cx);
+                if !view.busy() {
+                    view.set_mode(candidate.default_mode);
+                }
+            });
+        }
+        self.config = candidate;
+        cx.notify();
+        true
+    }
+
+    #[cfg(target_os = "macos")]
+    fn hosting(&self) -> Option<gpui::Entity<hosting::Hosting>> {
+        self.live.as_ref()?.hosting.clone()
+    }
+
+    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
+    fn receiver(&self) -> Option<gpui::Entity<receiver::ReceiverControl>> {
+        self.live.as_ref()?.receiver.clone()
     }
 }
 
@@ -164,227 +544,17 @@ fn desktop_os() -> OperatingSystem {
     }
 }
 
-struct Palette {
-    background: Rgba,
-    text: Rgba,
-    muted: Rgba,
-    border: Rgba,
-    accent: Rgba,
-    button_text: Rgba,
+fn known_platform(device: &PairedDevice) -> Option<OperatingSystem> {
+    device.platform.map(|platform| match platform {
+        DevicePlatform::Mac => OperatingSystem::Mac,
+        DevicePlatform::Windows => OperatingSystem::Windows,
+    })
 }
 
-impl Palette {
-    fn system(appearance: WindowAppearance) -> Self {
-        match appearance {
-            WindowAppearance::Dark | WindowAppearance::VibrantDark => Self {
-                background: rgb(0x15191e),
-                text: rgb(0xf2f5f8),
-                muted: rgb(0xa5b1bd),
-                border: rgb(0x39434e),
-                accent: rgb(0x9ecafa),
-                button_text: rgb(0x10233a),
-            },
-            _ => Self {
-                background: rgb(0xf7f9fc),
-                text: rgb(0x142132),
-                muted: rgb(0x4c5b6e),
-                border: rgb(0xd2dae4),
-                accent: rgb(0x174c82),
-                button_text: rgb(0xffffff),
-            },
-        }
-    }
-}
-
-impl Render for Desktop {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::system(window.appearance());
-        let scanning = self.scanning;
-        let status = match &self.scan {
-            Scan::Idle => "Looking for devices on this network…",
-            Scan::Done(peers) if peers.is_empty() => "No nearby devices found.",
-            Scan::Done(_) => "Select a device to pair or use it.",
-            Scan::Failed => "Local discovery failed. Try scanning again.",
-        };
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child("This computer"),
-            )
-            .child(
-                div()
-                    .text_2xl()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(self.name.clone()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child(desktop_os().label()),
-            )
-            .map(|content| {
-                #[cfg(target_os = "macos")]
-                let content = content
-                    .child(div().my_4().border_t_1().border_color(palette.border))
-                    .child(self.hosting.clone());
-                content
-            })
-            .child(div().my_4().border_t_1().border_color(palette.border))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Nearby devices"),
-                    )
-                    .when(scanning, |row| {
-                        row.child(div().text_sm().text_color(palette.muted).child("Scanning…"))
-                    })
-                    .when(!scanning, |row| {
-                        row.child(
-                            div()
-                                .id("scan")
-                                .cursor_pointer()
-                                .rounded_md()
-                                .px_3()
-                                .py_2()
-                                .bg(palette.accent)
-                                .text_color(palette.button_text)
-                                .text_sm()
-                                .hover(|button| button.opacity(0.86))
-                                .on_click(cx.listener(|this, _, _, cx| this.browse(cx)))
-                                .child("Scan network"),
-                        )
-                    }),
-            )
-            .child(div().text_sm().text_color(palette.muted).child(status));
-        let message = match &self.pairing_status {
-            pairing::Status::Ready => None,
-            pairing::Status::Waiting => Some("Waiting for the other device…".into()),
-            pairing::Status::Confirming => Some("Waiting for the other device to confirm…".into()),
-            pairing::Status::Paired(name) => Some(format!("Paired with {name}.")),
-            pairing::Status::Unavailable(error) | pairing::Status::Failed(error) => {
-                Some(error.clone())
-            }
-            pairing::Status::Prompt { name, code, answer } => {
-                let message = if code.is_some() {
-                    format!("Confirm that {name} displays the same pairing code.")
-                } else {
-                    format!("{name} wants to pair with this computer.")
-                };
-                let yes = answer.clone();
-                let no = answer.clone();
-                content = content
-                    .child(div().text_sm().child(message))
-                    .when_some(code.clone(), |content, code| {
-                        let (first, last) = code.split_at(4);
-                        content.child(
-                            div()
-                                .text_2xl()
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(format!("{first} {last}")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                action(
-                                    "pair-yes",
-                                    if code.is_some() {
-                                        "Codes match"
-                                    } else {
-                                        "Continue"
-                                    },
-                                    &palette,
-                                )
-                                .on_click(move |_, _, _| {
-                                    yes.send_if_modified(|value| choose(value, true));
-                                }),
-                            )
-                            .child(action("pair-no", "Decline", &palette).on_click(
-                                move |_, _, _| {
-                                    no.send_if_modified(|value| choose(value, false));
-                                },
-                            )),
-                    );
-                None
-            }
-        };
-        if let Some(message) = message {
-            content = content.child(div().text_sm().child(message));
-        }
-        if let Scan::Done(peers) = &self.scan {
-            for (index, peer) in peers.iter().enumerate() {
-                let known = peer.fingerprint.and_then(|pin| self.trusted.get(&pin));
-                let paired = known.is_some();
-                let actionable = !paired
-                    || desktop_os() == OperatingSystem::Mac
-                    || peer.os == OperatingSystem::Mac;
-                let selected = peer.clone();
-                let row = div()
-                    .id(("nearby-device", index))
-                    .flex()
-                    .justify_between()
-                    .gap_3()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(palette.border)
-                    .child(
-                        div()
-                            .truncate()
-                            .child(known.map_or(&peer.name, |device| &device.name).clone()),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.muted)
-                            .child(peer.os.label()),
-                    );
-                content =
-                    content.child(row.when(!self.pairing_status.busy() && actionable, |row| {
-                        row.child(
-                            action(
-                                ("select-peer", index),
-                                if paired { "Use" } else { "Pair" },
-                                &palette,
-                            )
-                            .on_click(cx.listener(
-                                move |view, _, _, cx| view.select_device(selected.clone(), cx),
-                            )),
-                        )
-                    }));
-            }
-        }
-        let body = div()
-            .id("desktop")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(palette.background)
-            .text_color(palette.text)
-            .p_6()
-            .child(content);
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        let body = body.child(
-            div()
-                .mt_6()
-                .border_t_1()
-                .border_color(palette.border)
-                .pt_4()
-                .child(self.receiver.clone()),
-        );
-        body
+fn relevant(peer: &AvailableDevice) -> bool {
+    match desktop_os() {
+        OperatingSystem::Mac => peer.can_receive || peer.can_host,
+        OperatingSystem::Windows => peer.can_host,
     }
 }
 
@@ -394,24 +564,6 @@ fn choose(value: &mut Option<bool>, decision: bool) -> bool {
     }
     *value = Some(decision);
     true
-}
-
-fn action(
-    id: impl Into<gpui::ElementId>,
-    label: &'static str,
-    palette: &Palette,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .rounded_md()
-        .px_3()
-        .py_2()
-        .text_sm()
-        .bg(palette.accent)
-        .text_color(palette.button_text)
-        .hover(|button| button.opacity(0.86))
-        .child(label)
 }
 
 fn system_name() -> String {
@@ -430,6 +582,7 @@ fn system_name() -> String {
         .unwrap_or_else(|| "Local computer".into())
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn device_name() -> String {
     let prefs = Config::path().and_then(|path| Config::load(&path));
     match prefs {
@@ -452,69 +605,93 @@ pub fn init_tracing() {
         .init();
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Launch {
+    Normal,
+    Smoke,
+    Video,
+    VideoSmoke,
+    Design,
+}
+
+impl Launch {
+    fn parse(arguments: &[std::ffi::OsString]) -> Option<Self> {
+        match arguments {
+            [] => Some(Self::Normal),
+            [flag] if flag == "--smoke-test" => Some(Self::Smoke),
+            [flag] if flag == "--design-preview" => Some(Self::Design),
+            [flag] if cfg!(target_os = "macos") && flag == "--video-preview" => Some(Self::Video),
+            [preview, smoke]
+                if cfg!(target_os = "macos")
+                    && preview == "--video-preview"
+                    && smoke == "--smoke-test" =>
+            {
+                Some(Self::VideoSmoke)
+            }
+            _ => None,
+        }
+    }
+
+    fn live(self) -> bool {
+        self == Self::Normal
+    }
+}
+
 pub fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    let (smoke, preview) = match arguments.as_slice() {
-        [] => (false, false),
-        [flag] if flag == "--smoke-test" => (true, false),
-        #[cfg(target_os = "macos")]
-        [flag] if flag == "--video-preview" => (false, true),
-        #[cfg(target_os = "macos")]
-        [preview, smoke] if preview == "--video-preview" && smoke == "--smoke-test" => (true, true),
-        [flag, name] if flag == "--set-name" => {
-            Config::new(name.to_str().ok_or("Device name must be valid UTF-8")?)?
-                .save(&Config::path()?)?;
-            return Ok(());
-        }
-        _ => return Err(if cfg!(target_os = "macos") {
-                "Usage: display-desktop [--smoke-test | --set-name NAME | --video-preview [--smoke-test]]"
-            } else {
-                "Usage: display-desktop [--smoke-test | --set-name NAME]"
-            }.into()),
+    if let [flag, name] = arguments.as_slice()
+        && flag == "--set-name"
+    {
+        let path = Config::path()?;
+        let mut config = Config::load(&path)?.unwrap_or(Config::new(&system_name())?);
+        config.set_device_name(name.to_str().ok_or("Device name must be valid UTF-8")?)?;
+        config.save(&path)?;
+        return Ok(());
+    }
+    let mode = Launch::parse(&arguments).ok_or(if cfg!(target_os = "macos") {
+        "Usage: display-desktop [--smoke-test | --design-preview | --set-name NAME | --video-preview [--smoke-test]]"
+    } else {
+        "Usage: display-desktop [--smoke-test | --design-preview | --set-name NAME]"
+    })?;
+    let design_preview = mode == Launch::Design;
+    let smoke = matches!(mode, Launch::Smoke | Launch::VideoSmoke);
+    let preview = matches!(mode, Launch::Video | Launch::VideoSmoke);
+    let config = if design_preview {
+        Config::new("MacBook Pro")?
+    } else {
+        Config::path()
+            .and_then(|path| Config::load(&path))
+            .unwrap_or_else(|error| {
+                tracing::warn!(%error, "could not load preferences");
+                None
+            })
+            .unwrap_or(Config::new(&system_name())?)
     };
-    let name = device_name();
 
     let opened = Rc::new(Cell::new(false));
     let result = opened.clone();
     let drawn = Rc::new(Cell::new(!preview));
     let presented = drawn.clone();
-    Application::new().run(move |cx: &mut App| {
-        let height = if smoke && cfg!(target_os = "macos") { 390. } else { 560. };
-        let bounds = Bounds::centered(None, size(px(540.), px(height)), cx);
+    Application::new().with_assets(design::Assets).run(move |cx: &mut App| {
+        cx.bind_keys([
+            KeyBinding::new("tab", NextControl, None),
+            KeyBinding::new("shift-tab", PreviousControl, None),
+            KeyBinding::new("escape", Dismiss, None),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-0" } else { "ctrl-0" }, PreviewResize, None),
+        ]);
+        let bounds = Bounds::centered(None, size(px(820.), px(570.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(600.), px(420.))),
             titlebar: Some(TitlebarOptions {
-                title: Some("Local Display".into()),
+                title: Some(if design_preview { "Local Display – Design Preview" } else { "Local Display" }.into()),
+                appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
             ..Default::default()
         };
         let window = cx.open_window(options, |window, cx| {
-            #[cfg(target_os = "macos")]
-            let hosting = cx.new(|cx| hosting::Hosting::new(window, cx));
-            #[cfg(not(target_os = "macos"))]
-            let _ = window;
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            let receiver = cx.new(receiver::ReceiverControl::new);
-            cx.new(|cx| {
-                let mut desktop = Desktop {
-                name,
-                scan: Scan::Idle,
-                scanning: false,
-                pairing_status: pairing::Status::Ready,
-                pairing_requests: None,
-                local_fingerprint: None,
-                trusted: BTreeMap::new(),
-                #[cfg(target_os = "macos")]
-                hosting,
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                receiver,
-                };
-                if !smoke {
-                    desktop.open_network(cx);
-                }
-                desktop
-            })
+            cx.new(|cx| Desktop::new(config, design_preview, mode.live(), window, cx))
         });
         match window {
             Ok(window) => {
@@ -572,4 +749,29 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         return Err("The synthetic video preview did not render".into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_normal_launch_can_construct_live_services() {
+        let preview = Launch::parse(&["--design-preview".into()]).unwrap();
+        assert_eq!(preview, Launch::Design);
+        assert!(!preview.live());
+        assert!(!Launch::Smoke.live());
+        assert!(!Launch::Video.live());
+        assert!(!Launch::VideoSmoke.live());
+        assert!(Launch::parse(&[]).unwrap().live());
+        assert!(Launch::parse(&["--design-preview".into(), "--receive".into()]).is_none());
+    }
+
+    #[test]
+    fn pairing_decision_cannot_be_replaced() {
+        let mut decision = None;
+        assert!(choose(&mut decision, false));
+        assert!(!choose(&mut decision, true));
+        assert_eq!(decision, Some(false));
+    }
 }

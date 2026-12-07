@@ -33,6 +33,10 @@ impl Preferences {
         }
     }
 
+    pub(super) fn had_access(self) -> bool {
+        self.had_access
+    }
+
     pub(crate) fn bits(self) -> u32 {
         let session = match self.pending {
             Some(SessionKind::Extend) => 1,

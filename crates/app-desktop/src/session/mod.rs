@@ -5,13 +5,15 @@ mod lifecycle_check;
 mod receive;
 #[cfg(target_os = "macos")]
 mod window;
+#[cfg(target_os = "macos")]
+pub(crate) use window::receiver_overlay_preview;
 
 #[cfg(target_os = "macos")]
 use display_platform_macos::stream::capture_access_available;
 use display_protocol::{DisplayMode, SessionKind};
 #[cfg(target_os = "macos")]
-use display_transport::{Identity, TrustedPeer, fingerprint};
-use display_transport::{PairedEndpoint, is_local_route};
+use display_transport::{Identity, fingerprint};
+use display_transport::{PairedEndpoint, TrustedPeer, is_local_route};
 use std::{
     error::Error,
     ffi::{OsStr, OsString},
@@ -97,30 +99,51 @@ fn loopback(args: &[OsString]) -> SessionResult {
 }
 
 #[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub(crate) enum HostProgress {
+    Waiting,
+    Starting,
+    Active {
+        kind: SessionKind,
+        mode: DisplayMode,
+    },
+    Interrupted,
+}
+
+#[cfg(target_os = "macos")]
 pub(crate) fn open_local_host(
     cx: &mut gpui::App,
-    kind: SessionKind,
+    request: Request,
+    progress: watch::Sender<HostProgress>,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
-    let request = Request {
-        kind,
-        mode: DEFAULT_MODE,
-    };
-    window::open(cx, request, true, loopback_worker(request))
+    window::open(
+        cx,
+        request,
+        true,
+        loopback_worker_with_progress(request, Some(progress)),
+    )
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn open_paired_host(
     label: &str,
+    expected: [u8; 32],
     kind: SessionKind,
+    progress: watch::Sender<HostProgress>,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
     let identity = display_pairing::load_identity()?;
     let trusted = display_pairing::load_trusted_peer(label)?;
+    if trusted.fingerprint() != expected {
+        return Err(
+            "This device’s trusted identity changed. Select it again before sharing.".into(),
+        );
+    }
     let (stop, cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -130,7 +153,7 @@ pub(crate) fn open_paired_host(
                 runtime.block_on(async move {
                     let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
                     let endpoint = PairedEndpoint::bind(address, &identity, &trusted)?;
-                    host::serve(endpoint, cancel, kind, false).await
+                    host::serve_with_progress(endpoint, cancel, kind, false, Some(&progress)).await
                 })
             });
             let _ = finished.send(result);
@@ -141,6 +164,14 @@ pub(crate) fn open_paired_host(
 #[cfg(target_os = "macos")]
 fn loopback_worker(
     request: Request,
+) -> impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult + Send {
+    loopback_worker_with_progress(request, None)
+}
+
+#[cfg(target_os = "macos")]
+fn loopback_worker_with_progress(
+    request: Request,
+    progress: Option<watch::Sender<HostProgress>>,
 ) -> impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult + Send {
     move |stop, state, paint| {
         runtime()?.block_on(async move {
@@ -157,8 +188,10 @@ fn loopback_worker(
                 host_stop_tx.send_replace(true);
                 result
             };
-            let (host_result, receiver_result) =
-                tokio::join!(host::serve(host, host_stop, request.kind, true), receiving);
+            let (host_result, receiver_result) = tokio::join!(
+                host::serve_with_progress(host, host_stop, request.kind, true, progress.as_ref()),
+                receiving
+            );
             host_result?;
             receiver_result
         })
@@ -237,9 +270,15 @@ fn paired_receiver(args: &[OsString]) -> SessionResult {
                     stop_tx.send_replace(true);
                 }
             });
-            let result = receive_windows(&[address], label, request, stop, |status| {
-                tracing::info!("{status}");
-            })
+            let result = receive_windows(
+                &[address],
+                &display_pairing::load_trusted_peer(label)?,
+                request,
+                stop,
+                |status| {
+                    tracing::info!("{status}");
+                },
+            )
             .await;
             signal.abort();
             result
@@ -247,38 +286,71 @@ fn paired_receiver(args: &[OsString]) -> SessionResult {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn open_paired_receiver(
+    cx: &mut gpui::App,
+    routes: Vec<SocketAddr>,
+    peer: TrustedPeer,
+    request: Request,
+    status: impl FnMut(String) + Send + 'static,
+) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
+    let address = *routes.first().ok_or("No receiver route is available.")?;
+    window::open(cx, request, false, move |stop, state, paint| {
+        runtime()?.block_on(async move {
+            let endpoint = receiver_endpoint_for(address, &peer)?;
+            receive::run_with_status(
+                endpoint,
+                &routes,
+                request,
+                stop,
+                (state, paint),
+                false,
+                status,
+            )
+            .await
+        })
+    })
+}
+
+#[cfg(target_os = "macos")]
 fn receiver_endpoint(address: SocketAddr, label: &str) -> SessionResult<PairedEndpoint> {
+    receiver_endpoint_for(address, &display_pairing::load_trusted_peer(label)?)
+}
+
+fn receiver_endpoint_for(
+    address: SocketAddr,
+    trusted: &TrustedPeer,
+) -> SessionResult<PairedEndpoint> {
     let identity = display_pairing::load_identity()?;
-    let trusted = display_pairing::load_trusted_peer(label)?;
     let local = match address {
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    Ok(PairedEndpoint::bind(local, &identity, &trusted)?)
+    Ok(PairedEndpoint::bind(local, &identity, trusted)?)
 }
 
 #[cfg(target_os = "windows")]
 async fn receive_windows(
     addresses: &[SocketAddr],
-    label: &str,
+    peer: &TrustedPeer,
     request: Request,
     stop: watch::Receiver<bool>,
     status: impl FnMut(String),
 ) -> SessionResult {
     let address = *addresses.first().ok_or("No receiver route is available.")?;
-    let endpoint = receiver_endpoint(address, label)?;
+    let endpoint = receiver_endpoint_for(address, peer)?;
     receive::windows::run(endpoint, addresses, request, stop, status).await
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn run_windows_receiver(
     addresses: &[SocketAddr],
-    label: &str,
+    peer: &TrustedPeer,
     request: Request,
     stop: watch::Receiver<bool>,
     status: impl FnMut(String),
 ) -> SessionResult {
-    runtime()?.block_on(receive_windows(addresses, label, request, stop, status))
+    runtime()?.block_on(receive_windows(addresses, peer, request, stop, status))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {

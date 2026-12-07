@@ -33,4 +33,6 @@ scripts/build-macos-dev-app.sh
 open "$PWD/target/dev/Local Display.app"
 ```
 
+Use [Design Preview](docs/UI.md#design-preview) to try the interface without a second computer.
+
 See the [build guide](docs/BUILDING.md) for consistent development signing and permission setup, the [project status](docs/STATUS.md) for the development handoff, and the [compatibility matrix](docs/COMPATIBILITY.md) for verified results.

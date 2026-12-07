@@ -4,16 +4,24 @@
 
 | Crate | Responsibility |
 | --- | --- |
-| `display-desktop` | GPUI device and session controls. Shows the local device and scans for compatible DNS-SD advertisements. On macOS it handles host consent and opens the local Extend and Mirror development sessions. |
+| `display-desktop` | GPUI interface, authenticated presence, pairing and session orchestration. The macOS host owns permission onboarding. Ports, trust checks and media I/O stay outside the view components. |
 | `display-core` | UI-independent application configuration. The separate desktop session module currently coordinates the native macOS components. |
 | `display-protocol` | Versioned, length-prefixed control messages, mode bounds, capability flags, and compatibility tests. |
 | `display-discovery` | DNS-SD advertising, browsing, and validation. Routes preserve IPv6 link-local interface scope. |
-| `display-transport` | QUIC/TLS 1.3 control and video streams for one peer with two verified certificate pins. |
-| `display-pairing` | Confirmed peer pins, diagnostic fingerprint exchange, and credential storage on both desktop platforms. |
+| `display-transport` | QUIC/TLS 1.3 with exact peer pins. Pairing, presence, and media use separate ALPN identifiers. |
+| `display-pairing` | Confirmed peer pins, display metadata, diagnostic fingerprint exchange, and credential storage on both desktop platforms. |
 | `display-platform-macos` | Native display management, ScreenCaptureKit, and VideoToolbox. Objective-C isolates private selectors and native media objects. |
 | `display-platform-windows` | Media Foundation and Direct3D 11 receiver, plus a hardware and Windows Graphics Capture probe. |
 
 Add a Windows driver when the native probe confirms the needed capture and device paths. Introduce shared traits around proven lifecycles. Device discovery, authentication, and transport can be reused by future receivers alongside a platform decoder and renderer.
+
+## Device availability and trusted devices
+
+At launch, a background IPv4 DNS-SD browser watches `_ldpresence._udp.local.` for compatible route hints. The installation advertises presence when it has at least one trusted identity. The presence worker verifies exact saved certificates over a bounded, mutually authenticated QUIC exchange. Only an authenticated reply can supply an available device's platform and capabilities. The Displays list intersects those replies with the local trust store and the capabilities needed by this installation. My Devices lists the whole local trust store. [Trust and revocation](SECURITY.md#device-identity-and-trust)
+
+Discovery coalesces identical route changes. The worker rechecks authenticated peers while mDNS hints survive, gives explicit removals a short grace period, and retires stale leases after missed checks. Browse failures retry in the background with bounded backoff. The UI receives snapshots when the device list changes. Add Device opens its own `_ldpair._tcp.local.` browser and temporary pairing listener for up to three minutes. Finishing pairing or closing its dialog stops the listener and withdraws the advertisement.
+
+The desktop shell owns navigation, settings and connection dialogs. Its live services and design-preview fixtures have separate entry paths. Shared GPUI components render both paths, and the preview uses only in-memory state. [Design system and preview](UI.md)
 
 ## End-to-end session boundary
 
@@ -44,10 +52,10 @@ The display owner, ScreenCaptureKit callback, and hardware encoder live behind t
 
 One bidirectional QUIC stream carries start, acceptance, keyframe requests and stop. A separate reliable unidirectional stream carries bounded H.264 AVCC access units (SPS/PPS accompany each IDR). This first path prioritizes verification and frame dependencies. Loss and congestion comparisons with QUIC DATAGRAM remain open. The host native and Rust queues are bounded, and the host drops dependent frames after overflow until the next IDR. The receiver keeps only the newest decoded frame for GPUI. Hardware receives the decoder's retained CVPixelBuffer and aspect-fits the surface. This path does not use an image widget or software conversion.
 
-Pairing stores identities in macOS Keychain or Windows user-scoped DPAPI. DNS-SD discovers nearby pairing listeners. The user compares the code on both screens and confirms locally on both devices before the saved pins can be used for a display session. See the [pairing protocol and trust model](SECURITY.md#interactive-pairing). The diagnostic terminal commands also support manual certificate exchange. A display reconnect opens a new mutually authenticated connection, negotiates a new session, and receives a fresh H.264 keyframe.
+A display reconnect opens a new mutually authenticated connection, negotiates a new session, and receives a fresh H.264 keyframe.
 
 ## Windows receive path and native resource ownership
 
 One shared receive state machine handles authenticated connect, exact mode negotiation, bounded video reads, a first keyframe, cancellation and reconnect. macOS publishes only the latest decoded IOSurface-backed pixel buffer to the GPUI window. After AppKit closes that window, the macOS adapter detaches the weak receiver view on the main queue to release its Metal backing layer. Windows owns its Media Foundation transform, D3D11 device, bounded compressed input queue, latest decoded GPU surface, DXGI swap chain and native receiver HWND on the same worker thread. The Windows adapter can open an asynchronous hardware transform or the synchronous Windows H.264 transform with DXVA and decoder-bound D3D11 surfaces. The GPUI window handles discovery, pairing, and session controls.
 
-On a local Stop, the receiver drops its decode/render sink and requests cleanup; the host stops capture before sending its acknowledgement and retains the media stream until the acknowledgement. The host announces a direct listener over DNS-SD while its paired endpoint is live. Network discovery supplies routes only. The user selects an approved local pin, and both peers enforce the same exact mutual TLS identity checks over discovered and manual routes. Windows receiving has no dependency on the IddCx driver.
+On a local Stop, the receiver drops its decode/render sink and requests cleanup. The host stops capture before sending its acknowledgement and retains the media stream until the acknowledgement. The diagnostic direct-listener advertisement uses `_ldisplay._udp.local.`. Both endpoints enforce the same exact mutual TLS identity checks over discovered and manual routes. Windows receiving runs independently of the IddCx driver.
