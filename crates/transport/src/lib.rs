@@ -1,0 +1,203 @@
+//! A direct-IP QUIC control channel for one explicitly trusted peer.
+//!
+//! Identity storage and the out-of-band exchange belong to the application. mDNS
+//! names and IP addresses are routing hints and never add peers to this trust set.
+
+use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+use rustls::{
+    RootCertStore,
+    pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
+    server::WebPkiClientVerifier,
+};
+use sha2::{Digest, Sha256};
+use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use thiserror::Error;
+use tokio::time::timeout;
+
+const TLS_NAME: &str = "local-display.invalid";
+const ALPN: &[u8] = b"local-display/1";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct Identity {
+    certificate: CertificateDer<'static>,
+    key: PrivateKeyDer<'static>,
+}
+
+impl Identity {
+    pub fn generate() -> Result<Self, TransportError> {
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec![TLS_NAME.into()])?;
+        Ok(Self {
+            certificate: cert.der().clone(),
+            key: PrivatePkcs8KeyDer::from(signing_key.serialize_der()).into(),
+        })
+    }
+
+    pub fn certificate_der(&self) -> &[u8] {
+        self.certificate.as_ref()
+    }
+}
+
+pub fn fingerprint(certificate_der: &[u8]) -> [u8; 32] {
+    Sha256::digest(certificate_der).into()
+}
+
+pub struct TrustedPeer(CertificateDer<'static>);
+
+impl TrustedPeer {
+    /// Use an expected hash the user verified outside the unauthenticated network.
+    pub fn verify(der: &[u8], confirmed_fingerprint: [u8; 32]) -> Result<Self, TransportError> {
+        if der.is_empty() || der.len() > 4096 {
+            return Err(TransportError::CertificateSize);
+        }
+        if fingerprint(der) != confirmed_fingerprint {
+            return Err(TransportError::FingerprintMismatch);
+        }
+        Ok(Self(CertificateDer::from(der.to_vec())))
+    }
+}
+
+pub struct PairedEndpoint {
+    endpoint: Endpoint,
+    trusted: CertificateDer<'static>,
+}
+
+impl PairedEndpoint {
+    /// Construct inside a Tokio runtime. Bind only to the intended local interface.
+    pub fn bind(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+    ) -> Result<Self, TransportError> {
+        let mut roots = RootCertStore::empty();
+        roots.add(peer.0.clone())?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(Arc::new(roots.clone()), provider.clone())
+                .build()
+                .map_err(|_| TransportError::Config)?;
+        let mut server_tls = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
+        server_tls.alpn_protocols = vec![ALPN.to_vec()];
+        server_tls.send_tls13_tickets = 0;
+        let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_root_certificates(roots)
+            .with_client_auth_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
+        client_tls.alpn_protocols = vec![ALPN.to_vec()];
+        client_tls.resumption = rustls::client::Resumption::disabled();
+
+        let mut transport = TransportConfig::default();
+        transport
+            .max_concurrent_bidi_streams(1_u8.into())
+            .max_concurrent_uni_streams(0_u8.into())
+            .stream_receive_window(VarInt::from_u32(16 * 1024))
+            .receive_window(VarInt::from_u32(32 * 1024))
+            .send_window(32 * 1024)
+            .datagram_receive_buffer_size(None);
+        let transport = Arc::new(transport);
+        let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
+            .map_err(|_| TransportError::Config)?;
+        let client_crypto = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls)
+            .map_err(|_| TransportError::Config)?;
+        let mut server = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
+        server
+            .transport_config(transport.clone())
+            .max_incoming(8)
+            .incoming_buffer_size(8 * 1024)
+            .incoming_buffer_size_total(64 * 1024);
+        let mut client = quinn::ClientConfig::new(Arc::new(client_crypto));
+        client.transport_config(transport);
+
+        let mut endpoint = Endpoint::server(server, local)?;
+        endpoint.set_default_client_config(client);
+        Ok(Self {
+            endpoint,
+            trusted: peer.0.clone(),
+        })
+    }
+
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.endpoint.local_addr()
+    }
+
+    pub async fn connect(&self, address: SocketAddr) -> Result<PeerConnection, TransportError> {
+        let pending = self.endpoint.connect(address, TLS_NAME)?;
+        self.check_peer(timeout(TIMEOUT, pending).await??)
+    }
+
+    pub async fn accept(&self) -> Result<PeerConnection, TransportError> {
+        timeout(TIMEOUT, async {
+            loop {
+                let incoming = self.endpoint.accept().await.ok_or(TransportError::Closed)?;
+                if !incoming.remote_address_validated() {
+                    incoming.retry().map_err(|_| TransportError::Retry)?;
+                    continue;
+                }
+                return self.check_peer(incoming.await?);
+            }
+        })
+        .await?
+    }
+
+    fn check_peer(&self, connection: Connection) -> Result<PeerConnection, TransportError> {
+        let exact_pin = connection
+            .peer_identity()
+            .and_then(|identity| identity.downcast::<Vec<CertificateDer<'static>>>().ok())
+            .is_some_and(|chain| chain.as_slice() == std::slice::from_ref(&self.trusted));
+        if !exact_pin {
+            connection.close(VarInt::from_u32(1), b"untrusted identity");
+            return Err(TransportError::PeerIdentity);
+        }
+        Ok(PeerConnection(connection))
+    }
+}
+
+pub struct PeerConnection(Connection);
+
+impl PeerConnection {
+    pub async fn open_control(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        Ok(timeout(TIMEOUT, self.0.open_bi()).await??)
+    }
+
+    pub async fn accept_control(&self) -> Result<(SendStream, RecvStream), TransportError> {
+        Ok(timeout(TIMEOUT, self.0.accept_bi()).await??)
+    }
+
+    pub fn close(&self) {
+        self.0.close(0_u8.into(), b"closed");
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum TransportError {
+    #[error("peer certificate size is invalid")]
+    CertificateSize,
+    #[error("peer certificate differs from the confirmed fingerprint")]
+    FingerprintMismatch,
+    #[error("peer certificate does not match the trust pin")]
+    PeerIdentity,
+    #[error("could not construct TLS configuration")]
+    Config,
+    #[error("could not create identity")]
+    Identity(#[from] rcgen::Error),
+    #[error("TLS configuration rejected the certificate or key")]
+    Tls(#[from] rustls::Error),
+    #[error("could not open local UDP endpoint")]
+    Io(#[from] io::Error),
+    #[error("could not start direct IP connection")]
+    Connect(#[from] quinn::ConnectError),
+    #[error("QUIC connection failed")]
+    Handshake(#[from] quinn::ConnectionError),
+    #[error("QUIC operation timed out")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error("could not issue QUIC address validation retry")]
+    Retry,
+    #[error("local endpoint is closed")]
+    Closed,
+}
+
+#[cfg(test)]
+mod tests;

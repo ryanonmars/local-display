@@ -1,0 +1,6 @@
+/target/
+/README.md
+/docs/
+/.codex/
+/.context-watch/
+.DS_Store

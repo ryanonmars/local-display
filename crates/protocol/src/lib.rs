@@ -1,0 +1,162 @@
+//! Versioned, bounded control messages. GPU surfaces and video payloads stay off this channel.
+
+use serde::{Deserialize, Serialize};
+use std::io;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const VERSION: u16 = 1;
+pub const MAX_CONTROL_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionKind {
+    Extend,
+    Mirror,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Codec {
+    H264,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DisplayMode {
+    pub width: u16,
+    pub height: u16,
+    pub refresh_millihertz: u32,
+}
+
+impl DisplayMode {
+    /// Allocation limits for this protocol version, independent of hardware support.
+    pub fn validate(self) -> Result<(), ProtocolError> {
+        if !(320..=4096).contains(&self.width)
+            || !(200..=4096).contains(&self.height)
+            || !self.width.is_multiple_of(2)
+            || !self.height.is_multiple_of(2)
+            || u32::from(self.width) * u32::from(self.height) > 4096 * 2160
+            || !(24_000..=60_000).contains(&self.refresh_millihertz)
+        {
+            return Err(ProtocolError::Mode(self));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Control {
+    QueryCapabilities {},
+    Capabilities {
+        extend: bool,
+        mirror: bool,
+        h264_encode: bool,
+        h264_decode: bool,
+    },
+    Start {
+        kind: SessionKind,
+        mode: DisplayMode,
+        codec: Codec,
+    },
+    Started {
+        mode: DisplayMode,
+    },
+    SetMode {
+        mode: DisplayMode,
+    },
+    RequestKeyframe {},
+    Stop {},
+    Stopped {},
+    Rejected {
+        reason: RejectReason,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    Unsupported,
+    Busy,
+    CaptureUnavailable,
+    PlatformFailure,
+}
+
+impl Control {
+    fn validate(&self) -> Result<(), ProtocolError> {
+        match self {
+            Self::Start { mode, .. } | Self::Started { mode } | Self::SetMode { mode } => {
+                mode.validate()
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ProtocolError {
+    #[error("invalid control frame length {0}")]
+    Length(usize),
+    #[error("unsupported protocol version {0}")]
+    Version(u16),
+    #[error("display mode outside protocol bounds: {0:?}")]
+    Mode(DisplayMode),
+    #[error("invalid control JSON")]
+    Json(#[from] serde_json::Error),
+    #[error("control channel I/O failed")]
+    Io(#[from] io::Error),
+}
+
+#[derive(Serialize)]
+struct Outgoing<'a> {
+    version: u16,
+    message: &'a Control,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Incoming<'a> {
+    version: u16,
+    #[serde(borrow)]
+    message: &'a serde_json::value::RawValue,
+}
+
+/// Read one big-endian length-prefixed frame. The caller owns stream deadlines.
+/// Discard the stream on error or cancellation during a read.
+pub async fn read_control(reader: &mut (impl AsyncRead + Unpin)) -> Result<Control, ProtocolError> {
+    let length = reader.read_u32().await? as usize;
+    if !(1..=MAX_CONTROL_BYTES).contains(&length) {
+        return Err(ProtocolError::Length(length));
+    }
+    let mut bytes = [0; MAX_CONTROL_BYTES];
+    reader.read_exact(&mut bytes[..length]).await?;
+    let frame: Incoming<'_> = serde_json::from_slice(&bytes[..length])?;
+    if frame.version != VERSION {
+        return Err(ProtocolError::Version(frame.version));
+    }
+    let message: Control = serde_json::from_str(frame.message.get())?;
+    message.validate()?;
+    Ok(message)
+}
+
+/// Write one frame. A partial write requires closing the stream.
+pub async fn write_control(
+    writer: &mut (impl AsyncWrite + Unpin),
+    message: &Control,
+) -> Result<(), ProtocolError> {
+    message.validate()?;
+    let bytes = serde_json::to_vec(&Outgoing {
+        version: VERSION,
+        message,
+    })?;
+    if bytes.len() > MAX_CONTROL_BYTES {
+        return Err(ProtocolError::Length(bytes.len()));
+    }
+    writer.write_u32(bytes.len() as u32).await?;
+    writer.write_all(&bytes).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

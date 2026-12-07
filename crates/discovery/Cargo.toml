@@ -1,0 +1,11 @@
+[package]
+name = "display-discovery"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+mdns-sd.workspace = true
+thiserror.workspace = true
+display-protocol = { path = "../protocol" }
