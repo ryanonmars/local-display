@@ -5,8 +5,8 @@
 
 pub mod video;
 
-pub use quinn::SendStream;
-use quinn::{Connection, Endpoint, RecvStream, TransportConfig, VarInt};
+use quinn::{Connection, Endpoint, TransportConfig, VarInt};
+pub use quinn::{RecvStream, SendStream};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
@@ -212,6 +212,14 @@ impl PairedEndpoint {
 
 pub struct PeerConnection(Connection);
 
+#[derive(Clone, Copy, Debug)]
+pub struct PathMetrics {
+    pub rtt: Duration,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub congestion_window: u64,
+}
+
 impl PeerConnection {
     pub async fn open_control(&self) -> Result<(SendStream, RecvStream), TransportError> {
         Ok(timeout(TIMEOUT, self.0.open_bi()).await??)
@@ -231,6 +239,16 @@ impl PeerConnection {
 
     pub fn rtt(&self) -> Duration {
         self.0.rtt()
+    }
+
+    pub fn path_metrics(&self) -> PathMetrics {
+        let path = self.0.stats().path;
+        PathMetrics {
+            rtt: path.rtt,
+            sent_packets: path.sent_packets,
+            lost_packets: path.lost_packets,
+            congestion_window: path.cwnd,
+        }
     }
 
     pub async fn closed(&self) {

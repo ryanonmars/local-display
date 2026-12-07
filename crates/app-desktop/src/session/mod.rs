@@ -1,10 +1,17 @@
+#[cfg(target_os = "macos")]
 mod host;
+#[cfg(target_os = "macos")]
+mod lifecycle_check;
 mod receive;
+#[cfg(target_os = "macos")]
 mod window;
 
+#[cfg(target_os = "macos")]
 use display_platform_macos::stream::capture_access_available;
 use display_protocol::{DisplayMode, SessionKind};
-use display_transport::{Identity, PairedEndpoint, TrustedPeer, fingerprint, is_local_route};
+#[cfg(target_os = "macos")]
+use display_transport::{Identity, TrustedPeer, fingerprint};
+use display_transport::{PairedEndpoint, is_local_route};
 use std::{
     error::Error,
     ffi::{OsStr, OsString},
@@ -12,29 +19,61 @@ use std::{
 };
 use tokio::{runtime::Builder, sync::watch};
 
+#[cfg(target_os = "macos")]
 use self::receive::{PaintMetrics, ViewSender};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+#[cfg(target_os = "macos")]
 const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
+#[cfg(target_os = "macos")]
 const CAPTURE_ACCESS_ERROR: &str = "Screen Recording is unavailable. Open the Local Display app and choose Extend or Mirror to set up hosting.";
+const DEFAULT_MODE: DisplayMode = DisplayMode {
+    width: 1280,
+    height: 720,
+    refresh_millihertz: 60_000,
+};
 
 #[derive(Clone, Copy)]
-struct Request {
-    kind: SessionKind,
-    mode: DisplayMode,
+pub(crate) struct Request {
+    pub kind: SessionKind,
+    pub mode: DisplayMode,
 }
 
 pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
     Some(match command.to_str()? {
+        #[cfg(target_os = "macos")]
         "--capture-access" => capture_access(rest),
+        #[cfg(target_os = "macos")]
         "--loopback" => loopback(rest),
+        #[cfg(target_os = "macos")]
+        "--verify-receiver-lifecycle" => verify_receiver_lifecycle(rest),
+        #[cfg(target_os = "macos")]
         "--host" => paired_host(rest),
         "--receive" => paired_receiver(rest),
         _ => return None,
     })
 }
 
+#[cfg(target_os = "macos")]
+fn verify_receiver_lifecycle(args: &[OsString]) -> SessionResult {
+    let [count] = args else {
+        return Err("usage: --verify-receiver-lifecycle CYCLES".into());
+    };
+    if !capture_access_available() {
+        return Err(CAPTURE_ACCESS_ERROR.into());
+    }
+    lifecycle_check::run(
+        checked_text(count)?.parse()?,
+        Request {
+            kind: SessionKind::Extend,
+            mode: DEFAULT_MODE,
+        },
+    )
+}
+
+#[cfg(target_os = "macos")]
 fn capture_access(rest: &[OsString]) -> SessionResult {
     if !rest.is_empty() {
         return Err("capture access command does not take arguments".into());
@@ -47,6 +86,7 @@ fn capture_access(rest: &[OsString]) -> SessionResult {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn loopback(args: &[OsString]) -> SessionResult {
     let request = parse_request(args)?;
     if !capture_access_available() {
@@ -55,6 +95,7 @@ fn loopback(args: &[OsString]) -> SessionResult {
     window::run(request, true, loopback_worker(request))
 }
 
+#[cfg(target_os = "macos")]
 pub(crate) fn open_local_host(
     cx: &mut gpui::App,
     kind: SessionKind,
@@ -64,15 +105,12 @@ pub(crate) fn open_local_host(
     }
     let request = Request {
         kind,
-        mode: DisplayMode {
-            width: 1280,
-            height: 720,
-            refresh_millihertz: 60_000,
-        },
+        mode: DEFAULT_MODE,
     };
     window::open(cx, request, true, loopback_worker(request))
 }
 
+#[cfg(target_os = "macos")]
 fn loopback_worker(
     request: Request,
 ) -> impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult + Send {
@@ -99,6 +137,7 @@ fn loopback_worker(
     }
 }
 
+#[cfg(target_os = "macos")]
 fn paired_host(args: &[OsString]) -> SessionResult {
     let [bind, label, kind] = args else {
         return Err("usage: --host LOCAL_IP:PORT PAIRED_LABEL extend|mirror".into());
@@ -111,8 +150,21 @@ fn paired_host(args: &[OsString]) -> SessionResult {
     }
     let identity = display_pairing::load_identity()?;
     let trusted = display_pairing::load_trusted_peer(label)?;
+    let name = crate::desktop::device_name();
     runtime()?.block_on(async {
         let endpoint = PairedEndpoint::bind(bind, &identity, &trusted)?;
+        let address = endpoint.local_addr()?;
+        let _advertisement = if address.ip().is_loopback() {
+            None
+        } else {
+            display_discovery::Advertisement::start(
+                &name,
+                display_discovery::OperatingSystem::Mac,
+                address,
+            )
+            .inspect_err(|error| tracing::warn!(%error, "host discovery is unavailable"))
+            .ok()
+        };
         let (stop_tx, stop) = watch::channel(false);
         let mut terminate =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -137,24 +189,74 @@ fn paired_receiver(args: &[OsString]) -> SessionResult {
     };
     let address = parse_address(address)?;
     let request = parse_request(rest)?;
-    let identity = display_pairing::load_identity()?;
-    let trusted = display_pairing::load_trusted_peer(checked_text(label)?)?;
-    window::run(request, false, move |stop, state, paint| {
-        runtime()?.block_on(async move {
-            let local = match address {
-                SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
-                SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
-            };
-            let endpoint = PairedEndpoint::bind(local, &identity, &trusted)?;
-            receive::run(endpoint, address, request, stop, state, paint, false).await
+    let label = checked_text(label)?;
+    #[cfg(target_os = "macos")]
+    {
+        let label = label.to_owned();
+        window::run(request, false, move |stop, state, paint| {
+            runtime()?.block_on(async move {
+                let endpoint = receiver_endpoint(address, &label)?;
+                receive::run(endpoint, address, request, stop, state, paint, false).await
+            })
         })
-    })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (stop_tx, stop) = watch::channel(false);
+        runtime()?.block_on(async move {
+            let signal = tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    stop_tx.send_replace(true);
+                }
+            });
+            let result = receive_windows(address, label, request, stop, |status| {
+                tracing::info!("{status}");
+            })
+            .await;
+            signal.abort();
+            result
+        })
+    }
+}
+
+fn receiver_endpoint(address: SocketAddr, label: &str) -> SessionResult<PairedEndpoint> {
+    let identity = display_pairing::load_identity()?;
+    let trusted = display_pairing::load_trusted_peer(label)?;
+    let local = match address {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
+        SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
+    };
+    Ok(PairedEndpoint::bind(local, &identity, &trusted)?)
+}
+
+#[cfg(target_os = "windows")]
+async fn receive_windows(
+    address: SocketAddr,
+    label: &str,
+    request: Request,
+    stop: watch::Receiver<bool>,
+    status: impl FnMut(String),
+) -> SessionResult {
+    let endpoint = receiver_endpoint(address, label)?;
+    receive::windows::run(endpoint, address, request, stop, status).await
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn run_windows_receiver(
+    address: SocketAddr,
+    label: &str,
+    request: Request,
+    stop: watch::Receiver<bool>,
+    status: impl FnMut(String),
+) -> SessionResult {
+    runtime()?.block_on(receive_windows(address, label, request, stop, status))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {
     Builder::new_current_thread().enable_all().build()
 }
 
+#[cfg(target_os = "macos")]
 fn pin(identity: &Identity) -> SessionResult<TrustedPeer> {
     let certificate = identity.certificate_der();
     Ok(TrustedPeer::verify(certificate, fingerprint(certificate))?)
@@ -165,7 +267,7 @@ fn checked_text(arg: &OsStr) -> SessionResult<&str> {
         .ok_or_else(|| "arguments must be valid Unicode".into())
 }
 
-fn parse_address(arg: &OsStr) -> SessionResult<SocketAddr> {
+pub(crate) fn parse_address(arg: &OsStr) -> SessionResult<SocketAddr> {
     let address: SocketAddr = checked_text(arg)?.parse()?;
     if !is_local_route(address.ip()) || address.port() == 0 {
         return Err("use a private, link-local, or loopback IP and a nonzero port".into());
@@ -175,14 +277,7 @@ fn parse_address(arg: &OsStr) -> SessionResult<SocketAddr> {
 
 fn parse_request(args: &[OsString]) -> SessionResult<Request> {
     let (kind, mode) = match args {
-        [kind] => (
-            kind,
-            DisplayMode {
-                width: 1280,
-                height: 720,
-                refresh_millihertz: 60_000,
-            },
-        ),
+        [kind] => (kind, DEFAULT_MODE),
         [kind, width, height, hz] => {
             let hz = checked_text(hz)?.parse::<u32>()?;
             if !matches!(hz, 30 | 60) {
@@ -218,7 +313,7 @@ async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|requested| *requested).await;
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use display_protocol::{Control, RejectReason, read_control, write_control};

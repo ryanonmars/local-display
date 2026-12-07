@@ -1,71 +1,72 @@
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+pub(super) mod windows;
+
+#[cfg(target_os = "macos")]
+pub use macos::*;
+
 use super::{Request, SessionResult, wait_for_stop};
-use core_video::pixel_buffer::CVPixelBuffer;
-use display_platform_macos::stream::{Decoder, monotonic_ns};
-use display_protocol::{Codec, Control, RejectReason, read_control, write_control};
-use display_transport::{PairedEndpoint, PeerConnection, video::read_frame};
+use display_protocol::{Codec, Control, DisplayMode, RejectReason, read_control, write_control};
+use display_transport::{
+    PairedEndpoint, PeerConnection,
+    video::{VideoFrame, read_frame},
+};
 use std::{
+    future::pending,
     net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
     time::{Duration, Instant},
 };
 use tokio::{
     sync::watch,
-    time::{sleep, timeout},
+    time::{MissedTickBehavior, sleep, timeout},
 };
 
-pub enum ViewState {
-    Message(String),
-    Frame(Arc<Picture>),
-}
-
-pub struct Picture {
-    pub buffer: CVPixelBuffer,
-    pub received: Instant,
-    pub captured_ns: u64,
-    pub sequence: u64,
-}
-
-// Published pixel buffers own a retained CoreVideo ref and are read-only after
-// decode. The worker and native renderer retain their own references; neither
-// locks or mutates pixel memory during sharing.
-unsafe impl Send for Picture {}
-unsafe impl Sync for Picture {}
-
-pub type ViewSender = watch::Sender<ViewState>;
-
 #[derive(Default)]
-pub struct PaintMetrics {
-    pub painted: AtomicU64,
-    pub decode_to_scene_ns: AtomicU64,
-    pub capture_to_scene_ns: AtomicU64,
-    pub last_sequence: AtomicU64,
-    pub paint_dropped: AtomicU64,
+struct Activity {
+    decoded: u32,
+    decode_ns: u64,
+}
+
+struct SinkReport {
+    frames: u64,
+    dropped: u64,
+    decode_to_scene_ms: Option<f64>,
+    render_ms: Option<f64>,
+    loopback_capture_to_scene_ms: Option<f64>,
+}
+
+trait Sink: Sized {
+    const EVENT_INTERVAL: Option<Duration> = None;
+
+    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity>;
+    fn poll(&mut self) -> SessionResult<Option<Activity>> {
+        Ok(Some(Activity::default()))
+    }
+    fn report(&mut self, metrics: &Report) -> SinkReport;
 }
 
 enum End {
     Stopped,
     Rejected(RejectReason),
+    SetupFailed(Box<dyn std::error::Error + Send + Sync>),
 }
 
-pub async fn run(
+async fn run_with<S: Sink>(
     endpoint: PairedEndpoint,
     remote: SocketAddr,
     request: Request,
     mut stop: watch::Receiver<bool>,
-    state: ViewSender,
-    paint: Arc<PaintMetrics>,
-    same_clock: bool,
+    mut status: impl FnMut(String),
+    mut start: impl FnMut(DisplayMode) -> SessionResult<S>,
 ) -> SessionResult {
     let mut retries = 0_u32;
     loop {
-        state.send_replace(ViewState::Message(if retries == 0 {
+        status(if retries == 0 {
             "Connecting…".into()
         } else {
             format!("Reconnecting (attempt {retries})…")
-        }));
+        });
         let connection = tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop) => return Ok(()),
@@ -75,8 +76,7 @@ pub async fn run(
             Ok(connection) => {
                 let connected_at = Instant::now();
                 let result =
-                    receive_session(&connection, request, &mut stop, &state, &paint, same_clock)
-                        .await;
+                    receive_session(&connection, request, &mut stop, &mut status, &mut start).await;
                 connection.close();
                 if connected_at.elapsed() > Duration::from_secs(10) {
                     retries = 0;
@@ -93,6 +93,7 @@ pub async fn run(
             Ok(End::Rejected(reason)) => {
                 return Err(format!("host declined the session ({reason:?})").into());
             }
+            Ok(End::SetupFailed(error)) => return Err(error),
             Err(error) => {
                 tracing::warn!(%error, "receiver connection ended");
                 retries += 1;
@@ -109,15 +110,14 @@ pub async fn run(
     }
 }
 
-async fn receive_session(
+async fn receive_session<S: Sink>(
     connection: &PeerConnection,
     request: Request,
     stop: &mut watch::Receiver<bool>,
-    state: &ViewSender,
-    paint: &PaintMetrics,
-    same_clock: bool,
+    status: &mut impl FnMut(String),
+    start: &mut impl FnMut(DisplayMode) -> SessionResult<S>,
 ) -> SessionResult<End> {
-    let (mut control_out, mut control_in, mut video) = tokio::select! {
+    let (mut control_out, mut control_in, reply) = tokio::select! {
         biased;
         _ = wait_for_stop(stop) => return Ok(End::Stopped),
         result = async {
@@ -130,59 +130,102 @@ async fn receive_session(
             timeout(Duration::from_secs(3), write_control(&mut out, &request_msg)).await??;
             let reply = timeout(Duration::from_secs(25), read_control(&mut input)).await??;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((out, input, reply))
-        } => {
-            let (out, input, reply) = result?;
-            match reply {
-                Control::Started { mode } if mode == request.mode => {},
-                Control::Rejected { reason } => return Ok(End::Rejected(reason)),
-                _ => return Err("host returned an unexpected start response".into()),
-            }
-            let video = connection.accept_video().await?;
-            (out, input, video)
-        },
+        } => result?,
+    };
+    let mode = match reply {
+        Control::Started { mode } if mode == request.mode => mode,
+        Control::Rejected { reason } => return Ok(End::Rejected(reason)),
+        _ => return Err("host returned an unexpected start response".into()),
     };
 
-    state.send_replace(ViewState::Message("Waiting for the first frame…".into()));
-    let mut decoder = Decoder::new()?;
-    let mut started = false;
-    let mut metrics = ReceiveMetrics::new(paint);
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
-    tick.tick().await;
-
-    'media: loop {
-        let reading = read_frame(&mut video);
-        tokio::pin!(reading);
-        let frame = loop {
-            tokio::select! {
-                biased;
-                _ = wait_for_stop(stop) => break 'media,
-                _ = tick.tick() => metrics.report(paint, connection, same_clock),
-                result = &mut reading => break result?,
-            }
-        };
-        metrics.bytes += frame.bytes.len() as u64;
-        if !started && !frame.keyframe {
-            continue;
+    // Accepting the media stream can wait for its first frame on the wire.
+    let mut video = tokio::select! {
+        biased;
+        _ = wait_for_stop(stop) => return stop_session(&mut control_out, &mut control_in).await,
+        result = connection.accept_video() => result?,
+    };
+    status("Waiting for the first frame…".into());
+    let mut sink = match start(mode) {
+        Ok(sink) => sink,
+        Err(error) => {
+            drop(video);
+            let _ = stop_session(&mut control_out, &mut control_in).await;
+            return Ok(End::SetupFailed(error));
         }
-        started = true;
-        if let Some(decoded) = decoder.decode(&frame.bytes)? {
-            metrics.decoded += 1;
+    };
+    let mut started = false;
+    let mut metrics = ReceiveMetrics::new(connection);
+    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    tick.tick().await;
+    let mut events = S::EVENT_INTERVAL.map(|duration| {
+        let mut interval = tokio::time::interval(duration);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        interval
+    });
+
+    let stopped_by_peer = {
+        let control = read_control(&mut control_in);
+        tokio::pin!(control);
+        'media: loop {
+            let reading = read_frame(&mut video);
+            tokio::pin!(reading);
+            let frame = loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(stop) => break 'media false,
+                    result = &mut control => {
+                        if result? == (Control::Stopped {}) {
+                            break 'media true;
+                        }
+                        return Err("unexpected control message in running session".into());
+                    }
+                    _ = tick.tick() => {
+                        let report = metrics.report(connection);
+                        let present = sink.report(&report);
+                        report.log(&present);
+                    }
+                    _ = async {
+                        if let Some(interval) = &mut events {
+                            interval.tick().await;
+                        } else {
+                            pending::<()>().await;
+                        }
+                    } => {
+                        let Some(activity) = sink.poll()? else {
+                            break 'media false;
+                        };
+                        metrics.note_activity(activity);
+                    }
+                    result = &mut reading => break result?,
+                }
+            };
+            metrics.bytes += frame.bytes.len() as u64;
+            if !started && !frame.keyframe {
+                continue;
+            }
+            started = true;
+            metrics.frames += 1;
             metrics.capture_delay_ns += frame.capture_delay_ns.min(10_000_000_000);
             metrics.encode_ns += frame.encode_ns.min(10_000_000_000);
-            metrics.decode_ns += decoded.decode_ns;
-            let sequence = metrics.total_decoded + metrics.decoded;
-            state.send_replace(ViewState::Frame(Arc::new(Picture {
-                buffer: decoded.pixel_buffer,
-                received: Instant::now(),
-                captured_ns: frame.captured_ns,
-                sequence: metrics.base_sequence.saturating_add(sequence),
-            })));
+            metrics.note_activity(sink.decode(frame)?);
         }
+    };
+    drop(sink);
+    if stopped_by_peer {
+        Ok(End::Stopped)
+    } else {
+        stop_session(&mut control_out, &mut control_in).await
     }
-    drop(video);
+}
+
+async fn stop_session(
+    control_out: &mut display_transport::SendStream,
+    control_in: &mut display_transport::RecvStream,
+) -> SessionResult<End> {
     let acknowledged = timeout(Duration::from_secs(8), async {
-        write_control(&mut control_out, &Control::Stop {}).await?;
-        if read_control(&mut control_in).await? != (Control::Stopped {}) {
+        write_control(control_out, &Control::Stop {}).await?;
+        if read_control(control_in).await? != (Control::Stopped {}) {
             return Err("host did not acknowledge stop".into());
         }
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
@@ -196,83 +239,193 @@ async fn receive_session(
 
 struct ReceiveMetrics {
     previous: Instant,
-    base_sequence: u64,
-    total_decoded: u64,
+    path: display_transport::PathMetrics,
     decoded: u64,
+    frames: u64,
     bytes: u64,
     capture_delay_ns: u64,
     encode_ns: u64,
     decode_ns: u64,
-    last_painted: u64,
-    last_dropped: u64,
+}
+
+struct Report {
+    elapsed: f64,
+    decode_fps: f64,
+    bitrate_mbps: f64,
+    sc_delivery_ms: f64,
+    encode_ms: f64,
+    decode_ms: f64,
+    path: display_transport::PathMetrics,
+    sent_packets: u64,
+    lost_packets: u64,
+    rtt_delta_ms: f64,
 }
 
 impl ReceiveMetrics {
-    fn new(paint: &PaintMetrics) -> Self {
+    fn new(connection: &PeerConnection) -> Self {
         Self {
             previous: Instant::now(),
-            base_sequence: paint.last_sequence.load(Ordering::Relaxed),
-            total_decoded: 0,
+            path: connection.path_metrics(),
             decoded: 0,
+            frames: 0,
             bytes: 0,
             capture_delay_ns: 0,
             encode_ns: 0,
             decode_ns: 0,
-            last_painted: paint.painted.load(Ordering::Relaxed),
-            last_dropped: paint.paint_dropped.load(Ordering::Relaxed),
         }
     }
 
-    fn report(&mut self, paint: &PaintMetrics, connection: &PeerConnection, same_clock: bool) {
-        let painted = paint.painted.load(Ordering::Relaxed);
-        let dropped = paint.paint_dropped.load(Ordering::Relaxed);
+    fn note_activity(&mut self, activity: Activity) {
+        self.decoded += u64::from(activity.decoded);
+        self.decode_ns += activity.decode_ns;
+    }
+
+    fn report(&mut self, connection: &PeerConnection) -> Report {
         let elapsed = self.previous.elapsed().as_secs_f64();
-        let divisor = self.decoded.max(1) as f64 * 1e6;
-        tracing::info!(
-            decode_fps = self.decoded as f64 / elapsed,
-            paint_fps = (painted - self.last_painted) as f64 / elapsed,
-            bitrate_mbps = self.bytes as f64 * 8.0 / elapsed / 1e6,
-            sc_delivery_ms = self.capture_delay_ns as f64 / divisor,
-            encode_ms = self.encode_ns as f64 / divisor,
-            decode_ms = self.decode_ns as f64 / divisor,
-            last_decode_to_scene_ms = paint.decode_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6,
-            last_loopback_capture_to_scene_ms =
-                same_clock.then(|| paint.capture_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6),
-            rtt_ms = connection.rtt().as_secs_f64() * 1e3,
-            paint_dropped = dropped - self.last_dropped,
-            "receiver performance"
-        );
-        self.previous = Instant::now();
-        self.total_decoded += self.decoded;
-        self.decoded = 0;
-        self.bytes = 0;
-        self.capture_delay_ns = 0;
-        self.encode_ns = 0;
-        self.decode_ns = 0;
-        self.last_painted = painted;
-        self.last_dropped = dropped;
+        let frame_divisor = self.frames.max(1) as f64 * 1e6;
+        let decode_divisor = self.decoded.max(1) as f64 * 1e6;
+        let path = connection.path_metrics();
+        let report = Report {
+            elapsed,
+            decode_fps: self.decoded as f64 / elapsed,
+            bitrate_mbps: self.bytes as f64 * 8.0 / elapsed / 1e6,
+            sc_delivery_ms: self.capture_delay_ns as f64 / frame_divisor,
+            encode_ms: self.encode_ns as f64 / frame_divisor,
+            decode_ms: self.decode_ns as f64 / decode_divisor,
+            path,
+            sent_packets: path.sent_packets.saturating_sub(self.path.sent_packets),
+            lost_packets: path.lost_packets.saturating_sub(self.path.lost_packets),
+            rtt_delta_ms: path.rtt.abs_diff(self.path.rtt).as_secs_f64() * 1e3,
+        };
+        *self = Self::new(connection);
+        report
     }
 }
 
-pub fn note_paint(paint: &PaintMetrics, picture: &Picture, same_clock: bool) {
-    let last = paint
-        .last_sequence
-        .swap(picture.sequence, Ordering::Relaxed);
-    if last == picture.sequence {
-        return;
-    }
-    paint.painted.fetch_add(1, Ordering::Relaxed);
-    paint
-        .paint_dropped
-        .fetch_add(picture.sequence.saturating_sub(last + 1), Ordering::Relaxed);
-    paint.decode_to_scene_ns.store(
-        picture.received.elapsed().as_nanos() as u64,
-        Ordering::Relaxed,
-    );
-    if same_clock {
-        paint.capture_to_scene_ns.store(
-            monotonic_ns().saturating_sub(picture.captured_ns),
-            Ordering::Relaxed,
+impl Report {
+    fn log(&self, present: &SinkReport) {
+        tracing::info!(
+            decode_fps = self.decode_fps,
+            paint_fps = present.frames as f64 / self.elapsed,
+            bitrate_mbps = self.bitrate_mbps,
+            sc_delivery_ms = self.sc_delivery_ms,
+            encode_ms = self.encode_ms,
+            decode_ms = self.decode_ms,
+            last_decode_to_scene_ms = present.decode_to_scene_ms,
+            render_submit_ms = present.render_ms,
+            last_loopback_capture_to_scene_ms = present.loopback_capture_to_scene_ms,
+            rtt_ms = self.path.rtt.as_secs_f64() * 1e3,
+            interval_rtt_delta_ms = self.rtt_delta_ms,
+            path_sent_packets = self.sent_packets,
+            path_lost_packets = self.lost_packets,
+            congestion_window_bytes = self.path.congestion_window,
+            paint_dropped = present.dropped,
+            "receiver performance"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use display_protocol::SessionKind;
+    use display_transport::{Identity, TrustedPeer, fingerprint, video::write_frame};
+    use std::cell::Cell;
+
+    struct CountingSink<'a>(&'a Cell<u8>);
+
+    impl Sink for CountingSink<'_> {
+        fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+            assert!(frame.keyframe, "dependent frame arrived before a keyframe");
+            self.0.set(self.0.get() + 1);
+            Ok(Activity::default())
+        }
+
+        fn report(&mut self, _: &Report) -> SinkReport {
+            unreachable!("this test stops before the first report")
+        }
+    }
+
+    #[tokio::test]
+    async fn receiver_waits_for_a_keyframe_and_acknowledges_a_local_disconnect() {
+        let host = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let pin = |identity: &Identity| {
+            let certificate = identity.certificate_der();
+            TrustedPeer::verify(certificate, fingerprint(certificate)).unwrap()
+        };
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let host_endpoint = PairedEndpoint::bind(bind, &host, &pin(&receiver)).unwrap();
+        let receiver_endpoint = PairedEndpoint::bind(bind, &receiver, &pin(&host)).unwrap();
+        let remote = host_endpoint.local_addr().unwrap();
+        let mode = DisplayMode {
+            width: 1280,
+            height: 720,
+            refresh_millihertz: 60_000,
+        };
+        let request = Request {
+            mode,
+            kind: SessionKind::Extend,
+        };
+        let (stop_tx, stop) = watch::channel(false);
+        let decoded = Cell::new(0);
+        let host_task = async {
+            let connection = host_endpoint.accept().await.unwrap();
+            let (mut out, mut input) = connection.accept_control().await.unwrap();
+            assert_eq!(
+                read_control(&mut input).await.unwrap(),
+                Control::Start {
+                    mode,
+                    kind: SessionKind::Extend,
+                    codec: Codec::H264
+                }
+            );
+            write_control(&mut out, &Control::Started { mode })
+                .await
+                .unwrap();
+            let mut video = connection.open_video().await.unwrap();
+            for keyframe in [false, true] {
+                write_frame(
+                    &mut video,
+                    &VideoFrame {
+                        keyframe,
+                        captured_ns: 0,
+                        capture_delay_ns: 0,
+                        encode_ns: 0,
+                        bytes: vec![1],
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            assert_eq!(read_control(&mut input).await.unwrap(), Control::Stop {});
+            write_control(&mut out, &Control::Stopped {}).await.unwrap();
+            out.finish().unwrap();
+            let _ = out.stopped().await;
+        };
+        let receiving = run_with(
+            receiver_endpoint,
+            remote,
+            request,
+            stop,
+            |_| {},
+            |accepted| {
+                assert_eq!(accepted, mode);
+                Ok(CountingSink(&decoded))
+            },
+        );
+        let stopping = async {
+            while decoded.get() == 0 {
+                tokio::task::yield_now().await;
+            }
+            stop_tx.send_replace(true);
+        };
+        let (result, (), ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(receiving, host_task, stopping)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(decoded.get(), 1);
     }
 }

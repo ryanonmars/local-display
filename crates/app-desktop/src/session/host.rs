@@ -94,6 +94,9 @@ async fn serve_session(
         return finish_control(&mut control_out, &Control::Rejected { reason }).await;
     }
     let (mut capture, ready) = CaptureWorker::new(kind, mode, local)?;
+    // Keep the media stream open through native cleanup, so a graceful stop is
+    // visible on the control stream before the receiver sees the media end.
+    let mut media = None;
     let media_result = async {
         let result = tokio::select! {
             _ = wait_for_stop(stop) => return Ok(false),
@@ -119,7 +122,7 @@ async fn serve_session(
             write_control(&mut control_out, &Control::Started { mode }),
         )
         .await??;
-        let mut video = connection.open_video().await?;
+        let video = media.insert(connection.open_video().await?);
         let keyframe = capture.keyframe.clone();
         let controls = async {
             loop {
@@ -134,16 +137,17 @@ async fn serve_session(
         };
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
-                timeout(VIDEO_TIMEOUT, write_frame(&mut video, &frame)).await??;
+                timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
             }
             Err::<(), Box<dyn std::error::Error + Send + Sync>>("capture stopped".into())
         };
         let graceful = tokio::select! {
             biased;
-            _ = wait_for_stop(stop) => false,
+            _ = wait_for_stop(stop) => true,
             result = controls => { result?; true },
             _ = connection.closed() => false,
             result = transmission => { result?; false },
+            _ = report_network(connection) => unreachable!("network reporting runs until cancellation"),
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(graceful)
     }
@@ -153,6 +157,28 @@ async fn serve_session(
         finish_control(&mut control_out, &Control::Stopped {}).await?;
     }
     Ok(())
+}
+
+async fn report_network(connection: &PeerConnection) {
+    let mut reports = tokio::time::interval_at(
+        tokio::time::Instant::now() + Duration::from_secs(5),
+        Duration::from_secs(5),
+    );
+    reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = connection.path_metrics();
+    loop {
+        reports.tick().await;
+        let path = connection.path_metrics();
+        tracing::info!(
+            rtt_ms = path.rtt.as_secs_f64() * 1e3,
+            interval_rtt_delta_ms = path.rtt.abs_diff(previous.rtt).as_secs_f64() * 1e3,
+            path_sent_packets = path.sent_packets.saturating_sub(previous.sent_packets),
+            path_lost_packets = path.lost_packets.saturating_sub(previous.lost_packets),
+            congestion_window_bytes = path.congestion_window,
+            "host network"
+        );
+        previous = path;
+    }
 }
 
 async fn finish_control(stream: &mut SendStream, final_message: &Control) -> SessionResult {

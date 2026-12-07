@@ -1,0 +1,150 @@
+use super::{Activity, Report, Sink, SinkReport, run_with};
+use crate::session::{Request, SessionResult};
+use core_video::pixel_buffer::CVPixelBuffer;
+use display_platform_macos::stream::{Decoder, monotonic_ns};
+use display_transport::{PairedEndpoint, video::VideoFrame};
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Instant,
+};
+use tokio::sync::watch;
+
+pub enum ViewState {
+    Message(String),
+    Frame(Arc<Picture>),
+}
+
+pub struct Picture {
+    pub buffer: CVPixelBuffer,
+    pub received: Instant,
+    pub captured_ns: u64,
+    pub sequence: u64,
+}
+
+// Published pixel buffers own a retained CoreVideo ref and are read-only after
+// decode. The worker and native renderer retain their own references; neither
+// locks or mutates pixel memory during sharing.
+unsafe impl Send for Picture {}
+unsafe impl Sync for Picture {}
+
+pub type ViewSender = watch::Sender<ViewState>;
+
+#[derive(Default)]
+pub struct PaintMetrics {
+    pub painted: AtomicU64,
+    pub decode_to_scene_ns: AtomicU64,
+    pub capture_to_scene_ns: AtomicU64,
+    pub last_sequence: AtomicU64,
+    pub paint_dropped: AtomicU64,
+}
+
+pub async fn run(
+    endpoint: PairedEndpoint,
+    remote: SocketAddr,
+    request: Request,
+    stop: watch::Receiver<bool>,
+    state: ViewSender,
+    paint: Arc<PaintMetrics>,
+    same_clock: bool,
+) -> SessionResult {
+    run_with(
+        endpoint,
+        remote,
+        request,
+        stop,
+        |message| {
+            state.send_replace(ViewState::Message(message));
+        },
+        |_| MacSink::new(state.clone(), paint.clone(), same_clock),
+    )
+    .await
+}
+
+struct MacSink {
+    decoder: Decoder,
+    state: ViewSender,
+    paint: Arc<PaintMetrics>,
+    same_clock: bool,
+    sequence: u64,
+    last_painted: u64,
+    last_dropped: u64,
+}
+
+impl MacSink {
+    fn new(state: ViewSender, paint: Arc<PaintMetrics>, same_clock: bool) -> SessionResult<Self> {
+        Ok(Self {
+            decoder: Decoder::new()?,
+            state,
+            sequence: paint.last_sequence.load(Ordering::Relaxed),
+            last_painted: paint.painted.load(Ordering::Relaxed),
+            last_dropped: paint.paint_dropped.load(Ordering::Relaxed),
+            paint,
+            same_clock,
+        })
+    }
+}
+
+impl Sink for MacSink {
+    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+        let Some(decoded) = self.decoder.decode(&frame.bytes)? else {
+            return Ok(Activity::default());
+        };
+        self.sequence = self.sequence.saturating_add(1);
+        self.state.send_replace(ViewState::Frame(Arc::new(Picture {
+            buffer: decoded.pixel_buffer,
+            received: Instant::now(),
+            captured_ns: frame.captured_ns,
+            sequence: self.sequence,
+        })));
+        Ok(Activity {
+            decoded: 1,
+            decode_ns: decoded.decode_ns,
+        })
+    }
+
+    fn report(&mut self, _: &Report) -> SinkReport {
+        let painted = self.paint.painted.load(Ordering::Relaxed);
+        let dropped = self.paint.paint_dropped.load(Ordering::Relaxed);
+        let report = SinkReport {
+            frames: painted.saturating_sub(self.last_painted),
+            dropped: dropped.saturating_sub(self.last_dropped),
+            decode_to_scene_ms: Some(
+                self.paint.decode_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6,
+            ),
+            render_ms: None,
+            loopback_capture_to_scene_ms: self
+                .same_clock
+                .then(|| self.paint.capture_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6),
+        };
+        self.last_painted = painted;
+        self.last_dropped = dropped;
+        report
+    }
+}
+
+pub fn note_paint(paint: &PaintMetrics, picture: &Picture, same_clock: bool) {
+    let last = paint
+        .last_sequence
+        .swap(picture.sequence, Ordering::Relaxed);
+    if last == picture.sequence {
+        return;
+    }
+    paint.painted.fetch_add(1, Ordering::Relaxed);
+    paint
+        .paint_dropped
+        .fetch_add(picture.sequence.saturating_sub(last + 1), Ordering::Relaxed);
+    paint.decode_to_scene_ns.store(
+        picture.received.elapsed().as_nanos() as u64,
+        Ordering::Relaxed,
+    );
+    if same_clock {
+        paint.capture_to_scene_ns.store(
+            monotonic_ns().saturating_sub(picture.captured_ns),
+            Ordering::Relaxed,
+        );
+    }
+}

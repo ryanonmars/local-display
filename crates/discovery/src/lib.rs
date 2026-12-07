@@ -1,6 +1,6 @@
 //! Short DNS-SD scans. Every record and address supplied by DNS-SD is untrusted.
 
-use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent};
+use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
     collections::BTreeMap,
     net::{SocketAddr, SocketAddrV6},
@@ -41,6 +41,60 @@ pub enum DiscoveryError {
     Multicast(#[from] mdns_sd::Error),
     #[error("local discovery stopped before the scan finished")]
     Stopped,
+}
+
+pub struct Advertisement {
+    daemon: ServiceDaemon,
+    fullname: String,
+}
+
+impl Advertisement {
+    /// Advertise the specific listener address. A discovery record never confers trust.
+    pub fn start(
+        name: &str,
+        os: OperatingSystem,
+        address: SocketAddr,
+    ) -> Result<Self, DiscoveryError> {
+        Self::register(ServiceDaemon::new()?, name, os, address)
+    }
+
+    fn register(
+        daemon: ServiceDaemon,
+        name: &str,
+        os: OperatingSystem,
+        address: SocketAddr,
+    ) -> Result<Self, DiscoveryError> {
+        let suffix = address.ip().to_string().replace(['.', ':'], "-");
+        let label = format!("ld-{suffix}-{}", address.port());
+        let os = match os {
+            OperatingSystem::Mac => "macos",
+            OperatingSystem::Windows => "windows",
+        };
+        let version = display_protocol::VERSION.to_string();
+        let record = ServiceInfo::new(
+            SERVICE_TYPE,
+            &label,
+            &format!("{label}.local."),
+            address.ip(),
+            address.port(),
+            &[("name", name), ("os", os), ("v", &version)][..],
+        )?;
+        let fullname = record.get_fullname().to_owned();
+        if let Err(error) = daemon.register(record) {
+            let _ = daemon.shutdown();
+            return Err(error.into());
+        }
+        Ok(Self { daemon, fullname })
+    }
+}
+
+impl Drop for Advertisement {
+    fn drop(&mut self) {
+        if let Ok(result) = self.daemon.unregister(&self.fullname) {
+            let _ = result.recv_timeout(Duration::from_millis(250));
+        }
+        let _ = self.daemon.shutdown();
+    }
 }
 
 /// Run on a worker thread. Results are connection hints and expire on the next scan.
@@ -157,27 +211,33 @@ mod tests {
             daemon.enable_interface(IfKind::LoopbackV4).unwrap();
         }
         let tag = std::process::id();
-        for (instance, version) in [("compatible", "1"), ("future", "42")] {
-            let record = ServiceInfo::new(
-                SERVICE_TYPE,
-                &format!("{instance}-{tag}"),
-                &format!("local-display-test-{tag}.local."),
-                IpAddr::V4(Ipv4Addr::LOCALHOST),
-                5201,
-                &[("name", instance), ("os", "macos"), ("v", version)][..],
-            )
-            .unwrap();
-            advertiser.register(record).unwrap();
-        }
+        let address = SocketAddr::from(([127, 0, 0, 1], 5201));
+        let compatible = Advertisement::register(
+            advertiser.clone(),
+            "compatible",
+            OperatingSystem::Mac,
+            address,
+        )
+        .unwrap();
+        let future = ServiceInfo::new(
+            SERVICE_TYPE,
+            &format!("future-{tag}"),
+            &format!("local-display-test-{tag}.local."),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            5201,
+            &[("name", "future"), ("os", "macos"), ("v", "42")][..],
+        )
+        .unwrap();
+        advertiser.register(future).unwrap();
         let peers = collect(&browser, SCAN_TIME).unwrap();
-        advertiser.shutdown().unwrap();
+        drop(compatible);
         browser.shutdown().unwrap();
         assert_eq!(
             peers,
             vec![NearbyDevice {
                 name: "compatible".into(),
                 os: OperatingSystem::Mac,
-                addresses: vec![SocketAddr::from(([127, 0, 0, 1], 5201))],
+                addresses: vec![address],
             }]
         );
     }
