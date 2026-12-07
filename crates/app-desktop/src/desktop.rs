@@ -1,3 +1,8 @@
+#[cfg(target_os = "macos")]
+mod hosting;
+#[cfg(target_os = "macos")]
+mod permission;
+
 use display_core::config::Config;
 use display_discovery::NearbyDevice;
 use gpui::{
@@ -12,6 +17,8 @@ use tracing_subscriber::EnvFilter;
 struct Desktop {
     name: String,
     scan: Scan,
+    #[cfg(target_os = "macos")]
+    hosting: gpui::Entity<hosting::Hosting>,
 }
 
 enum Scan {
@@ -123,6 +130,13 @@ impl Render for Desktop {
                     .child(self.name.clone()),
             )
             .child(div().text_sm().text_color(palette.muted).child(os))
+            .map(|content| {
+                #[cfg(target_os = "macos")]
+                let content = content
+                    .child(div().my_4().border_t_1().border_color(palette.border))
+                    .child(self.hosting.clone());
+                content
+            })
             .child(div().my_4().border_t_1().border_color(palette.border))
             .child(
                 div()
@@ -176,24 +190,26 @@ impl Render for Desktop {
                 );
             }
         }
-        div()
+        let body = div()
             .id("desktop")
             .size_full()
             .overflow_y_scroll()
             .bg(palette.background)
             .text_color(palette.text)
             .p_6()
-            .child(content)
-            .child(
-                div()
-                    .mt_6()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .pt_3()
-                    .text_sm()
-                    .text_color(palette.muted)
-                    .child("Development build · Display connections are unavailable"),
-            )
+            .child(content);
+        #[cfg(target_os = "windows")]
+        let body = body.child(
+            div()
+                .mt_6()
+                .border_t_1()
+                .border_color(palette.border)
+                .pt_3()
+                .text_sm()
+                .text_color(palette.muted)
+                .child("Development build · Display connections are unavailable"),
+        );
+        body
     }
 }
 
@@ -267,10 +283,16 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             }),
             ..Default::default()
         };
-        let window = cx.open_window(options, |_, cx| {
+        let window = cx.open_window(options, |window, cx| {
+            #[cfg(target_os = "macos")]
+            let hosting = cx.new(|cx| hosting::Hosting::new(window, cx));
+            #[cfg(not(target_os = "macos"))]
+            let _ = window;
             cx.new(|_| Desktop {
                 name,
                 scan: Scan::Idle,
+                #[cfg(target_os = "macos")]
+                hosting,
             })
         });
         match window {
@@ -291,15 +313,26 @@ pub fn run() -> Result<(), Box<dyn Error>> {
                 })
                 .detach();
                 if smoke {
+                    let text = cx.text_system();
+                    let font = text.resolve_font(&gpui::font(".SystemUIFont"));
+                    let wide = text.advance(font, px(16.), 'M');
+                    let narrow = text.advance(font, px(16.), 'i');
+                    let native_font_metrics =
+                        matches!((wide, narrow), (Ok(wide), Ok(narrow)) if wide.width > narrow.width);
                     cx.spawn(async move |cx| {
                         cx.background_executor()
                             .timer(Duration::from_millis(500))
                             .await;
                         tracing::info!(
                             native_window = result.get(),
+                            native_font_metrics,
                             preview_painted = preview && presented.get(),
                             "GPUI smoke test completed"
                         );
+                        // AppKit can exit the process when GPUI quits.
+                        if !result.get() || !native_font_metrics || !presented.get() {
+                            std::process::exit(1);
+                        }
                         let _ = cx.update(|cx| cx.quit());
                     })
                     .detach();

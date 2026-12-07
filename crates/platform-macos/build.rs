@@ -8,6 +8,7 @@ fn main() {
         "native/video_probe.m",
         "native/metal_probe.m",
         "native/stream.m",
+        "native/permissions.m",
     ];
     let mut build = cc::Build::new();
     build
@@ -22,6 +23,7 @@ fn main() {
 
     for framework in [
         "AppKit",
+        "CoreFoundation",
         "CoreGraphics",
         "CoreMedia",
         "CoreVideo",

@@ -4,12 +4,55 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 root="$PWD"
 target="$root/target"
-app="$target/dev/Local Display.app"
+dev="$target/dev"
+app="$dev/Local Display.app"
+requested_identity="${LOCAL_DISPLAY_CODESIGN_IDENTITY:--}"
+identity="-"
+
+if [[ "${1:-}" != '--with-bundle-lock' ]]; then
+    mkdir -p "$dev"
+    exec /usr/bin/lockf -k "$dev/.local-display.lock" "$root/scripts/build-macos-dev-app.sh" --with-bundle-lock
+fi
+
+if [[ "$requested_identity" != '-' ]]; then
+    if ! identity="$(/usr/bin/security find-identity -v -p codesigning |
+        /usr/bin/awk -v requested="$requested_identity" '
+            /"(Apple Development|Developer ID Application): / {
+                name = $0
+                sub(/^[^"]*"/, "", name)
+                sub(/".*$/, "", name)
+                if ($2 == toupper(requested) || name == requested) {
+                    identity = $2
+                    matches++
+                }
+            }
+            END {
+                if (matches != 1) exit 1
+                print identity
+            }')"; then
+        printf '%s\n' 'Set LOCAL_DISPLAY_CODESIGN_IDENTITY to the exact name or SHA-1 of one valid Apple Development or Developer ID Application identity.' >&2
+        exit 1
+    fi
+fi
 
 cargo build --locked --target-dir "$target" -p display-desktop -p display-platform-macos
-mkdir -p "$app/Contents/MacOS"
+source="$target/debug/display-desktop"
+source_digest="$(shasum -a 256 "$source")"
+source_digest="${source_digest%% *}"
+staging="$(mktemp -d "$dev/.local-display.XXXXXX")"
+candidate="$staging/Local Display.app"
+backup="$staging/previous.app"
+cleanup() {
+    if [[ -e "$backup" && ! -e "$app" ]]; then
+        mv "$backup" "$app" || return
+    fi
+    find "$staging" -depth -delete
+}
+trap cleanup EXIT
+mkdir -p "$candidate/Contents/MacOS"
+plist="$candidate/Contents/Info.plist"
 
-cat > "$app/Contents/Info.plist" <<'PLIST'
+cat > "$plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -28,8 +71,25 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+/usr/bin/plutil -insert LocalDisplayDevelopmentSourceDigest -string "$source_digest" "$plist"
+/usr/bin/plutil -insert LocalDisplayDevelopmentSigningIdentity -string "$identity" "$plist"
 
-install -m 0755 "$target/debug/display-desktop" "$app/Contents/MacOS/display-desktop"
-codesign --force --sign - "$app"
-codesign --verify --strict "$app"
+# Keep the exact signed bundle when Cargo and the signing inputs are unchanged.
+if cmp -s "$plist" "$app/Contents/Info.plist" && /usr/bin/codesign --verify --strict "$app"; then
+    printf '%s\n' "$app"
+    exit 0
+fi
+
+if [[ "$identity" == '-' ]]; then
+    printf '%s\n' 'Using ad-hoc signing. macOS may ask for Screen Recording access again when this build changes.' >&2
+fi
+
+install -m 0755 "$source" "$candidate/Contents/MacOS/display-desktop"
+/usr/bin/codesign --force --sign "$identity" --timestamp=none "$candidate"
+/usr/bin/codesign --verify --strict "$candidate"
+
+if [[ -e "$app" ]]; then
+    mv "$app" "$backup"
+fi
+mv "$candidate" "$app"
 printf '%s\n' "$app"

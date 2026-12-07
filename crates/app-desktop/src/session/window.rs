@@ -6,13 +6,20 @@ use gpui::{
     App, Application, Bounds, Context, ObjectFit, TitlebarOptions, Window, WindowBounds,
     WindowOptions, black, canvas, div, prelude::*, px, size, white,
 };
-use std::{sync::Arc, thread};
-use tokio::sync::watch;
+use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
+use tokio::sync::{oneshot, watch};
 
 struct ReceiverView {
     source: watch::Receiver<ViewState>,
     paint: Arc<PaintMetrics>,
     same_clock: bool,
+    stop: watch::Sender<bool>,
+}
+
+impl Drop for ReceiverView {
+    fn drop(&mut self) {
+        self.stop.send_replace(true);
+    }
 }
 
 impl Render for ReceiverView {
@@ -55,6 +62,77 @@ impl Render for ReceiverView {
     }
 }
 
+pub type Completion = oneshot::Receiver<SessionResult>;
+
+pub fn open(
+    cx: &mut App,
+    request: Request,
+    same_clock: bool,
+    worker: impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult
+    + Send
+    + 'static,
+) -> SessionResult<(Completion, watch::Sender<bool>)> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let (state_tx, state_rx) = watch::channel(ViewState::Message("Connecting…".into()));
+    let paint = Arc::new(PaintMetrics::default());
+    let display_id = cx.primary_display().map(|display| display.id());
+    let bounds = Bounds::centered(display_id, size(px(960.), px(540.)), cx);
+    let title = format!(
+        "Local Display · {} × {}",
+        request.mode.width, request.mode.height
+    );
+    let options = WindowOptions {
+        display_id,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some(title.into()),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut updates = state_rx.clone();
+    let view_stop = stop_tx.clone();
+    let worker_paint = paint.clone();
+    let window = cx.open_window(options, |_, cx| {
+        cx.new(|_| ReceiverView {
+            source: state_rx,
+            paint,
+            same_clock,
+            stop: view_stop,
+        })
+    })?;
+
+    let (finished, completion) = oneshot::channel();
+    let launched = thread::Builder::new()
+        .name("local-display-session".into())
+        .spawn(move || {
+            let result = worker(stop_rx, state_tx.clone(), worker_paint);
+            match &result {
+                Ok(()) => {
+                    state_tx.send_replace(ViewState::Message("Display session ended.".into()))
+                }
+                Err(error) => state_tx.send_replace(ViewState::Message(error.to_string())),
+            };
+            let _ = finished.send(result);
+        });
+    if let Err(error) = launched {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+        return Err(error.into());
+    }
+
+    window.update(cx, |_, _, cx| {
+        cx.spawn(async move |view, cx| {
+            while updates.changed().await.is_ok() {
+                if view.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    })?;
+    Ok((completion, stop_tx))
+}
+
 pub fn run(
     request: Request,
     same_clock: bool,
@@ -62,74 +140,44 @@ pub fn run(
     + Send
     + 'static,
 ) -> SessionResult {
-    let (stop_tx, stop_rx) = watch::channel(false);
-    let (state_tx, state_rx) = watch::channel(ViewState::Message("Connecting…".into()));
-    let paint = Arc::new(PaintMetrics::default());
-    let worker_paint = paint.clone();
-    let worker = thread::Builder::new()
-        .name("local-display-session".into())
-        .spawn(move || {
-            let result = worker(stop_rx, state_tx.clone(), worker_paint);
-            if let Err(error) = &result {
-                state_tx.send_replace(ViewState::Message(error.to_string()));
-            }
-            result
-        })?;
-
-    let stop_on_close = stop_tx.clone();
-    let view_opened = std::rc::Rc::new(std::cell::Cell::new(false));
-    let window_opened = view_opened.clone();
-    Application::new().run(move |cx: &mut App| {
-        let display_id = cx.primary_display().map(|display| display.id());
-        let bounds = Bounds::centered(display_id, size(px(960.), px(540.)), cx);
-        let title = format!(
-            "Local Display · {} × {}",
-            request.mode.width, request.mode.height
-        );
-        let options = WindowOptions {
-            display_id,
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some(title.into()),
-                ..Default::default()
-            }),
-            ..Default::default()
-        };
-        let mut updates = state_rx.clone();
-        let window = cx.open_window(options, |_, cx| {
-            cx.new(|_| ReceiverView {
-                source: state_rx,
-                paint,
-                same_clock,
-            })
-        });
-        let Ok(window) = window else {
-            tracing::error!("could not open receiver window");
-            cx.quit();
-            return;
-        };
-        window_opened.set(true);
-        let _ = window.update(cx, |_, _, cx| {
-            cx.spawn(async move |view, cx| {
-                while updates.changed().await.is_ok() {
-                    if view.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
+    let session = Rc::new(RefCell::new(None));
+    let outcome = session.clone();
+    Application::new().run(
+        move |cx: &mut App| match open(cx, request, same_clock, worker) {
+            Ok((done, stop)) => {
+                let closed_outcome = outcome.clone();
+                cx.on_window_closed(move |cx| {
+                    stop.send_replace(true);
+                    if closed_outcome.borrow().is_some() {
+                        cx.quit();
                     }
-                }
-            })
-            .detach();
-        });
-        cx.on_window_closed(move |cx| {
-            stop_on_close.send_replace(true);
-            cx.quit();
-        })
-        .detach();
-        cx.activate(true);
-    });
-    stop_tx.send_replace(true);
-    let result = worker.join().map_err(|_| "session worker panicked")?;
-    if !view_opened.get() {
-        return Err("no receiver window opened".into());
-    }
-    result
+                })
+                .detach();
+                cx.spawn(async move |cx| {
+                    let result = done
+                        .await
+                        .unwrap_or_else(|_| Err("session worker panicked".into()));
+                    if let Err(error) = &result {
+                        tracing::error!(%error, "receiver session ended with an error");
+                    }
+                    outcome.replace(Some(result));
+                    let _ = cx.update(|cx| {
+                        if cx.windows().is_empty() {
+                            cx.quit();
+                        }
+                    });
+                })
+                .detach();
+                cx.activate(true);
+            }
+            Err(error) => {
+                tracing::error!(%error, "could not open receiver window");
+                outcome.replace(Some(Err(error)));
+                cx.quit();
+            }
+        },
+    );
+    session
+        .take()
+        .ok_or("Receiver stopped before its session ended")?
 }

@@ -2,7 +2,7 @@ mod host;
 mod receive;
 mod window;
 
-use display_platform_macos::stream::{capture_access_available, request_capture_access};
+use display_platform_macos::stream::capture_access_available;
 use display_protocol::{DisplayMode, SessionKind};
 use display_transport::{Identity, PairedEndpoint, TrustedPeer, fingerprint, is_local_route};
 use std::{
@@ -12,9 +12,12 @@ use std::{
 };
 use tokio::{runtime::Builder, sync::watch};
 
+use self::receive::{PaintMetrics, ViewSender};
+use std::sync::Arc;
+
 type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
-const CAPTURE_ACCESS_ERROR: &str = "Screen Recording is unavailable. Add Local Display.app in System Settings > Privacy & Security > Screen & System Audio Recording, then relaunch the same build.";
+const CAPTURE_ACCESS_ERROR: &str = "Screen Recording is unavailable. Open the Local Display app and choose Extend or Mirror to set up hosting.";
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -24,8 +27,7 @@ struct Request {
 
 pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
     Some(match command.to_str()? {
-        "--capture-access" => capture_access(rest, false),
-        "--request-capture-access" => capture_access(rest, true),
+        "--capture-access" => capture_access(rest),
         "--loopback" => loopback(rest),
         "--host" => paired_host(rest),
         "--receive" => paired_receiver(rest),
@@ -33,11 +35,11 @@ pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
     })
 }
 
-fn capture_access(rest: &[OsString], request: bool) -> SessionResult {
+fn capture_access(rest: &[OsString]) -> SessionResult {
     if !rest.is_empty() {
         return Err("capture access command does not take arguments".into());
     }
-    if capture_access_available() || (request && request_capture_access()) {
+    if capture_access_available() {
         tracing::info!("Screen Recording access is available");
         Ok(())
     } else {
@@ -50,7 +52,31 @@ fn loopback(args: &[OsString]) -> SessionResult {
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
-    window::run(request, true, move |stop, state, paint| {
+    window::run(request, true, loopback_worker(request))
+}
+
+pub(crate) fn open_local_host(
+    cx: &mut gpui::App,
+    kind: SessionKind,
+) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
+    if !capture_access_available() {
+        return Err(CAPTURE_ACCESS_ERROR.into());
+    }
+    let request = Request {
+        kind,
+        mode: DisplayMode {
+            width: 1280,
+            height: 720,
+            refresh_millihertz: 60_000,
+        },
+    };
+    window::open(cx, request, true, loopback_worker(request))
+}
+
+fn loopback_worker(
+    request: Request,
+) -> impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult + Send {
+    move |stop, state, paint| {
         runtime()?.block_on(async move {
             let host_identity = Identity::generate()?;
             let receiver_identity = Identity::generate()?;
@@ -70,7 +96,7 @@ fn loopback(args: &[OsString]) -> SessionResult {
             host_result?;
             receiver_result
         })
-    })
+    }
 }
 
 fn paired_host(args: &[OsString]) -> SessionResult {
