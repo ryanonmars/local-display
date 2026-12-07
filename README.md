@@ -1,0 +1,36 @@
+# Local Display
+
+Local Display is the working name for a native macOS and Windows application that turns a second computer into an extended monitor over a local connection.
+
+Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. The macOS developer bundle provides host-only Screen Recording setup and local Extend and Mirror controls. Real extended desktop streaming has been verified on one Apple Silicon Mac using authenticated loopback. Testing between separate computers remains pending.
+
+## Windows 11 x64
+
+Install Git for Windows, [Rustup](https://rustup.rs/), and Visual Studio 2022 Build Tools or newer. In Visual Studio Installer, select **Desktop development with C++**, including the **MSVC x64/x86 build tools** (v143 for Visual Studio 2022), a **Windows 11 SDK**, and **C++ CMake tools for Windows**. The SDK provides `rc.exe` for the GPUI Windows manifest. Cargo builds the pinned GPUI 0.2.2 crate and its dependencies from `Cargo.lock`. [Microsoft Rust setup](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
+
+Open **x64 Native Tools Command Prompt for VS**. Sign into GitHub with the account that has access to the private repository when Git Credential Manager prompts you. Then build and run the receiver.
+
+```bat
+git clone https://github.com/ryanonmars/local-display.git
+cd local-display
+rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component clippy --component rustfmt
+cargo +1.100.1-x86_64-pc-windows-msvc build --workspace --locked --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\debug\windows-probe.exe
+.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe --smoke-test
+.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe
+```
+
+Use the GPU vendor driver. Windows 11 N requires the [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart for Media Foundation. Receiving uses Direct3D 11 and a compatible Media Foundation hardware H.264 decoder. The WDK and a virtual display driver are needed only for future Windows extended-display hosting.
+
+The Windows receiver has been cross-linked with LLVM/MinGW. The full native MSVC build and physical Windows receiver run are pending. For terminal pairing, discovery, and a 720p wireless test from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
+
+## macOS
+
+With full Xcode selected and Rustup installed, build and open the development bundle.
+
+```sh
+scripts/build-macos-dev-app.sh
+open "$PWD/target/dev/Local Display.app"
+```
+
+See the [build guide](docs/BUILDING.md) for consistent development signing and permission setup, the [project status](docs/STATUS.md) for the development handoff, and the [compatibility matrix](docs/COMPATIBILITY.md) for verified results.

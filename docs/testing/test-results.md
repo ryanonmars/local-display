@@ -1,0 +1,142 @@
+# Test results
+
+Entries record the state of the project at the time of each test. See the [compatibility matrix](../COMPATIBILITY.md) for current verification status.
+
+First development session, 2026-12-06 local time. Apple M3 Pro, macOS 27.0 (26A428), Xcode 27.2 (27B52), Rust 1.100.1. Run commands from the repository root.
+
+| Check | Evidence |
+| --- | --- |
+| `cargo fmt --all -- --check` | Passed. |
+| `cargo clippy --workspace --all-targets --locked -- -D warnings` | Passed on macOS. Cargo reports future-compatibility notices from GPUI's transitive `block 0.1.6` and `proc-macro-error2 2.0.1`. |
+| `cargo build --workspace --locked` | Passed on macOS arm64. |
+| `cargo test --workspace --locked` | 12 automated tests passed. Four native tests are opt-in and passed separately. Two configuration tests, one DNS-SD test with independent loopback advertiser and browser sockets, six protocol tests, and three QUIC tests. |
+| `cargo test --locked -p display-platform-macos --test native -- --ignored --test-threads=1` | All four passed on physical Apple Silicon hardware. Verified topology and release, SIGKILL cleanup, VideoToolbox and Metal readback, and retention of the decoded buffer after native teardown. |
+| `cargo run --locked -p display-desktop -- --video-preview --smoke-test` | Exited successfully with `native_window=true` and `preview_painted=true`. A hardware-decoded NV12 CVPixelBuffer was submitted via GPUI's native Metal surface API. |
+| `cargo check --locked --target x86_64-apple-darwin -p display-desktop` | Passed for the desktop and its native probe dependency. Intel compilation only. |
+| `cargo check --locked --target x86_64-pc-windows-msvc -p display-core -p display-protocol -p display-discovery` | Passed from macOS. GPUI app MSVC cross-check separately failed in Ring because the Windows C runtime headers were absent. |
+| `cargo build --workspace --all-targets --locked --target x86_64-pc-windows-gnullvm` | Passed with LLVM/MinGW 20261202. Linked desktop PE executable. Windows runtime and Windows hardware untested. |
+
+## Native evidence
+
+The macOS virtual-display probe registered an independent, online and active display at 1280×720/60 Hz. The display had a separate desktop origin and was outside the mirror set. It was removed on release. A second process independently observed the live display then killed its own child probe with SIGKILL and verified display removal. A temporary 1080p mode-switch experiment left the display online after release until the owner exited. The retained probe uses one mode.
+
+VideoToolbox confirmed hardware encode and decode of four distinct synthetic 1280×720 NV12 frames using 60 Hz timestamps. The emitted bitstream contained 1,049 bytes for this pattern. Decoded luma was checked, every decoded frame was IOSurface-backed, and Metal readback verified a converted frame. Both Metal input planes referenced the original decoded IOSurface. This test does not exercise sustained throughput or real screen capture.
+
+The capture permission preflight returned false. The project has not captured a real screen or run an end-to-end display session. No second desktop, wired peer, Windows driver or physical interop test was available.
+
+## First transport measurement
+
+`cargo run --locked -p display-transport --example control-rtt` measured a single run of 500 request/reply round trips after 50 warmup requests in a debug build. Results were p50 0.170 ms, p95 0.239 ms and p99 0.265 ms over IPv4 loopback and established encrypted QUIC. These are application control RTTs. Actual capture-to-display latency, wired and wireless performance, queue behavior under congestion, and sustained CPU/GPU/memory have no measurements yet.
+
+Five one-second-spaced `ps` samples of the idle debug GPUI process, beginning about two seconds after startup, showed 0.8–1.0% CPU and 99,552–99,728 KiB RSS. The window was open without scanning or video. No GPU utilization was sampled.
+
+## Second development session
+
+| Check | Evidence |
+| --- | --- |
+| Workspace format, strict Clippy, build, and tests | Passed on macOS. 26 automated tests passed. |
+| Opt-in native macOS platform suite | Six tests passed on M3 Pro. Verified all eight resolution/refresh combinations across 16 independent create/remove cycles, reported mode from a separate process, independent placement, ordinary native window movement, normal and SIGKILL cleanup, and native H.264/Metal hardware. |
+| Opt-in Keychain test | One native test passed. It used a temporary isolated item, verified non-overwriting storage and ownership across reads, and then removed the item. |
+| Production H.264 bridge | A separate hardware harness opened the VideoToolbox encoder for all eight resolution/refresh combinations. At 720p its generated keyframe plus three dependent AVCC access units decoded through the production decoder. These frames were synthetic. |
+| GPUI native video sample | Smoke test exercised GPUI native paint with a hardware-decoded sample. |
+| Windows probes | MSVC-target Cargo check and strict Clippy passed for the Windows probe. The workspace linked with LLVM/MinGW. Windows runtime and a native MSVC workspace link remain unverified. |
+| Actual extended desktop capture | Bundled app preflight reported Screen Recording unavailable. End-to-end capture, captured-window visibility, sustained performance, and live lifecycle verification remain open. |
+
+The current implementation logs live capture, encode, decode, and scene-submission rates, bit rate, stage timings, queue/drop counters, and network RTT once a real stream runs. No sustained desktop metrics were collected in this session. Decoder-to-scene and loopback capture-to-scene exclude display presentation and scan-out.
+
+The current GPUI release pulls in `block 0.1.6` through the legacy Objective-C family, and `proc-macro-error2 2.0.1` through `stacksafe-macro 0.1.4`. GPUI's current `0.1` stacksafe constraint cannot resolve to upstream `1.x` via a lockfile refresh. Keep the validated patch-level Rust and fixed GPUI release for this slice and evaluate replacement APIs in a separate GPUI migration. [Rust static type warning](https://github.com/rust-lang/rust/issues/74840) · [Rust proc-macro warning](https://github.com/rust-lang/rust/issues/127909) · [RustSec unmaintained advisory](https://rustsec.org/advisories/RUSTSEC-2026-0173)
+
+## Screen Recording onboarding
+
+The signed `local.localdisplay.development` bundle on macOS 27.0 arm64 visibly showed the page text, **Extend**, and **Mirror** after GPUI's macOS font backend was enabled. Clicking **Extend** displayed the explanation and **Allow Screen Recording** control. A regression check compares native system-font glyph widths in the GPUI smoke test. Automated tests cover the first host intent, the one native request, missing or revoked permission, and retaining the selected mode through relaunch.
+
+Workspace formatting, strict Clippy, build, and locked tests passed. The workspace reported 29 passed and 7 opted out. The separate native H.264 round-trip and offscreen Metal test passed on Apple M3 Pro using four synthetic 720p frames. The Windows probe passed a locked MSVC-target cross-check and strict Clippy. Native Windows capture and driver installation have no runtime evidence yet.
+
+The bundled passive preflight reported that Screen Recording was unavailable. Native grant, relaunch after the grant, actual desktop capture and performance measurements await approval in macOS.
+
+## Real macOS extended desktop
+
+The user approved Screen Recording through the native onboarding. The signed bundle reported access after relaunch and after a rebuild with the same signing identity. The app started a 720p/60 extended session through its normal GUI. A separate AppKit process moved its window from physical display 1 to virtual display 100. The correct blue panel and label were visible in the receiver. A later run moved a TextEdit window via the application's **Move to Local Display** command and showed the expected scrolled line numbers in the receiver. Receiver fullscreen and return to windowed mode also worked.
+
+On a physical Apple M3 Pro with macOS 27.0 build 26A428, the app hosted and received through the same process over IPv4 loopback. It used ScreenCaptureKit, required hardware VideoToolbox for both AVC directions, pinned mutual TLS over QUIC, and GPUI's native Metal surface. Static and animated content came from a real desktop window. A local motion-pattern clip played in the window through AVFoundation during the video phase. The tests used a signed debug bundle and a 960×540-point receiver viewport on the Retina panel.
+
+The activation guard produced one false negative before the retry change. WindowServer had accepted and enabled the requested display, and recorded removal after the app released it. An independent launch then succeeded. The adapter now logs online-list membership and active state separately and allows one fresh attempt after confirmed cleanup. Display changes still use a fresh lease per negotiated mode.
+
+A 20.9 s Metal System Trace attached to the 720p receiver during scrolling. Local Display had 1,007 matched drawable command buffers. App-attributed active GPU work had a median of 0.342 ms and a 95th percentile of 0.705 ms per matched command buffer. The trace recorded 1,006 drawable presentation callbacks over 20.48 s, or 49.1 per second. Callbacks can include repeat frames. Hardware GPU utilization, VideoToolbox engine utilization, and on-glass latency remain unmeasured.
+
+### Video playback measurements
+
+Each run used four equal phases. The duration includes static text, scrolling, movement and playback. The table uses complete five-second report windows in the video phase. FPS, bitrate, per-stage encoder/decoder times and CPU are means. The capture-to-scene time, RTT and RSS are medians. The process CPU and RSS cover both endpoints on one Mac.
+
+| Mode | Workload duration | Capture / encode / decode / scene FPS | Payload Mbps | Capture delivery / encode / decode ms | Capture-to-scene ms | RTT ms | CPU % | RSS MiB |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 720p/60 | 10:00 | 56.8 / 56.8 / 56.8 / 56.3 | 8.3 | 0.2 / 7.4 / 2.3 | 19.1 | 3.4 | 39.3 | 45.9 |
+| 1080p/60 | 2:40 | 55.9 / 55.9 / 55.9 / 55.1 | 25.2 | 0.1 / 13.7 / 2.2 | 22.4 | 2.5 | 37.0 | 105.0 |
+| 1440p/60 | 2:40 | 56.5 / 56.5 / 56.5 / 55.6 | 45.3 | 0.2 / 23.2 / 2.7 | 37.7 | 3.1 | 31.8 | 117.5 |
+| 4K/60 | 2:40 | 31.1 / 31.1 / 31.1 / 30.7 | 48.9 | 0.6 / 92.7 / 4.9 | 106.2 | 5.5 | 30.2 | 119.1 |
+| 4K/30 | 1:20 | 28.4 / 28.4 / 28.3 / 28.3 | 36.8 | 0.6 / 48.6 / 4.5 | 65.2 | 4.9 | 30.3 | 116.7 |
+
+Capture-to-scene starts at the ScreenCaptureKit callback and ends at GPUI scene submission. Latency samples use the last rendered frame in each included report window and exclude compositor time and scan-out. RTT measures QUIC round-trip time separately. RSS excludes kernel and other process allocations. No wireless throughput, photodiode, or end-to-end input latency measurement was performed.
+
+Drop counts in complete windows are listed as capture / encoder / native encoded queue / send queue / GPUI coalescing. Counts exclude startup and intervals that cross phase boundaries. The native encoded queue commonly sampled at depth zero and the one-slot send queue reached depth one. Those are report-time depth samples.
+
+| Mode | Static | Scroll | Window movement | Video |
+| --- | --- | --- | --- | --- |
+| 720p/60 | 0/0/0/0/53 | 0/0/0/0/259 | 0/0/24/0/195 | 0/0/0/0/71 |
+| 1080p/60 | 0/0/0/0/1 | 0/0/0/0/65 | 0/0/0/0/65 | 0/0/0/0/30 |
+| 1440p/60 | 0/0/0/0/2 | 0/0/18/21/70 | 0/0/23/27/102 | 0/0/0/0/31 |
+| 4K/60 | 0/0/0/0/1 | 2/0/10/6/52 | 0/0/3/2/31 | 1/0/0/0/13 |
+| 4K/30 | 0/0/0/0/0 | 0/0/0/0/15 | 0/0/0/0/10 | 0/0/0/0/0 |
+
+At 4K/60 the encoder callback averaged about 93 ms during video and actual receiver scene submission averaged 30.7 fps. At 4K/30 the shorter run lowered encode time to 48.6 ms while averaging 28.3 scene submissions per second. An isolated low-latency VideoToolbox session configured and prepared successfully but did not pass the app’s hardware-acceleration verification. A separate maximum-frame-delay experiment returned VideoToolbox’s property unsupported error. The shipped path keeps hardware verification and the original encoding settings. [Low-latency VideoToolbox](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablelowlatencyratecontrol) · [Frame-delay property](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_maxframedelaycount)
+
+### Repeated receiver closes
+
+The signed GUI stayed open for four consecutive 720p sessions. After the receiver closed each time, the virtual display disappeared. The idle GUI went from 100.3 MiB RSS before the first session to 128.9 MiB after the third and approximately 130 MiB after the fourth. `vmmap` found ten surviving 1920×1080 Metal drawables after four closes. Their mapped sizes totaled approximately 81 MiB. `heap` reported five GPUI native views and five Metal layers with only the main window visible. Decoded NV12 mappings had zero residency in that sample.
+
+A temporary control repeatedly opened and closed four empty GPUI windows with the same viewport. It retained only the main view, main layer, and main-window drawables. Routing live close requests through GPUI’s programmatic removal in a separate build still left streaming drawables and layers after close, so the application retains its original close path. These short runs identify retained resources. They do not establish the owning reference or multi-hour memory behavior.
+
+The 1080p and 1440p video phases exceeded their configured long-term encoder bitrate targets. Before wireless performance can be claimed, evaluate explicit rate limits alongside quality, GOP recovery and queue pressure. [Average bitrate semantics](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_averagebitrate) · [Data-rate limits](https://developer.apple.com/documentation/videotoolbox/kvtcompressionpropertykey_dataratelimits)
+
+The full 720p, 1080p, 1440p and 4K/30 captures released their leases on window close. A forced exit of the 4K/60 app also restored the original physical display set. The tests establish repeatable cleanup on this Mac. Multi-hour memory stability and two-device reconnect remain open.
+
+## Metal receiver lifecycle regression
+
+In the prior signed GUI, allocation backtraces and a weak-reference A/B probe identified the closed GPUI AppKit view as the owner carrying the Metal backing layer. The native window was already gone. An AppKit notification block from `-[NSView _commonAwake]` held a strong reference to the view. The graph also showed dispatch/display-link and QuartzCore pointers. Those edges were not all established as owning. With the same real 720p receiver, a public AppKit `removeFromSuperview` after close cleared both weak references. Production now observes `NSWindowWillCloseNotification` and detaches the original GPUI receiver view on the main queue after AppKit closes. No private ivars, forced texture releasing, close substitution, or change to video data was needed. [NSWindow close](https://developer.apple.com/documentation/appkit/nswindow/close%28%29?language=objc) · [NSView removal](https://developer.apple.com/documentation/appkit/nsview/removefromsuperview%28%29?language=objc)
+
+`tests/performance/macos/receiver-lifecycle.sh target/dev/metal/NEW_RUN` launched the signed app on the M3 Pro with its normal consent. Twenty-five independent 720p/60 extended sessions in PID 86694 each painted actual desktop frames, then used the native close action. All 25 captures and virtual display leases completed cleanup. The process released each session's decoder and QUIC state and retained its idle window. Quartz showed the original two physical displays afterward. The report uses process RSS and separately measured physical footprint.
+
+| Sample | RSS MiB | Physical footprint MiB | Resident IOSurface MiB | Receiver Metal drawables |
+| --- | ---: | ---: | ---: | ---: |
+| Before first connection | 96.4 | 148.3 | 10.0 | 0 |
+| During first connection | 111.7 | 189.1 | 34.3 | 3 |
+| After close 13 | 106.2 | 182.4 | 10.0 | 0 |
+| After close 25 | 107.8 | 159.2 | 10.0 | 0 |
+
+Native GPUI views, native windows, and Metal layers each returned to one. The heap also showed pin-specific GPUI CVDisplayLink allocation count increasing from one to 83. The pinned dependency intentionally skips releasing stopped display links to avoid a CoreVideo thread crash. Direct allocations for this class grew by 125,952 bytes. The teardown fix reclaims the closed views and Metal drawables. It does not reclaim those stopped CoreVideo timer objects or explain the full residual process footprint. A GPUI migration should rerun the regression and macOS compatibility checks. [Upstream CVDisplayLink workaround](https://github.com/zed-industries/zed/pull/32116)
+
+## Windows receiver development build
+
+The Windows-native backend passed strict MSVC-target Clippy. The full app passed strict x64 LLVM/MinGW target Clippy and linked as PE32+ x64. The Windows native close-and-reopen test compiled. Hardware decoder selection, GUI/runtime behavior, visual correctness, and interop have not yet been exercised on Windows. The test package is for the local physical laptop run. [Windows Wi-Fi handoff](windows-receiver.md)
+
+## Isolated VideoToolbox encoder timing
+
+A native M3 Pro probe supplied prepared IOSurface-backed 420f frames with translating tiles and fine detail. Each paced sample used two seconds of warmup and ten seconds of measurement. The probe excluded ScreenCaptureKit, QUIC, decoding and rendering. Times measure submission through the encoder output callback, including internal waiting. Hardware was confirmed. Producer-side skips at the in-flight cap are separate from VideoToolbox drops.
+
+| Mode | In-flight limit | Paced output FPS | Mean callback turnaround |
+| --- | ---: | ---: | ---: |
+| 4K/60 | 3 | 30.5–36.2 | 73–89 ms |
+| 4K/60 | 6 | 54.2 | 100.5 ms |
+| 1440p/60 | 3 | 59.9 | 23.7 ms |
+| 1440p/60 | 6 | 59.9 | 24.1 ms |
+| 4K/30 | 3 | 28.8 | 55.5 ms |
+
+The isolated result confirms that 4K encoder delay can occur with the receiver absent. It cannot quantify concurrent capture or decode overhead in the live run. Six submissions in flight improved throughput but increased turnaround. Video-range NV12 and a speed-over-quality hint showed no reliable gain. Maximum frame delay of one was rejected. Low-latency mode configured and prepared, but the hardware-status check returned unsupported. Keep the production settings while measuring capture surface availability and VideoToolbox in-flight depth separately on a real workload. The previous desktop and this microbenchmark use different inputs. [ScreenCaptureKit queue depth](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/queuedepth) · [VideoToolbox low latency](https://developer.apple.com/documentation/videotoolbox/kvtvideoencoderspecification_enablelowlatencyratecontrol)
+
+## Mac restart during follow-up mode checks
+
+The signed `34550da` bundle finished the 25-cycle 720p test at 23:36 local time. Native probes also passed all eight resolution/refresh combinations. A later 1080p live regression got two activation timeouts. WindowServer logged successful settings application and subsequent removal for both display IDs. In a second attempt, a separate public Quartz reader briefly saw the attempted display IDs in the online or active list while the creating client missed them. A sampled launch also spent time blocked inside AppKit's synchronous display-system query before session startup.
+
+The Mac rebooted at 23:43:55. The archived ColorSync display service report covering 23:37–23:39 recorded 90 seconds of CPU over 164 seconds and included WindowServer-driven profile work. The reboot report recorded one boot failure. No available panic report attributes the reboot to a particular process or display operation. Read-only profiling before the restart also found previously created Local Display ColorSync profiles. Repeated use of process-specific serial numbers can leave those profiles after the virtual monitor itself is removed. A stable, bounded identity needs separate runtime validation.
+
+The follow-up code uses active-list membership to recognize a live, independent display. A public query of an unresolved display ID returned `UINT32_MAX` from `CGDisplayIsActive`, which a plain boolean conversion can interpret as active. That sentinel handling error is separate from the observed enumeration timeout. Post-restart validation uses read-only topology, compile checks, and ordinary automated tests. No fresh virtual display is required for those checks. [CoreGraphics reconfiguration callback](https://developer.apple.com/documentation/coregraphics/cgdisplayreconfigurationcallback)

@@ -1,0 +1,17 @@
+# Security
+
+A LAN peer, advertised name, and IP address are untrusted. The terminal pairing commands exchange public certificates only. The user confirms all 64 hexadecimal digits of the peer's SHA-256 fingerprint from its own display or another independently authenticated channel. Peer labels are local aliases. Existing pins cannot be overwritten silently. `--pair forget` removes the stored pin for future sessions. Stop any running host or receiver before revoking because running endpoints keep the selected pin in memory.
+
+macOS stores device identity records in Keychain. Windows stores a user-scoped DPAPI-protected record in the user's local profile. TLS 1.3 performs mutual certificate authentication with the confirmed certificate as the sole trust root. The connection also checks the actual peer leaf against the exact pin. Session resumption and early data are disabled. Loopback uses disposable certificates on IPv4 loopback and keeps no trust record.
+
+The host user explicitly selects a paired peer and authorizes either extend or mirror. The control plane checks that choice before native capture starts. The transport admits only private, link-local, or loopback addresses and disables active QUIC migration. Private addressing is a routing constraint. It does not establish peer identity or guarantee a physical network topology.
+
+The control codec caps messages at 4096 bytes before reading the payload. The video codec caps access units at 8 MiB and bounds NAL counts and decoder dimensions. QUIC enforces stream counts, flow-control windows, and pre-authentication limits. Capture, encoded handoff, and rendering use bounded queues. A partially read or written media frame times out and ends the session. More resource-abuse and lossy-network testing is required.
+
+Logs stay local and cover session state and performance. The developer app does not save screen contents, and logs omit private keys and pairing material. No external analytics, upload or authentication service is configured.
+
+## Shorter explicit pairing
+
+Development pairing still confirms the complete certificate digest on both devices. A machine-readable out-of-band exchange can remove transcription while preserving full pins and explicit approval. Consider an in-person QR carrying the full pin for each device. A numeric code would be a new, uniformly generated, expiring PAKE secret independent of the pinned certificate.
+
+A short-code protocol spike can evaluate RFC 9382 P-256 SPAKE2. Its pairing-only connection must have a distinct application identifier and a single fresh attempt. Bind the full certificates, fixed roles, invitation identity, and channel context in both confirmation directions. Use a fresh mutually pinned TLS connection for certificate possession and both approvals before saving trust or enabling capture. Bound concurrent invites and guesses and expire incomplete pairing. Test wrong codes, replay, cert and channel substitution, mirrored roles, missing approval, crash recovery and rate limits. The exact `pakery` 0.6.2 release passed upstream vector and property tests in a scratch run. Its audit status and code-to-scalar parameters need review before adopting it. [RFC 9382](https://www.rfc-editor.org/rfc/rfc9382.html) · [TLS exporter channel binding](https://www.rfc-editor.org/rfc/rfc9266.html) · [Pakery release source](https://github.com/djx-y-z/pakery/tree/6abbf8235e40d7bce975a44aaf423d0e3c436df6)
