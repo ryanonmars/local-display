@@ -1,11 +1,12 @@
 use std::{error::Error, ptr};
 use windows::{
+    Foundation::Metadata::ApiInformation,
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
     },
     Win32::{
-        Foundation::{HMODULE, POINT},
+        Foundation::{APPMODEL_ERROR_NO_PACKAGE, ERROR_INSUFFICIENT_BUFFER, HMODULE, POINT},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL},
             Direct3D11::{
@@ -20,6 +21,7 @@ use windows::{
             MFT_CATEGORY_VIDEO_DECODER, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE,
             MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
         },
+        Storage::Packaging::Appx::GetCurrentPackageFullName,
         System::{
             Com::CoTaskMemFree,
             WinRT::{
@@ -29,20 +31,46 @@ use windows::{
             },
         },
     },
-    core::{GUID, Interface, factory},
+    core::{GUID, HSTRING, Interface, factory},
 };
 
 pub fn run() -> Result<(), Box<dyn Error>> {
     let _apartment = Apartment::initialize()?;
+    let context = inspect_capture_context();
     let capture = inspect_desktop();
     let codecs = inspect_h264();
+    if let Err(ref error) = context {
+        eprintln!("Windows capture context probe: {error}");
+    }
     if let Err(ref error) = capture {
         eprintln!("Desktop graphics probe: {error}");
     }
     if let Err(ref error) = codecs {
         eprintln!("Media Foundation probe: {error}");
     }
-    capture.and(codecs)
+    context.and(capture).and(codecs)
+}
+
+fn inspect_capture_context() -> Result<(), Box<dyn Error>> {
+    let mut length = 0;
+    // SAFETY: The length is writable and a null name buffer requests its required size.
+    let status = unsafe { GetCurrentPackageFullName(&mut length, None) };
+    let packaged = match status {
+        ERROR_INSUFFICIENT_BUFFER => true,
+        APPMODEL_ERROR_NO_PACKAGE => false,
+        error => return Err(std::io::Error::from_raw_os_error(error.0 as i32).into()),
+    };
+    let access_api = ApiInformation::IsMethodPresent(
+        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureAccess"),
+        &HSTRING::from("RequestAccessAsync"),
+    )?;
+    let display_api = ApiInformation::IsMethodPresent(
+        &HSTRING::from("Windows.Graphics.Capture.GraphicsCaptureItem"),
+        &HSTRING::from("TryCreateFromDisplayId"),
+    )?;
+    println!("Windows package identity: {packaged}");
+    println!("WGC API availability: consent request {access_api}, display ID {display_api}");
+    Ok(())
 }
 
 fn inspect_desktop() -> Result<(), Box<dyn Error>> {
