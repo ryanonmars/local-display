@@ -167,3 +167,18 @@ impl Receiver {
         Ok(result)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::Receiver;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and D3D11 H.264 hardware"]
+    fn initializes_hardware_receiver_in_each_extended_desktop_mode() {
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440)] {
+            let _receiver = Receiver::new(width, height, 60).unwrap_or_else(|error| {
+                panic!("could not initialize {width}x{height}/60: {error}");
+            });
+        }
+    }
+}
