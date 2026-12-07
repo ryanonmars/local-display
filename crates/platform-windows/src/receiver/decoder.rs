@@ -14,18 +14,23 @@ use windows::{
     Win32::{
         Foundation::{E_NOTIMPL, LUID},
         Graphics::{
-            Direct3D11::{ID3D11Device, ID3D11Texture2D},
+            Direct3D11::{D3D11_BIND_DECODER, D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11Texture2D},
             Dxgi::Common::*,
         },
         Media::MediaFoundation::*,
-        System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
+        System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoTaskMemFree, CoUninitialize,
+        },
     },
-    core::Interface,
+    core::{GUID, Interface},
 };
 
 const MAX_PENDING: usize = 4;
 const MAX_TRACKED: usize = 64;
 const MAX_EVENTS_PER_POLL: usize = 32;
+// CLSID_CMSH264DecoderMFT from wmcodecdsp.h.
+const SYSTEM_H264_DECODER: GUID = GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
 
 pub(super) struct MediaRuntime;
 
@@ -65,8 +70,8 @@ pub(super) struct Frame {
 
 pub(super) struct Decoder {
     transform: IMFTransform,
-    events: IMFMediaEventGenerator,
-    _activation: ActiveTransform,
+    events: Option<IMFMediaEventGenerator>,
+    _activation: Option<ActiveTransform>,
     _manager: IMFDXGIDeviceManager,
     input_id: u32,
     output_id: u32,
@@ -78,6 +83,12 @@ pub(super) struct Decoder {
     next_sample_time: i64,
     duration: i64,
     credits: usize,
+}
+
+enum Output {
+    Frame(Frame),
+    FormatChanged,
+    NeedInput,
 }
 
 struct ActiveTransform(IMFActivate);
@@ -98,18 +109,32 @@ impl Decoder {
         fps: u32,
     ) -> Result<Self, ReceiverError> {
         let candidates = hardware_decoders(adapter)?;
-        let mut latest_error = ReceiverError::DecoderUnavailable;
         for candidate in candidates {
-            match Self::configure(candidate, device, width, height, fps) {
-                Ok(decoder) => return Ok(decoder),
-                Err(error) => latest_error = error,
+            // SAFETY: This is an activation returned by Media Foundation on the receiver MTA.
+            if let Ok(transform) = unsafe { candidate.ActivateObject() }
+                && let Ok(decoder) = Self::configure(
+                    transform,
+                    Some(ActiveTransform(candidate)),
+                    device,
+                    width,
+                    height,
+                    fps,
+                )
+            {
+                return Ok(decoder);
             }
         }
-        Err(latest_error)
+        // The inbox transform uses the GPU's D3D11 video decoder even when the
+        // driver has no separate H.264 hardware MFT registration.
+        // SAFETY: The inbox COM class is activated on the initialized receiver MTA.
+        let transform =
+            unsafe { CoCreateInstance(&SYSTEM_H264_DECODER, None, CLSCTX_INPROC_SERVER)? };
+        Self::configure(transform, None, device, width, height, fps)
     }
 
     fn configure(
-        candidate: IMFActivate,
+        transform: IMFTransform,
+        activation: Option<ActiveTransform>,
         device: &ID3D11Device,
         width: u32,
         height: u32,
@@ -118,15 +143,18 @@ impl Decoder {
         // SAFETY: The MFT, media types and manager are retained by this object. All calls run
         // on one COM MTA receiver thread. The manager receives the D3D device before streaming.
         unsafe {
-            let transform: IMFTransform = candidate.ActivateObject()?;
-            let activation = ActiveTransform(candidate);
             let attributes = transform.GetAttributes()?;
             if attributes.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
                 return Err(ReceiverError::DecoderUnavailable);
             }
-            attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
             let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
-            let events = transform.cast()?;
+            let events = if activation.is_some() {
+                attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
+                Some(transform.cast()?)
+            } else {
+                attributes.SetUINT32(&CODECAPI_AVDecVideoAcceleration_H264, 1)?;
+                None
+            };
             let (mut input_count, mut output_count) = (0, 0);
             transform.GetStreamCount(&mut input_count, &mut output_count)?;
             if (input_count, output_count) != (1, 1) {
@@ -266,26 +294,48 @@ impl Decoder {
 
     fn feed(&mut self) -> Result<(), ReceiverError> {
         while self.credits > 0 {
-            let Some((sample, sample_time, start)) = self.pending.pop_front() else {
+            if !self.feed_sample()? {
                 break;
-            };
-            // SAFETY: A NeedInput event permits one ProcessInput for this stream. The MFT
-            // adds a COM reference if it uses the media sample beyond this call.
-            unsafe { self.transform.ProcessInput(self.input_id, &sample, 0)? };
-            self.credits -= 1;
-            if self.submitted.len() == MAX_TRACKED {
-                self.submitted.pop_front();
             }
-            self.submitted.push_back((sample_time, start));
+            self.credits -= 1;
         }
         Ok(())
     }
 
+    fn feed_sample(&mut self) -> Result<bool, ReceiverError> {
+        let Some((sample, sample_time, start)) = self.pending.pop_front() else {
+            return Ok(false);
+        };
+        // SAFETY: The MFT requested input and takes its own reference if needed.
+        unsafe { self.transform.ProcessInput(self.input_id, &sample, 0)? };
+        if self.submitted.len() == MAX_TRACKED {
+            self.submitted.pop_front();
+        }
+        self.submitted.push_back((sample_time, start));
+        Ok(true)
+    }
+
     pub fn poll(&mut self, mut output: impl FnMut(Frame)) -> Result<(), ReceiverError> {
+        if self.events.is_none() {
+            for _ in 0..MAX_EVENTS_PER_POLL {
+                match self.next_frame()? {
+                    Output::Frame(frame) => output(frame),
+                    Output::FormatChanged => {}
+                    Output::NeedInput if self.feed_sample()? => {}
+                    Output::NeedInput => break,
+                }
+            }
+            return Ok(());
+        }
         for _ in 0..MAX_EVENTS_PER_POLL {
             // SAFETY: The event generator belongs to the hardware MFT and polling without
             // waiting leaves the worker free to dispatch window messages and QUIC traffic.
-            let event = unsafe { self.events.GetEvent(MF_EVENT_FLAG_NO_WAIT) };
+            let event = unsafe {
+                self.events
+                    .as_ref()
+                    .expect("asynchronous transform")
+                    .GetEvent(MF_EVENT_FLAG_NO_WAIT)
+            };
             let event = match event {
                 Err(error) if error.code() == MF_E_NO_EVENTS_AVAILABLE => break,
                 result => result?,
@@ -305,7 +355,7 @@ impl Decoder {
                         self.feed()?;
                     }
                     MEDIA_HAVE_OUTPUT => {
-                        if let Some(frame) = self.next_frame()? {
+                        if let Output::Frame(frame) = self.next_frame()? {
                             output(frame);
                         }
                     }
@@ -317,7 +367,7 @@ impl Decoder {
         Ok(())
     }
 
-    fn next_frame(&mut self) -> Result<Option<Frame>, ReceiverError> {
+    fn next_frame(&mut self) -> Result<Output, ReceiverError> {
         let mut data = [MFT_OUTPUT_DATA_BUFFER {
             dwStreamID: self.output_id,
             ..Default::default()
@@ -334,13 +384,15 @@ impl Decoder {
         match result {
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 self.set_output_type()?;
-                return Ok(None);
+                return Ok(Output::FormatChanged);
             }
-            Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(None),
+            Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                return Ok(Output::NeedInput);
+            }
             result => result?,
         }
         let Some(sample) = sample else {
-            return Ok(None);
+            return Ok(Output::NeedInput);
         };
         // SAFETY: DXGI supplies an owned resource pointer for the requested texture IID.
         // The sample stays alive while D3D reads the decoder's texture-array slice.
@@ -352,6 +404,13 @@ impl Decoder {
                 return Err(ReceiverError::UnexpectedSurface);
             }
             let texture = ID3D11Texture2D::from_raw(resource);
+            if self.events.is_none() {
+                let mut description = D3D11_TEXTURE2D_DESC::default();
+                texture.GetDesc(&mut description);
+                if description.BindFlags & D3D11_BIND_DECODER.0 as u32 == 0 {
+                    return Err(ReceiverError::UnexpectedSurface);
+                }
+            }
             (
                 texture,
                 buffer.GetSubresourceIndex()?,
@@ -369,7 +428,7 @@ impl Decoder {
                     .map(|(_, start)| start.elapsed().as_nanos() as u64)
             })
             .unwrap_or(0);
-        Ok(Some(Frame {
+        Ok(Output::Frame(Frame {
             _sample: sample,
             texture,
             subresource,
