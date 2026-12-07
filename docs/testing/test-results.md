@@ -156,4 +156,22 @@ December 6, 2026 local time. Windows 11 Pro x64 build 26300, Ryzen 9 6900HS, GeF
 
 The synthetic test ran for 16 seconds of input plus startup and drain. The process used about 65 MiB working set. Windows attributed 4–15% Video Decode utilization to the process during the timed feed. Mean decoder turnaround was 0.31 ms and mean render submission time was 0.80 ms. These stage timings omit capture, network traffic, display composition, and scan-out. No Mac-to-Windows latency, throughput, or connection stability was measured.
 
-The shared graphical pairing protocol passed Windows loopback tests. An on-LAN pairing attempt and macOS GUI host verification require the updated Mac bundle and a second device.
+The shared graphical pairing protocol passed Windows loopback tests before the physical run below.
+
+## Physical Mac-to-Windows Wi-Fi
+
+December 6, 2026 local time. An Apple Silicon Mac ran the signed developer bundle from `ee04d8c` with its existing Screen Recording grant. The Windows 11 PC above ran the native MSVC debug build of the same commit. Both apps found each other through DNS-SD. The user compared the eight-digit code and confirmed on both computers. The Mac's graphical host controls armed Extend, and the Windows graphical receiver negotiated 1280×720 at 60 Hz with the stored certificate pins. Pairing and the first session required no manually entered addresses or certificate transfers.
+
+The receiver window initially opened behind other windows and needed to be brought to the foreground. The user saw the extended Mac desktop on Windows, moved windows onto it, saw mouse motion, and watched video. The first session ran continuously for ten minutes until an intentional close. The receiver recorded a median sampled QUIC RTT of 6.53 ms and a maximum of 7.56 ms. Its local outbound counters reported 34,005 sent packets and zero declared losses. The run did not collect the Mac sender's outbound loss counters.
+
+The same paired Mac then accepted new receiver sessions at 1920×1080 and 2560×1440, both at 60 Hz. These used the Windows command-line receiver to select modes from the test machine. The first advertised IPv4 address timed out before the 1080p handshake. A second DNS-SD address reached through the Windows Wi-Fi interface connected with the existing pin. The receiver logged successful decode and DXGI submissions at both higher modes, with approximately 90 seconds at 1080p and at least two minutes at 1440p. Both were shorter runs than the 720p baseline.
+
+The table averages complete five-second reporting intervals during live video playback. The workload was interactive and the video content was not a controlled benchmark. The last three columns are peak sampled Windows process values in each playback interval. The 720p process includes the GPUI controls. The higher-mode rows sample the separate video-only receiver process.
+
+| Negotiated mode | Playback sample | Decoded FPS | DXGI submissions/s | Video Mbps | QUIC RTT ms | Encode ms | Decoder turnaround ms | Render submit ms | CPU % of one logical core | Working set MiB | GPU Video Decode % |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p/60 | 75 s | 36.8 | 32.7 | 11.5 | 6.0 | 9.0 | 138.3 | 0.69 | 21.0 | 113.8 | 13 |
+| 1080p/60 | 65 s | 35.0 | 32.0 | 15.9 | 5.7 | 15.6 | 115.5 | 0.88 | 22.3 | 97.9 | 26 |
+| 1440p/60 | 60 s | 31.3 | 20.3 | 22.2 | 5.3 | 25.8 | 332.6 | 0.84 | 17.6 | 112.6 | 53 |
+
+The highest five-second presentation rates within the playback samples were 50.8, 48.3 and 31.9 submissions/s, respectively. The ten-minute 720p baseline recorded 415 replaced decoded frames. Turnaround measures receiver-side time from decoder input to output and includes time spent waiting for output. It can be large after idle. Render timing covers Direct3D work and submission. The test measured stage timings and network round-trip time. It did not measure input-to-photons latency, host process resource use, sustained higher-mode stability, or sleep and link-interruption recovery.

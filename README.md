@@ -2,7 +2,7 @@
 
 Local Display is the working name for a native macOS and Windows application that turns a second computer into an extended monitor over a local connection.
 
-Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. Both desktop apps find nearby devices and display a matching code for interactive pairing. The macOS developer bundle provides host-only Screen Recording setup and Extend and Mirror controls. Real extended desktop streaming has been verified on one Apple Silicon Mac using authenticated loopback. Testing between separate computers remains pending.
+Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. Both desktop apps find nearby devices and display a matching code for interactive pairing. The macOS developer bundle provides host-only Screen Recording setup and Extend and Mirror controls. A physical Apple Silicon Mac and Windows 11 PC paired over Wi-Fi and displayed a real 720p/60 extended desktop. Receiver telemetry also verified live 1080p/60 and 1440p/60 sessions. [Test results](docs/testing/test-results.md#physical-mac-to-windows-wi-fi)
 
 ## Windows 11 x64
 
@@ -22,7 +22,7 @@ cargo +1.100.1-x86_64-pc-windows-msvc build --workspace --locked --target x86_64
 
 Use the GPU vendor driver. Windows 11 N requires the Media Feature Pack and a restart for Media Foundation. Receiving uses Direct3D 11 and Media Foundation hardware H.264 decoding. The WDK and a virtual display driver are needed only for future Windows extended-display hosting. [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n)
 
-The native MSVC build, GPUI smoke test, and synthetic 720p/60 hardware decoding and Direct3D presentation passed on Windows 11 x64. For graphical pairing and a 720p wireless test from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
+The native MSVC build, GPUI smoke test, Media Foundation hardware decoding and Direct3D presentation passed on Windows 11 x64. For graphical pairing and a 720p wireless session from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
 
 ## macOS
 
