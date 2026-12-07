@@ -2,7 +2,7 @@
 
 Local Display is the working name for a native macOS and Windows application that turns a second computer into an extended monitor over a local connection.
 
-Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. The macOS developer bundle provides host-only Screen Recording setup and local Extend and Mirror controls. Real extended desktop streaming has been verified on one Apple Silicon Mac using authenticated loopback. Testing between separate computers remains pending.
+Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. Both desktop apps find nearby devices and display a matching code for interactive pairing. The macOS developer bundle provides host-only Screen Recording setup and Extend and Mirror controls. Real extended desktop streaming has been verified on one Apple Silicon Mac using authenticated loopback. Testing between separate computers remains pending.
 
 ## Windows 11 x64
 
@@ -20,9 +20,9 @@ cargo +1.100.1-x86_64-pc-windows-msvc build --workspace --locked --target x86_64
 .\target\x86_64-pc-windows-msvc\debug\display-desktop.exe
 ```
 
-Use the GPU vendor driver. Windows 11 N requires the [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n) and a restart for Media Foundation. Receiving uses Direct3D 11 and a compatible Media Foundation hardware H.264 decoder. The WDK and a virtual display driver are needed only for future Windows extended-display hosting.
+Use the GPU vendor driver. Windows 11 N requires the Media Feature Pack and a restart for Media Foundation. Receiving uses Direct3D 11 and Media Foundation hardware H.264 decoding. The WDK and a virtual display driver are needed only for future Windows extended-display hosting. [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n)
 
-The Windows receiver has been cross-linked with LLVM/MinGW. The full native MSVC build and physical Windows receiver run are pending. For terminal pairing, discovery, and a 720p wireless test from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
+The native MSVC build, GPUI smoke test, and synthetic 720p/60 hardware decoding and Direct3D presentation passed on Windows 11 x64. For graphical pairing and a 720p wireless test from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
 
 ## macOS
 

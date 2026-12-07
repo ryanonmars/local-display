@@ -1,11 +1,14 @@
-//! Offline public-certificate exchange, explicit trust pins and protected local identities.
+//! Explicit trust pins and protected local identities.
 
 mod cli;
 mod storage;
 
 use directories::ProjectDirs;
-use display_transport::{Identity, TransportError, TrustedPeer, fingerprint};
+use display_transport::{
+    Identity, TransportError, TrustedPeer, fingerprint, pairing::ConfirmedPairing,
+};
 use std::{
+    collections::BTreeMap,
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -17,12 +20,14 @@ pub use cli::run_cli;
 
 const IDENTITY_VERSION: &[u8; 4] = b"LDI1";
 const PIN_VERSION: &[u8; 4] = b"LDP1";
+const NAMED_PIN_VERSION: &[u8; 4] = b"LDP2";
+const MAX_PEER_NAME: usize = 63;
 const MAX_CERTIFICATE_BYTES: usize = 4096;
 const MAX_KEY_BYTES: usize = 4096;
 const MAX_IDENTITY_BYTES: usize =
     IDENTITY_VERSION.len() + 2 + MAX_CERTIFICATE_BYTES + MAX_KEY_BYTES;
 const RECORD_PREFIX_LEN: usize = PIN_VERSION.len() + 32;
-const MAX_PIN_BYTES: u64 = (RECORD_PREFIX_LEN + MAX_CERTIFICATE_BYTES) as u64;
+const MAX_PIN_BYTES: u64 = (RECORD_PREFIX_LEN + 1 + MAX_PEER_NAME + MAX_CERTIFICATE_BYTES) as u64;
 
 #[derive(Debug, Error)]
 pub enum PairingError {
@@ -79,6 +84,30 @@ pub fn load_trusted_peer(label: &str) -> Result<TrustedPeer, PairingError> {
 /// Read local trust labels created by explicit pairing.
 pub fn trusted_labels() -> Result<Vec<String>, PairingError> {
     TrustStore::user()?.labels()
+}
+
+pub struct PairedDevice {
+    pub label: String,
+    pub name: String,
+}
+
+pub fn trusted_fingerprints() -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
+    TrustStore::user()?.fingerprints()
+}
+
+pub fn save_confirmed(peer: &ConfirmedPairing) -> Result<(), PairingError> {
+    let store = TrustStore::user()?;
+    let der = peer.certificate_der();
+    let pin = fingerprint(der);
+    if store.fingerprints()?.contains_key(&pin) {
+        return Ok(());
+    }
+    let encoded = hex::encode(pin);
+    let label = format!("pair-{}", &encoded[..27]);
+    match store.add_record(&label, der, pin, Some(peer.name())) {
+        Err(PairingError::AlreadyExists) if store.get(&label)?.fingerprint() == pin => Ok(()),
+        result => result,
+    }
 }
 
 fn data_dir() -> Result<PathBuf, PairingError> {
@@ -143,11 +172,32 @@ impl TrustStore {
     }
 
     fn add(&self, label: &str, cert: &[u8], expected: [u8; 32]) -> Result<(), PairingError> {
+        self.add_record(label, cert, expected, None)
+    }
+
+    fn add_record(
+        &self,
+        label: &str,
+        cert: &[u8],
+        expected: [u8; 32],
+        name: Option<&str>,
+    ) -> Result<(), PairingError> {
         let path = self.path(label)?;
         TrustedPeer::verify(cert, expected)?;
-        let mut record = Vec::with_capacity(RECORD_PREFIX_LEN + cert.len());
-        record.extend_from_slice(PIN_VERSION);
+        if name.is_some_and(|name| !valid_peer_name(name)) {
+            return Err(PairingError::InvalidRecord);
+        }
+        let mut record = Vec::new();
+        record.extend_from_slice(if name.is_some() {
+            NAMED_PIN_VERSION
+        } else {
+            PIN_VERSION
+        });
         record.extend_from_slice(&expected);
+        if let Some(name) = name {
+            record.push(name.len() as u8);
+            record.extend_from_slice(name.as_bytes());
+        }
         record.extend_from_slice(cert);
         fs::create_dir_all(&self.directory)?;
         write_new(&path, &record)
@@ -158,12 +208,33 @@ impl TrustStore {
     }
 
     fn get(&self, label: &str) -> Result<TrustedPeer, PairingError> {
+        self.get_record(label).map(|(peer, _)| peer)
+    }
+
+    fn get_record(&self, label: &str) -> Result<(TrustedPeer, String), PairingError> {
         let record = self.read(label)?;
-        let (expected, der) = record
-            .strip_prefix(PIN_VERSION)
-            .and_then(<[u8]>::split_first_chunk::<32>)
+        let (version, body) = record
+            .split_first_chunk::<4>()
             .ok_or(PairingError::InvalidRecord)?;
-        Ok(TrustedPeer::verify(der, *expected)?)
+        let (expected, payload) = body
+            .split_first_chunk::<32>()
+            .ok_or(PairingError::InvalidRecord)?;
+        let (name, der) = match version {
+            PIN_VERSION => (label, payload),
+            NAMED_PIN_VERSION => {
+                let (length, rest) = payload.split_first().ok_or(PairingError::InvalidRecord)?;
+                let (name, der) = rest
+                    .split_at_checked(usize::from(*length))
+                    .ok_or(PairingError::InvalidRecord)?;
+                let name = std::str::from_utf8(name)
+                    .ok()
+                    .filter(|name| valid_peer_name(name))
+                    .ok_or(PairingError::InvalidRecord)?;
+                (name, der)
+            }
+            _ => return Err(PairingError::InvalidRecord),
+        };
+        Ok((TrustedPeer::verify(der, *expected)?, name.to_owned()))
     }
 
     fn forget(&self, label: &str) -> Result<(), PairingError> {
@@ -197,6 +268,24 @@ impl TrustStore {
         labels.sort_unstable();
         Ok(labels)
     }
+
+    fn fingerprints(&self) -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
+        Ok(self
+            .labels()?
+            .into_iter()
+            .filter_map(|label| {
+                self.get_record(&label)
+                    .ok()
+                    .map(|(peer, name)| (peer.fingerprint(), PairedDevice { label, name }))
+            })
+            .collect())
+    }
+}
+
+fn valid_peer_name(name: &str) -> bool {
+    (1..=MAX_PEER_NAME).contains(&name.len())
+        && !name.trim().is_empty()
+        && !name.chars().any(char::is_control)
 }
 
 fn valid_label(label: &str) -> bool {

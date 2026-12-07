@@ -1,10 +1,10 @@
 # First Mac-to-Windows Wi-Fi test
 
-Build the receiver and its capability probe on Windows using the [Windows 11 x64 instructions](../../README.md#windows-11-x64). Full native MSVC linking and the first hardware run are pending. The earlier development ZIP was cross-linked with LLVM/MinGW from macOS.
+Build the receiver and its capability probe on Windows using the [Windows 11 x64 instructions](../../README.md#windows-11-x64). Build the current signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Both devices need the interactive pairing build.
 
 ## Windows prerequisites
 
-Use Windows 11 x64, a normal desktop login, and the GPU vendor driver. Windows 11 N needs the optional Microsoft Media Feature Pack and a restart. Receiving uses Windows system libraries including Media Foundation, Direct3D, and ICU. Use a normal user account to receive. The hardware path requires an adapter-compatible asynchronous Media Foundation H.264 transform with D3D11 NV12 output. If the build reports an unavailable decoder, save the actual error and the probe output. Some machines expose DXVA through a different transform path. [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n) · [Windows ICU](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-) · [Hardware decoder and D3D11 surfaces](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)
+Use Windows 11 x64, a normal desktop login, and the GPU vendor driver. Windows 11 N needs the optional Microsoft Media Feature Pack and a restart. Receiving uses Windows system libraries including Media Foundation, Direct3D, and ICU. The app can use a registered hardware H.264 transform or the Windows decoder with D3D11 DXVA. The capability probe counts registered hardware transforms. If a receive session reports a decoder error, save the error and probe output. [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n) · [Windows ICU](https://learn.microsoft.com/en-us/windows/win32/intl/international-components-for-unicode--icu-) · [D3D11 video decoding](https://learn.microsoft.com/en-us/windows/win32/medfound/supporting-direct3d-11-video-decoding-in-media-foundation)
 
 From the repository root in PowerShell, enter the native build output folder and run these checks. If using the earlier cross-built ZIP, run the same executables from its extracted folder.
 
@@ -18,7 +18,20 @@ The first probes D3D11 and registered codecs and also checks capture capabilitie
 
 ## Pair the two computers
 
-Connect both to the same private Wi-Fi network. Export a public certificate on each computer. On the Mac, run from the repository:
+Open Local Display on both computers while connected to the same Wi-Fi network. In **Nearby devices** on Windows, select **Pair** beside your Mac. On the Mac, select **Continue** for the request from Windows. Compare both eight-digit codes directly on the two screens. Select **Codes match** on both only if all digits match.
+
+## Start an extended session
+
+1. On the Mac, select **Use** beside the paired Windows computer, then select **Extend** under **Host a display**. Review the normal macOS Local Network or Screen Recording prompt if one appears.
+2. On Windows, select **Use** beside the paired Mac. Leave the receiver at 1280×720 and 60 Hz, then select **Extend**.
+3. In Mac Display Settings, confirm that **Local Display** is separate from the physical display. Move a TextEdit window onto it and check static text, scrolling, window motion, and local video on Windows.
+4. Use **Alt+Enter** in the Windows video window for fullscreen and **Esc** to return to windowed mode. Close the video window or select **Disconnect** to end the session. Verify the temporary display disappears on the Mac. After 720p passes, reconnect at 1080p and then 1440p.
+
+Normal discovery uses IPv4 DNS-SD on the local network. If discovery is unavailable, **Manual connection** on Windows can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
+
+## Terminal diagnostics
+
+To reproduce the developer certificate exchange, export a public certificate on each computer. On the Mac, run from the repository:
 
 ```sh
 LD_APP="$PWD/target/dev/Local Display.app"
@@ -47,7 +60,7 @@ On Windows, import the Mac certificate using the full fingerprint from the Mac s
 
 The label is local. macOS Keychain and Windows DPAPI protect private identity material. The DER files and displayed fingerprints contain public data. Repeating the import with different certificate data under an existing label requires explicitly removing that pin. Use `--pair list` or `--pair forget LABEL` to inspect or revoke trust.
 
-## Start an extended session
+### Direct-IP diagnostic session
 
 On the Mac, find the Wi-Fi IPv4 address in System Settings → Wi-Fi → Details → TCP/IP. Substitute it for the example below. Launch the signed host through Launch Services so macOS attributes Screen Recording to the app:
 
@@ -66,13 +79,13 @@ On Windows, run the GUI with local logs:
 .\display-desktop.exe 2> .\windows-wireless-receiver.log
 ```
 
-Click **Scan network** and select the Mac, or paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and click **Extend**. A native receiver window should open. Use **Alt+Enter** for fullscreen, **Esc** to restore windowed mode, or the window close button or GPUI **Disconnect** to stop. The command-line equivalent is:
+Open **Manual connection** and paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and click **Extend**. The command-line equivalent is:
 
 ```powershell
 .\display-desktop.exe --receive 192.168.1.20:45820 mac extend 1280 720 60 2> .\windows-wireless-receiver.log
 ```
 
-On the Mac, use Display Settings to confirm that **Local Display** is separate from the physical display. Move a TextEdit window onto it. Test static text, scrolling, moving windows, and local video. Reconnect at 1080p and 1440p only after 720p works. Start the Mac host with `mirror` and select **Mirror** in the receiver for the separate mirror check.
+Start the Mac host with `mirror` and select **Mirror** in the receiver for the separate mirror check.
 
 To stop the Mac host after the session, identify the exact `display-desktop --host` process and send it a normal termination signal. A disconnected receiver can reconnect to the same running host. Verify display removal on both normal close and link interruption before trying sleep/wake.
 

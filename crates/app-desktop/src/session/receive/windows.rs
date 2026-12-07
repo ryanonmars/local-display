@@ -7,7 +7,7 @@ use tokio::sync::watch;
 
 pub async fn run(
     endpoint: PairedEndpoint,
-    remote: SocketAddr,
+    remote: &[SocketAddr],
     request: Request,
     stop: watch::Receiver<bool>,
     status: impl FnMut(String),

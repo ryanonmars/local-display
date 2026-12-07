@@ -17,7 +17,7 @@ bool ld_open_screen_recording_settings(void) {
 uint32_t ld_load_host_onboarding(void) {
     Boolean present = false;
     CFIndex value = CFPreferencesGetAppIntegerValue(onboarding_key, kCFPreferencesCurrentApplication, &present);
-    return present && value >= 0 && value <= 15 ? (uint32_t)value : 0;
+    return present && value >= 0 && value <= 31 ? (uint32_t)value : 0;
 }
 
 bool ld_save_host_onboarding(uint32_t bits) {

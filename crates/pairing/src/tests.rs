@@ -97,3 +97,29 @@ fn parses_a_complete_out_of_band_fingerprint_and_rejects_wrong_length() {
         Err(PairingError::InvalidFingerprint)
     ));
 }
+
+#[test]
+fn paired_devices_use_the_confirmed_name_or_legacy_local_label() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    let named = Identity::generate().unwrap();
+    let legacy = Identity::generate().unwrap();
+    let named_pin = fingerprint(named.certificate_der());
+    let legacy_pin = fingerprint(legacy.certificate_der());
+    trust
+        .add_record(
+            "pair-a",
+            named.certificate_der(),
+            named_pin,
+            Some("Windows PC"),
+        )
+        .unwrap();
+    trust
+        .add("mac", legacy.certificate_der(), legacy_pin)
+        .unwrap();
+    let devices = trust.fingerprints().unwrap();
+    assert_eq!(devices[&named_pin].name, "Windows PC");
+    assert_eq!(devices[&named_pin].label, "pair-a");
+    assert_eq!(devices[&legacy_pin].name, "mac");
+    assert_eq!(trust.get("pair-a").unwrap().fingerprint(), named_pin);
+}

@@ -54,13 +54,14 @@ enum End {
 
 async fn run_with<S: Sink>(
     endpoint: PairedEndpoint,
-    remote: SocketAddr,
+    routes: &[SocketAddr],
     request: Request,
     mut stop: watch::Receiver<bool>,
     mut status: impl FnMut(String),
     mut start: impl FnMut(DisplayMode) -> SessionResult<S>,
 ) -> SessionResult {
     let mut retries = 0_u32;
+    let mut preferred = 0;
     loop {
         status(if retries == 0 {
             "Connecting…".into()
@@ -70,10 +71,11 @@ async fn run_with<S: Sink>(
         let connection = tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop) => return Ok(()),
-            result = endpoint.connect(remote) => result,
+            result = connect_routes(&endpoint, routes, preferred) => result,
         };
         let attempt = match connection {
-            Ok(connection) => {
+            Ok((connection, route)) => {
+                preferred = route;
                 let connected_at = Instant::now();
                 let result =
                     receive_session(&connection, request, &mut stop, &mut status, &mut start).await;
@@ -83,7 +85,7 @@ async fn run_with<S: Sink>(
                 }
                 result
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         };
         if *stop.borrow() {
             return Ok(());
@@ -108,6 +110,27 @@ async fn run_with<S: Sink>(
             }
         }
     }
+}
+
+async fn connect_routes(
+    endpoint: &PairedEndpoint,
+    routes: &[SocketAddr],
+    preferred: usize,
+) -> SessionResult<(PeerConnection, usize)> {
+    let mut result = Err("No receiver route is available.".into());
+    for (index, route) in routes
+        .iter()
+        .enumerate()
+        .cycle()
+        .skip(preferred)
+        .take(routes.len())
+    {
+        match endpoint.connect(*route).await {
+            Ok(connection) => return Ok((connection, index)),
+            Err(error) => result = Err(error.into()),
+        }
+    }
+    result
 }
 
 async fn receive_session<S: Sink>(
@@ -403,9 +426,10 @@ mod tests {
             out.finish().unwrap();
             let _ = out.stopped().await;
         };
+        let routes = ["192.0.2.1:45820".parse().unwrap(), remote];
         let receiving = run_with(
             receiver_endpoint,
-            remote,
+            &routes,
             request,
             stop,
             |_| {},
