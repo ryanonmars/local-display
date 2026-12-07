@@ -191,3 +191,11 @@ The signed macOS arm64 bundle used the existing development signing identity. Pr
 `--verify-receiver-lifecycle 3` painted real extended desktop frames at 1280×720/60 and observed three matching display lease releases after native receiver close. The signed build also passed `--smoke-test` with a native window and native font metrics. This regression did not measure GPU retention or change the previous 25-cycle findings.
 
 Formatting, strict Clippy, the locked macOS workspace build and 52 automated tests passed. Seven native tests remain opt-in. Test coverage includes a real DNS-SD departure and return, exact mTLS presence with wrong-certificate and revocation checks, duplicate and stale route coalescing, legacy settings and trust storage, and preview launch isolation. The Windows x64 GNU/LLVM workspace cross-link passed. This redesigned build awaits native MSVC and physical Windows testing. Earlier physical Wi-Fi results continue to describe the pre-redesign build.
+
+## Compact desktop layout
+
+December 7, 2026. Captured and reviewed screenshots of the signed macOS bundle. The production window opened at 800 × 540 logical points and resized to 640 points wide using the native window edge. Production Settings showed all essential rows without scrolling and reported the existing Screen Recording grant. My Devices retained the offline paired identity, and Diagnostics contained the local test and manual connection.
+
+The isolated preview was checked at 800 × 540 and 640 × 460, with its 36-point toolbar visible and hidden. Reviewed light and dark Settings, empty and populated Displays, offline device management, pairing-code comparison, and connection setup. Verified keyboard activation and focus, independent resolution and refresh selection, the 25-scenario menu, and both preview shortcuts. The preview process had no Internet sockets.
+
+Formatting, strict Clippy, the locked workspace build, 52 automated tests, and the signed native GPUI smoke test passed. Seven native tests remain opt-in. The Windows x64 LLVM/MinGW build linked successfully. Physical Windows UI and cross-device streaming were outside this verification pass.

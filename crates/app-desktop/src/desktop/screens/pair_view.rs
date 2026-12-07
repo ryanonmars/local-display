@@ -227,12 +227,12 @@ impl Desktop {
             Some(design_preview::Pair::Nearby | design_preview::Pair::Failed)
         );
         if live_candidates.is_empty() && !demo {
-            body.child(panel(p).p_0().child(design::empty(
+            body.child(design::empty(
                 "devices",
                 "No devices ready to pair",
                 "Keep this screen open on both computers.",
                 p,
-            )))
+            ))
         } else {
             let mut list = panel(p).p_0().gap_0();
             for (index, peer) in live_candidates.into_iter().enumerate() {
