@@ -1220,6 +1220,7 @@ name = "display-core"
 version = "0.1.0"
 dependencies = [
  "directories",
+ "display-protocol",
  "serde",
  "serde_json",
  "tempfile",
@@ -1264,6 +1265,8 @@ dependencies = [
  "hex",
  "security-framework",
  "security-framework-sys",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "windows-sys 0.61.2",
@@ -1631,6 +1634,8 @@ version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
 dependencies = [
+ "futures-core",
+ "futures-sink",
  "spin",
 ]
 

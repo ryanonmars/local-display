@@ -6,6 +6,6 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-mdns-sd.workspace = true
+mdns-sd = { workspace = true, features = ["async"] }
 thiserror.workspace = true
 display-protocol = { path = "../protocol" }

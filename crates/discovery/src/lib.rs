@@ -1,8 +1,8 @@
-//! Short DNS-SD scans. Every record and address supplied by DNS-SD is untrusted.
+//! DNS-SD routing hints. Advertisements never authenticate a device.
 
 use mdns_sd::{ResolvedService, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{SocketAddr, SocketAddrV6},
     time::{Duration, Instant},
 };
@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub const SERVICE_TYPE: &str = "_ldisplay._udp.local.";
 const PAIRING_SERVICE_TYPE: &str = "_ldpair._tcp.local.";
+const PRESENCE_SERVICE_TYPE: &str = "_ldpresence._udp.local.";
 const SCAN_TIME: Duration = Duration::from_secs(3);
 const MAX_PEERS: usize = 32;
 const MAX_ROUTES: usize = 8;
@@ -51,6 +52,22 @@ pub struct Advertisement {
 }
 
 impl Advertisement {
+    /// Advertise only a routing hint. The friendly name stays in explicit pairing.
+    pub fn presence(
+        os: OperatingSystem,
+        port: u16,
+        fingerprint: [u8; 32],
+    ) -> Result<Self, DiscoveryError> {
+        Self::register_identity(
+            ServiceDaemon::new()?,
+            PRESENCE_SERVICE_TYPE,
+            "Local Display",
+            os,
+            port,
+            fingerprint,
+        )
+    }
+
     pub fn pairing(
         name: &str,
         os: OperatingSystem,
@@ -67,14 +84,32 @@ impl Advertisement {
         port: u16,
         fingerprint: [u8; 32],
     ) -> Result<Self, DiscoveryError> {
+        Self::register_identity(daemon, PAIRING_SERVICE_TYPE, name, os, port, fingerprint)
+    }
+
+    fn register_identity(
+        daemon: ServiceDaemon,
+        service_type: &str,
+        name: &str,
+        os: OperatingSystem,
+        port: u16,
+        fingerprint: [u8; 32],
+    ) -> Result<Self, DiscoveryError> {
         let fingerprint: String = fingerprint
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let label = format!("ld-{}", &fingerprint[..32]);
+        let prefix = if service_type == PRESENCE_SERVICE_TYPE {
+            "ldp"
+        } else {
+            "ld"
+        };
+        // Different hostnames keep a pairing goodbye from withdrawing the
+        // address record of a separate, still-running presence endpoint.
+        let label = format!("{prefix}-{}", &fingerprint[..32]);
         daemon.disable_interface(mdns_sd::IfKind::IPv6)?;
-        let record = ServiceInfo::new(
-            PAIRING_SERVICE_TYPE,
+        let mut record = ServiceInfo::new(
+            service_type,
             &label,
             &format!("{label}.local."),
             "",
@@ -87,6 +122,11 @@ impl Advertisement {
             ][..],
         )?
         .enable_addr_auto();
+        if service_type == PAIRING_SERVICE_TYPE {
+            // A peer that goes to sleep or exits abruptly cannot send a goodbye.
+            record.set_host_ttl(60)?;
+            record.set_other_ttl(60)?;
+        }
         Self::publish(daemon, record)
     }
 
@@ -127,6 +167,103 @@ impl Advertisement {
         }
         Ok(Self { daemon, fullname })
     }
+}
+
+/// A long-lived subscription that coalesces duplicate records and reports
+/// meaningful changes to the set of untrusted hints.
+pub struct NearbyBrowser {
+    daemon: ServiceDaemon,
+    events: mdns_sd::Receiver<ServiceEvent>,
+    records: BTreeMap<String, NearbyDevice>,
+    snapshot: Vec<NearbyDevice>,
+}
+
+impl NearbyBrowser {
+    pub fn pairing() -> Result<Self, DiscoveryError> {
+        Self::new(ServiceDaemon::new()?, PAIRING_SERVICE_TYPE)
+    }
+
+    pub fn presence() -> Result<Self, DiscoveryError> {
+        Self::new(ServiceDaemon::new()?, PRESENCE_SERVICE_TYPE)
+    }
+
+    fn new(daemon: ServiceDaemon, service: &str) -> Result<Self, DiscoveryError> {
+        let events = match daemon
+            .disable_interface(mdns_sd::IfKind::IPv6)
+            .and_then(|()| daemon.browse(service))
+        {
+            Ok(events) => events,
+            Err(error) => {
+                let _ = daemon.shutdown();
+                return Err(error.into());
+            }
+        };
+        Ok(Self {
+            daemon,
+            events,
+            records: BTreeMap::new(),
+            snapshot: Vec::new(),
+        })
+    }
+
+    pub async fn changed(&mut self) -> Result<Vec<NearbyDevice>, DiscoveryError> {
+        loop {
+            let event = self
+                .events
+                .recv_async()
+                .await
+                .map_err(|_| DiscoveryError::Stopped)?;
+            if let Some(peers) = self.apply(event)? {
+                return Ok(peers);
+            }
+        }
+    }
+
+    fn apply(&mut self, event: ServiceEvent) -> Result<Option<Vec<NearbyDevice>>, DiscoveryError> {
+        match event {
+            ServiceEvent::ServiceResolved(service) => {
+                let key = service.get_fullname().to_ascii_lowercase();
+                if let Some(peer) = parse_device(&service, true) {
+                    if self.records.len() < MAX_PEERS || self.records.contains_key(&key) {
+                        self.records.insert(key, peer);
+                    }
+                } else {
+                    self.records.remove(&key);
+                }
+            }
+            ServiceEvent::ServiceRemoved(_, fullname) => {
+                self.records.remove(&fullname.to_ascii_lowercase());
+            }
+            ServiceEvent::SearchStopped(_) => return Err(DiscoveryError::Stopped),
+            _ => return Ok(None),
+        }
+        let peers = coalesce(self.records.values());
+        if peers == self.snapshot {
+            return Ok(None);
+        }
+        self.snapshot.clone_from(&peers);
+        Ok(Some(peers))
+    }
+}
+
+impl Drop for NearbyBrowser {
+    fn drop(&mut self) {
+        let _ = self.daemon.shutdown();
+    }
+}
+
+fn coalesce<'a>(records: impl Iterator<Item = &'a NearbyDevice>) -> Vec<NearbyDevice> {
+    let mut peers: BTreeMap<_, NearbyDevice> = BTreeMap::new();
+    for record in records {
+        let peer = peers
+            .entry(record.fingerprint)
+            .or_insert_with(|| record.clone());
+        peer.addresses.extend(record.addresses.iter().copied());
+        peer.addresses.sort_unstable();
+        peer.addresses.dedup();
+        peer.addresses.truncate(MAX_ROUTES);
+    }
+    peers.into_values().collect()
 }
 
 impl OperatingSystem {
@@ -224,7 +361,7 @@ fn parse_device(record: &ResolvedService, pairing: bool) -> Option<NearbyDevice>
     };
 
     let port = record.get_port();
-    let mut addresses = Vec::new();
+    let mut addresses = BTreeSet::new();
     for address in record.get_addresses() {
         let ip = address.to_ip_addr();
         if ip.is_unspecified() || ip.is_multicast() {
@@ -245,18 +382,15 @@ fn parse_device(record: &ResolvedService, pairing: bool) -> Option<NearbyDevice>
             }
             _ => continue,
         };
-        if !addresses.contains(&route) {
-            addresses.push(route);
-        }
-        if addresses.len() == MAX_ROUTES {
-            break;
+        addresses.insert(route);
+        if addresses.len() > MAX_ROUTES {
+            addresses.pop_last();
         }
     }
-    addresses.sort_unstable();
     (!addresses.is_empty()).then(|| NearbyDevice {
         name: name.into(),
         os,
-        addresses,
+        addresses: addresses.into_iter().collect(),
         fingerprint,
     })
 }
@@ -354,5 +488,60 @@ mod tests {
                 fingerprint: Some(pin),
             }]
         );
+    }
+
+    #[test]
+    fn persistent_browser_observes_departure_and_return_without_rescanning() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = socket.local_addr().unwrap().port();
+        drop(socket);
+        let daemon = || {
+            let daemon = ServiceDaemon::new_with_port(port).unwrap();
+            daemon.disable_interface(IfKind::All).unwrap();
+            daemon.enable_interface(IfKind::LoopbackV4).unwrap();
+            daemon
+        };
+        let mut browser = NearbyBrowser::new(daemon(), PRESENCE_SERVICE_TYPE).unwrap();
+        let pin = [71; 32];
+        let announce = |port| {
+            Advertisement::register_identity(
+                daemon(),
+                PRESENCE_SERVICE_TYPE,
+                "Local Display",
+                OperatingSystem::Mac,
+                port,
+                pin,
+            )
+            .unwrap()
+        };
+        fn next(browser: &mut NearbyBrowser) -> Vec<NearbyDevice> {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                let event = browser.events.recv_deadline(deadline).unwrap();
+                if let Some(snapshot) = browser.apply(event).unwrap() {
+                    return snapshot;
+                }
+            }
+        }
+
+        let advertisement = announce(5200);
+        assert_eq!(next(&mut browser)[0].addresses[0].port(), 5200);
+        drop(advertisement);
+        assert!(next(&mut browser).is_empty());
+        let _replacement = announce(5201);
+        let snapshot = next(&mut browser);
+        assert_eq!(snapshot[0].fingerprint, Some(pin));
+        assert_eq!(snapshot[0].addresses[0].port(), 5201);
+    }
+
+    #[test]
+    fn duplicate_advertisements_coalesce_by_fingerprint_and_route() {
+        let hint = NearbyDevice {
+            name: "Local Display".into(),
+            os: OperatingSystem::Windows,
+            addresses: vec![([10, 0, 0, 12], 5678).into()],
+            fingerprint: Some([41; 32]),
+        };
+        assert_eq!(coalesce([&hint, &hint, &hint].into_iter()), vec![hint]);
     }
 }

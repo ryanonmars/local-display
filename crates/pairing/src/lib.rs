@@ -7,6 +7,7 @@ use directories::ProjectDirs;
 use display_transport::{
     Identity, TransportError, TrustedPeer, fingerprint, pairing::ConfirmedPairing,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -28,6 +29,7 @@ const MAX_IDENTITY_BYTES: usize =
     IDENTITY_VERSION.len() + 2 + MAX_CERTIFICATE_BYTES + MAX_KEY_BYTES;
 const RECORD_PREFIX_LEN: usize = PIN_VERSION.len() + 32;
 const MAX_PIN_BYTES: u64 = (RECORD_PREFIX_LEN + 1 + MAX_PEER_NAME + MAX_CERTIFICATE_BYTES) as u64;
+const MAX_METADATA_BYTES: u64 = 1024;
 
 #[derive(Debug, Error)]
 pub enum PairingError {
@@ -41,13 +43,15 @@ pub enum PairingError {
     InvalidLabel,
     #[error("enter the full 64 hexadecimal digit fingerprint displayed on the peer")]
     InvalidFingerprint,
+    #[error("device nickname must be 1–63 UTF-8 bytes with no control characters")]
+    InvalidNickname,
     #[error("the stored identity or trust record is invalid")]
     InvalidRecord,
     #[error("pairing data exceeds the size limit")]
     TooLarge,
     #[error("there is already a file or peer with that name")]
     AlreadyExists,
-    #[error("no peer was paired under that label")]
+    #[error("this device is not trusted")]
     UnknownPeer,
     #[error("the identity became unavailable while opening the secure store")]
     IdentityUnavailable,
@@ -57,6 +61,8 @@ pub enum PairingError {
     Dpapi(io::Error),
     #[error("pairing data could not be read or written: {0}")]
     Io(#[from] io::Error),
+    #[error("invalid device metadata")]
+    Metadata(#[from] serde_json::Error),
     #[error(transparent)]
     Transport(#[from] TransportError),
 }
@@ -86,13 +92,40 @@ pub fn trusted_labels() -> Result<Vec<String>, PairingError> {
     TrustStore::user()?.labels()
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DevicePlatform {
+    Mac,
+    Windows,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PairedDevice {
     pub label: String,
     pub name: String,
+    pub platform: Option<DevicePlatform>,
 }
 
 pub fn trusted_fingerprints() -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
     TrustStore::user()?.fingerprints()
+}
+
+/// Give a trusted identity a local nickname without changing its certificate or CLI label.
+pub fn rename_trusted_device(pin: [u8; 32], name: &str) -> Result<(), PairingError> {
+    TrustStore::user()?.rename_fingerprint(pin, name)
+}
+
+/// Record the platform reported by a mutually authenticated presence connection.
+pub fn record_trusted_device_platform(
+    pin: [u8; 32],
+    platform: DevicePlatform,
+) -> Result<(), PairingError> {
+    TrustStore::user()?.record_platform(pin, platform)
+}
+
+/// Remove every local alias for this exact peer certificate.
+pub fn forget_trusted_device(pin: [u8; 32]) -> Result<(), PairingError> {
+    TrustStore::user()?.forget_fingerprint(pin)
 }
 
 pub fn save_confirmed(peer: &ConfirmedPairing) -> Result<(), PairingError> {
@@ -155,6 +188,12 @@ struct TrustStore {
     directory: PathBuf,
 }
 
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+struct DeviceMetadata {
+    name: Option<String>,
+    platform: Option<DevicePlatform>,
+}
+
 impl TrustStore {
     fn user() -> Result<Self, PairingError> {
         Ok(Self::new(data_dir()?.join("pairings")))
@@ -169,6 +208,18 @@ impl TrustStore {
             return Err(PairingError::InvalidLabel);
         }
         Ok(self.directory.join(format!("peer-{label}.pin")))
+    }
+
+    fn lock_for_write(&self) -> Result<File, PairingError> {
+        fs::create_dir_all(&self.directory)?;
+        let lock = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.directory.join(".trust.lock"))?;
+        lock.lock()?;
+        Ok(lock)
     }
 
     fn add(&self, label: &str, cert: &[u8], expected: [u8; 32]) -> Result<(), PairingError> {
@@ -199,7 +250,7 @@ impl TrustStore {
             record.extend_from_slice(name.as_bytes());
         }
         record.extend_from_slice(cert);
-        fs::create_dir_all(&self.directory)?;
+        let _lock = self.lock_for_write()?;
         write_new(&path, &record)
     }
 
@@ -238,11 +289,107 @@ impl TrustStore {
     }
 
     fn forget(&self, label: &str) -> Result<(), PairingError> {
-        match fs::remove_file(self.path(label)?) {
+        let path = self.path(label)?;
+        let _lock = self.lock_for_write()?;
+        let old_pin = self.get(label).ok().map(|peer| peer.fingerprint());
+        self.remove_pin(&path)?;
+        if let Some(pin) = old_pin
+            && self.labels_for_pin(pin)?.is_empty()
+        {
+            self.remove_metadata(pin)?;
+        }
+        Ok(())
+    }
+
+    fn remove_pin(&self, path: &Path) -> Result<(), PairingError> {
+        match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Err(PairingError::UnknownPeer),
             Err(error) => Err(error.into()),
         }
+    }
+
+    fn forget_fingerprint(&self, pin: [u8; 32]) -> Result<(), PairingError> {
+        let _lock = self.lock_for_write()?;
+        let labels = self.labels_for_pin(pin)?;
+        if labels.is_empty() {
+            return Err(PairingError::UnknownPeer);
+        }
+        for label in labels {
+            self.remove_pin(&self.path(&label)?)?;
+        }
+        self.remove_metadata(pin)
+    }
+
+    fn labels_for_pin(&self, pin: [u8; 32]) -> Result<Vec<String>, PairingError> {
+        Ok(self
+            .labels()?
+            .into_iter()
+            .filter(|label| self.get(label).is_ok_and(|peer| peer.fingerprint() == pin))
+            .collect())
+    }
+
+    fn metadata_path(&self, pin: [u8; 32]) -> PathBuf {
+        self.directory
+            .join(format!("device-{}.json", hex::encode(pin)))
+    }
+
+    fn metadata(&self, pin: [u8; 32]) -> Result<DeviceMetadata, PairingError> {
+        let Some(bytes) = read_limited(&self.metadata_path(pin), MAX_METADATA_BYTES)? else {
+            return Ok(DeviceMetadata::default());
+        };
+        let metadata: DeviceMetadata = serde_json::from_slice(&bytes)?;
+        if metadata
+            .name
+            .as_deref()
+            .is_some_and(|name| !valid_peer_name(name))
+        {
+            return Err(PairingError::InvalidRecord);
+        }
+        Ok(metadata)
+    }
+
+    fn remove_metadata(&self, pin: [u8; 32]) -> Result<(), PairingError> {
+        match fs::remove_file(self.metadata_path(pin)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    fn rename_fingerprint(&self, pin: [u8; 32], name: &str) -> Result<(), PairingError> {
+        let name = name.trim();
+        if !valid_peer_name(name) {
+            return Err(PairingError::InvalidNickname);
+        }
+        self.update_metadata(pin, |metadata| metadata.name = Some(name.to_owned()))
+    }
+
+    fn record_platform(&self, pin: [u8; 32], platform: DevicePlatform) -> Result<(), PairingError> {
+        self.update_metadata(pin, |metadata| metadata.platform = Some(platform))
+    }
+
+    fn update_metadata(
+        &self,
+        pin: [u8; 32],
+        edit: impl FnOnce(&mut DeviceMetadata),
+    ) -> Result<(), PairingError> {
+        let _lock = self.lock_for_write()?;
+        if self.labels_for_pin(pin)?.is_empty() {
+            return Err(PairingError::UnknownPeer);
+        }
+        let previous = self.metadata(pin).unwrap_or_default();
+        let mut metadata = previous.clone();
+        edit(&mut metadata);
+        if metadata != previous {
+            let mut staged = tempfile::NamedTempFile::new_in(&self.directory)?;
+            serde_json::to_writer(staged.as_file_mut(), &metadata)?;
+            staged.as_file().sync_all()?;
+            staged
+                .persist(self.metadata_path(pin))
+                .map_err(|error| error.error)?;
+        }
+        Ok(())
     }
 
     fn labels(&self) -> Result<Vec<String>, PairingError> {
@@ -274,9 +421,18 @@ impl TrustStore {
             .labels()?
             .into_iter()
             .filter_map(|label| {
-                self.get_record(&label)
-                    .ok()
-                    .map(|(peer, name)| (peer.fingerprint(), PairedDevice { label, name }))
+                let (peer, name) = self.get_record(&label).ok()?;
+                let pin = peer.fingerprint();
+                // Metadata is optional and never participates in certificate trust.
+                let metadata = self.metadata(pin).unwrap_or_default();
+                Some((
+                    pin,
+                    PairedDevice {
+                        label,
+                        name: metadata.name.unwrap_or(name),
+                        platform: metadata.platform,
+                    },
+                ))
             })
             .collect())
     }

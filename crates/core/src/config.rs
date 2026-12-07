@@ -1,4 +1,5 @@
 use directories::ProjectDirs;
+use display_protocol::{DisplayMode, SessionKind};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File},
@@ -11,11 +12,42 @@ const CONFIG_VERSION: u16 = 1;
 const MAX_CONFIG_BYTES: u64 = 4096;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 
-#[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub const DISPLAY_RESOLUTIONS: [(u16, u16); 4] =
+    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+pub const DISPLAY_REFRESH_RATES: [u32; 2] = [30_000, 60_000];
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Appearance {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     version: u16,
     device_name: String,
+    #[serde(default)]
+    pub appearance: Appearance,
+    #[serde(default = "default_kind")]
+    pub default_kind: SessionKind,
+    #[serde(default = "default_mode")]
+    pub default_mode: DisplayMode,
+}
+
+fn default_kind() -> SessionKind {
+    SessionKind::Extend
+}
+
+fn default_mode() -> DisplayMode {
+    DisplayMode {
+        width: 1280,
+        height: 720,
+        refresh_millihertz: 60_000,
+    }
 }
 
 #[derive(Debug, Error)]
@@ -24,6 +56,8 @@ pub enum ConfigError {
     NoDirectory,
     #[error("device name must be 1–63 UTF-8 bytes with no control characters")]
     InvalidName,
+    #[error("choose a supported resolution and a refresh rate of 30 or 60 Hz")]
+    InvalidMode,
     #[error("configuration exceeds the size limit")]
     TooLarge,
     #[error("unsupported configuration version {0}")]
@@ -39,6 +73,9 @@ impl Config {
         let config = Self {
             version: CONFIG_VERSION,
             device_name: device_name.trim().into(),
+            appearance: Appearance::System,
+            default_kind: default_kind(),
+            default_mode: default_mode(),
         };
         config.validate()?;
         Ok(config)
@@ -48,16 +85,23 @@ impl Config {
         &self.device_name
     }
 
+    pub fn set_device_name(&mut self, name: &str) -> Result<(), ConfigError> {
+        let name = name.trim();
+        validate_name(name)?;
+        self.device_name = name.into();
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), ConfigError> {
         if self.version != CONFIG_VERSION {
             return Err(ConfigError::Version(self.version));
         }
-        if self.device_name.is_empty()
-            || self.device_name != self.device_name.trim()
-            || self.device_name.len() > MAX_DEVICE_NAME_BYTES
-            || self.device_name.chars().any(char::is_control)
+        validate_name(&self.device_name)?;
+        let mode = self.default_mode;
+        if !DISPLAY_RESOLUTIONS.contains(&(mode.width, mode.height))
+            || !DISPLAY_REFRESH_RATES.contains(&mode.refresh_millihertz)
         {
-            return Err(ConfigError::InvalidName);
+            return Err(ConfigError::InvalidMode);
         }
         Ok(())
     }
@@ -100,6 +144,17 @@ impl Config {
     }
 }
 
+fn validate_name(name: &str) -> Result<(), ConfigError> {
+    if name.is_empty()
+        || name != name.trim()
+        || name.len() > MAX_DEVICE_NAME_BYTES
+        || name.chars().any(char::is_control)
+    {
+        return Err(ConfigError::InvalidName);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +185,61 @@ mod tests {
         assert!(matches!(Config::load(&path), Err(ConfigError::TooLarge)));
         fs::write(&path, r#"{"version":2,"device_name":"Display"}"#).unwrap();
         assert!(matches!(Config::load(&path), Err(ConfigError::Version(2))));
+    }
+
+    #[test]
+    fn legacy_preferences_keep_the_name_and_get_display_defaults() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(&path, r#"{"version":1,"device_name":"Work Mac"}"#).unwrap();
+
+        let config = Config::load(&path).unwrap().unwrap();
+        assert_eq!(config.device_name(), "Work Mac");
+        assert_eq!(config.appearance, Appearance::System);
+        assert_eq!(config.default_kind, display_protocol::SessionKind::Extend);
+        assert_eq!(config.default_mode.width, 1280);
+        assert_eq!(config.default_mode.height, 720);
+        assert_eq!(config.default_mode.refresh_millihertz, 60_000);
+    }
+
+    #[test]
+    fn saving_a_new_device_name_preserves_display_preferences() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let mut config = Config::new("Work Mac").unwrap();
+        config.appearance = Appearance::Dark;
+        config.default_kind = display_protocol::SessionKind::Mirror;
+        config.default_mode = display_protocol::DisplayMode {
+            width: 2560,
+            height: 1440,
+            refresh_millihertz: 30_000,
+        };
+        config.save(&path).unwrap();
+
+        let mut config = Config::load(&path).unwrap().unwrap();
+        assert!(config.set_device_name("\n").is_err());
+        assert_eq!(config.device_name(), "Work Mac");
+        config.set_device_name("  Studio Mac  ").unwrap();
+        config.save(&path).unwrap();
+
+        let restored = Config::load(&path).unwrap().unwrap();
+        assert_eq!(restored.device_name(), "Studio Mac");
+        assert_eq!(restored.appearance, Appearance::Dark);
+        assert_eq!(restored.default_kind, display_protocol::SessionKind::Mirror);
+        assert_eq!(restored.default_mode.width, 2560);
+        assert_eq!(restored.default_mode.height, 1440);
+        assert_eq!(restored.default_mode.refresh_millihertz, 30_000);
+    }
+
+    #[test]
+    fn rejects_persisted_display_defaults_outside_the_supported_modes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"version":1,"device_name":"Work Mac","default_mode":{"width":1280,"height":720,"refresh_millihertz":50000}}"#,
+        )
+        .unwrap();
+        assert!(matches!(Config::load(&path), Err(ConfigError::InvalidMode)));
     }
 }
