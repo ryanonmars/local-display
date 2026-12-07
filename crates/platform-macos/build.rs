@@ -7,6 +7,7 @@ fn main() {
         "native/virtual_display.m",
         "native/video_probe.m",
         "native/metal_probe.m",
+        "native/stream.m",
     ];
     let mut build = cc::Build::new();
     build
@@ -20,11 +21,13 @@ fn main() {
     build.compile("display_macos_probes");
 
     for framework in [
+        "AppKit",
         "CoreGraphics",
         "CoreMedia",
         "CoreVideo",
         "Foundation",
         "Metal",
+        "ScreenCaptureKit",
         "VideoToolbox",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");

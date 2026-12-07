@@ -9,6 +9,7 @@ publish = false
 gpui.workspace = true
 display-core = { path = "../core" }
 display-discovery = { path = "../discovery" }
+display-pairing = { path = "../pairing" }
 raw-window-handle.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -17,3 +18,5 @@ tracing-subscriber.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 core-video = "0.4.3"
 display-platform-macos = { path = "../platform-macos" }
+display-protocol = { path = "../protocol" }
+display-transport = { path = "../transport" }

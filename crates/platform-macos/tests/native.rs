@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+use display_platform_macos::virtual_display::{VirtualDisplay, VirtualDisplayError};
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, Stdio};
@@ -19,7 +20,9 @@ fn online_displays() -> Vec<u32> {
     let result = unsafe { CGGetOnlineDisplayList(ids.len() as u32, ids.as_mut_ptr(), &mut count) };
     assert_eq!(result, 0);
     assert!((count as usize) < ids.len());
-    ids[..count as usize].to_vec()
+    let mut online = ids[..count as usize].to_vec();
+    online.sort_unstable();
+    online
 }
 
 struct ProbeChild(Child);
@@ -47,6 +50,73 @@ fn virtual_display_is_extended_and_is_removed_on_release() {
     let message = String::from_utf8(output.stdout).expect("UTF-8 probe output");
     assert!(message.contains("1280x720 at 60 Hz, mirror=no"));
     assert!(message.contains("disappeared from the online list"));
+}
+
+#[test]
+fn rejects_unknown_virtual_display_mode_before_accessing_window_server() {
+    assert!(matches!(
+        VirtualDisplay::create(3840, 2160, 75),
+        Err(VirtualDisplayError::UnsupportedMode)
+    ));
+}
+
+#[test]
+#[ignore = "requires an active macOS desktop and creates temporary displays"]
+fn supported_resolutions_and_refresh_rates_can_be_recreated() {
+    let baseline = online_displays();
+    for _ in 0..2 {
+        for (width, height) in [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)] {
+            for refresh_hz in [30, 60] {
+                let display = VirtualDisplay::create(width, height, refresh_hz)
+                    .unwrap_or_else(|error| panic!("{width}x{height} at {refresh_hz} Hz: {error}"));
+                let id = display.id();
+                assert!(!baseline.contains(&id));
+                assert!(online_displays().contains(&id));
+                let observed = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+                    .args(["inspect-display", &id.to_string()])
+                    .output()
+                    .expect("launch independent display observer");
+                assert!(
+                    observed.status.success(),
+                    "observe {width}x{height} at {refresh_hz} Hz: {}",
+                    String::from_utf8_lossy(&observed.stderr)
+                );
+                let report = String::from_utf8_lossy(&observed.stdout);
+                assert!(
+                    report.contains(&format!("{width}x{height} at {refresh_hz} Hz, mirror=no"))
+                );
+                if display.refresh_hz().is_none() {
+                    println!(
+                        "Creator mode cache did not expose refresh; independent process: {report}"
+                    );
+                }
+                display.close().expect("remove the display");
+                assert!(!online_displays().contains(&id));
+            }
+        }
+    }
+    assert_eq!(online_displays(), baseline);
+}
+
+#[test]
+#[ignore = "requires an active macOS desktop and temporarily shows a test window"]
+fn ordinary_application_window_can_move_to_virtual_display() {
+    let display = VirtualDisplay::create(1280, 720, 60).expect("create display for test window");
+    let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+        .arg("window-on-display")
+        .arg(display.id().to_string())
+        .output()
+        .expect("launch independent AppKit application");
+    assert!(
+        output.status.success(),
+        "window test failed: {}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(&format!("to display {}", display.id()))
+    );
+    display.close().expect("remove the display");
 }
 
 #[test]

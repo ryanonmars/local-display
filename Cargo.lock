@@ -1206,7 +1206,10 @@ dependencies = [
  "core-video",
  "display-core",
  "display-discovery",
+ "display-pairing",
  "display-platform-macos",
+ "display-protocol",
+ "display-transport",
  "gpui",
  "raw-window-handle",
  "tokio",
@@ -1224,12 +1227,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "display-pairing"
+version = "0.1.0"
+dependencies = [
+ "core-foundation 0.10.0",
+ "directories",
+ "display-transport",
+ "hex",
+ "security-framework",
+ "security-framework-sys",
+ "tempfile",
+ "thiserror 2.0.21",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
 name = "display-platform-macos"
 version = "0.1.0"
 dependencies = [
  "cc",
  "core-foundation 0.10.0",
  "core-video",
+]
+
+[[package]]
+name = "display-platform-windows"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]
@@ -1253,6 +1279,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -5004,6 +5031,7 @@ dependencies = [
  "libc",
  "mio",
  "pin-project-lite",
+ "signal-hook-registry",
  "socket2",
  "tokio-macros",
  "windows-sys 0.61.2",

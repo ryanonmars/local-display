@@ -3,7 +3,9 @@ members = [
     "crates/app-desktop",
     "crates/core",
     "crates/discovery",
+    "crates/pairing",
     "crates/platform-macos",
+    "crates/platform-windows",
     "crates/protocol",
     "crates/transport",
 ]
@@ -27,6 +29,6 @@ serde_json = { version = "1.0", features = ["raw_value"] }
 sha2 = "0.10.9"
 tempfile = "3.27"
 thiserror = "2.0"
-tokio = { version = "1.54.1", features = ["io-util", "macros", "rt", "sync", "time"] }
+tokio = { version = "1.54.1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }

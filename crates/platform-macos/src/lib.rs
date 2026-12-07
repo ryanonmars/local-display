@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+pub mod stream;
+pub mod virtual_display;
+
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
 use std::ffi::c_int;

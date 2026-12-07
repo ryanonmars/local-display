@@ -3,16 +3,25 @@
 //! Identity storage and the out-of-band exchange belong to the application. mDNS
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
-use quinn::{Connection, Endpoint, RecvStream, SendStream, TransportConfig, VarInt};
+pub mod video;
+
+pub use quinn::SendStream;
+use quinn::{Connection, Endpoint, RecvStream, TransportConfig, VarInt};
 use rustls::{
     RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     server::WebPkiClientVerifier,
 };
 use sha2::{Digest, Sha256};
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
 use thiserror::Error;
 use tokio::time::timeout;
+use zeroize::Zeroize;
 
 const TLS_NAME: &str = "local-display.invalid";
 const ALPN: &[u8] = b"local-display/1";
@@ -35,6 +44,43 @@ impl Identity {
 
     pub fn certificate_der(&self) -> &[u8] {
         self.certificate.as_ref()
+    }
+
+    /// Reconstruct a previously stored identity and verify that the key and certificate match.
+    pub fn from_pkcs8_der(certificate_der: &[u8], key_der: &[u8]) -> Result<Self, TransportError> {
+        if certificate_der.is_empty() || certificate_der.len() > 4096 {
+            return Err(TransportError::CertificateSize);
+        }
+        let identity = Self {
+            certificate: CertificateDer::from(certificate_der.to_vec()),
+            key: PrivatePkcs8KeyDer::from(key_der.to_vec()).into(),
+        };
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let key = provider
+            .key_provider
+            .load_private_key(identity.key.clone_key())?;
+        let certified = rustls::sign::CertifiedKey::new(vec![identity.certificate.clone()], key);
+        certified.keys_match()?;
+        Ok(identity)
+    }
+
+    /// Access the private key for a platform-protected identity store only.
+    pub fn private_key_pkcs8_der(&self) -> &[u8] {
+        self.key.secret_der()
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+/// Supported addresses for the current direct local-only mode.
+pub fn is_local_route(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
+        IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local() || ip.is_loopback(),
     }
 }
 
@@ -92,10 +138,11 @@ impl PairedEndpoint {
         let mut transport = TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(1_u8.into())
-            .max_concurrent_uni_streams(0_u8.into())
-            .stream_receive_window(VarInt::from_u32(16 * 1024))
-            .receive_window(VarInt::from_u32(32 * 1024))
-            .send_window(32 * 1024)
+            .max_concurrent_uni_streams(1_u8.into())
+            .stream_receive_window(VarInt::from_u32(512 * 1024))
+            .receive_window(VarInt::from_u32(1024 * 1024))
+            .send_window(1024 * 1024)
+            .keep_alive_interval(Some(Duration::from_secs(2)))
             .datagram_receive_buffer_size(None);
         let transport = Arc::new(transport);
         let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
@@ -104,6 +151,7 @@ impl PairedEndpoint {
             .map_err(|_| TransportError::Config)?;
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(server_crypto));
         server
+            .migration(false)
             .transport_config(transport.clone())
             .max_incoming(8)
             .incoming_buffer_size(8 * 1024)
@@ -124,6 +172,9 @@ impl PairedEndpoint {
     }
 
     pub async fn connect(&self, address: SocketAddr) -> Result<PeerConnection, TransportError> {
+        if !is_local_route(address.ip()) {
+            return Err(TransportError::NonLocalAddress);
+        }
         let pending = self.endpoint.connect(address, TLS_NAME)?;
         self.check_peer(timeout(TIMEOUT, pending).await??)
     }
@@ -132,6 +183,10 @@ impl PairedEndpoint {
         timeout(TIMEOUT, async {
             loop {
                 let incoming = self.endpoint.accept().await.ok_or(TransportError::Closed)?;
+                if !is_local_route(incoming.remote_address().ip()) {
+                    incoming.ignore();
+                    continue;
+                }
                 if !incoming.remote_address_validated() {
                     incoming.retry().map_err(|_| TransportError::Retry)?;
                     continue;
@@ -166,6 +221,22 @@ impl PeerConnection {
         Ok(timeout(TIMEOUT, self.0.accept_bi()).await??)
     }
 
+    pub async fn open_video(&self) -> Result<SendStream, TransportError> {
+        Ok(timeout(TIMEOUT, self.0.open_uni()).await??)
+    }
+
+    pub async fn accept_video(&self) -> Result<RecvStream, TransportError> {
+        Ok(timeout(TIMEOUT, self.0.accept_uni()).await??)
+    }
+
+    pub fn rtt(&self) -> Duration {
+        self.0.rtt()
+    }
+
+    pub async fn closed(&self) {
+        self.0.closed().await;
+    }
+
     pub fn close(&self) {
         self.0.close(0_u8.into(), b"closed");
     }
@@ -187,6 +258,8 @@ pub enum TransportError {
     Tls(#[from] rustls::Error),
     #[error("could not open local UDP endpoint")]
     Io(#[from] io::Error),
+    #[error("address is outside supported local network ranges")]
+    NonLocalAddress,
     #[error("could not start direct IP connection")]
     Connect(#[from] quinn::ConnectError),
     #[error("QUIC connection failed")]

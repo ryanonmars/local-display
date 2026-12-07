@@ -213,7 +213,7 @@ fn system_name() -> String {
         .unwrap_or_else(|| "Local computer".into())
 }
 
-pub fn run() -> Result<(), Box<dyn Error>> {
+pub fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env()
@@ -221,7 +221,9 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         )
         .with_writer(std::io::stderr)
         .init();
+}
 
+pub fn run() -> Result<(), Box<dyn Error>> {
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let (smoke, preview) = match arguments.as_slice() {
         [] => (false, false),

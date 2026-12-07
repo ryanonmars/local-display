@@ -1,0 +1,19 @@
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+pub(super) use macos::{create, load};
+
+#[cfg(windows)]
+mod windows;
+#[cfg(windows)]
+pub(super) use windows::{create, load};
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(super) fn load() -> Result<Option<zeroize::Zeroizing<Vec<u8>>>, crate::PairingError> {
+    Err(crate::PairingError::Unsupported)
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub(super) fn create(_: &[u8]) -> Result<bool, crate::PairingError> {
+    Err(crate::PairingError::Unsupported)
+}

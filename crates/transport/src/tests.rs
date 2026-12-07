@@ -70,3 +70,49 @@ fn requires_exact_confirmed_fingerprint() {
         Err(TransportError::FingerprintMismatch)
     ));
 }
+
+#[tokio::test]
+async fn transmits_bounded_video_on_a_separate_authenticated_stream() {
+    use crate::video::{MAX_FRAME_BYTES, VideoFrame, read_frame, write_frame};
+
+    let host_identity = Identity::generate().unwrap();
+    let receiver_identity = Identity::generate().unwrap();
+    let host = endpoint(&host_identity, &receiver_identity);
+    let receiver = endpoint(&receiver_identity, &host_identity);
+    let (host, receiver) =
+        tokio::join!(host.accept(), receiver.connect(host.local_addr().unwrap()));
+    let (host, receiver) = (host.unwrap(), receiver.unwrap());
+    let mut sender = host.open_video().await.unwrap();
+    let frame = VideoFrame {
+        keyframe: true,
+        captured_ns: 42,
+        capture_delay_ns: 17,
+        encode_ns: 21,
+        bytes: vec![0x5a; MAX_FRAME_BYTES],
+    };
+
+    let (sent, received) = tokio::join!(write_frame(&mut sender, &frame), async {
+        let mut stream = receiver.accept_video().await.unwrap();
+        read_frame(&mut stream).await
+    });
+    sent.unwrap();
+    assert_eq!(received.unwrap(), frame);
+}
+
+#[test]
+fn local_route_filter_accepts_local_and_mapped_addresses() {
+    for address in [
+        "127.0.0.1",
+        "192.168.1.3",
+        "169.254.1.2",
+        "::1",
+        "::ffff:10.2.3.4",
+        "fd00::1234",
+        "fe80::1",
+    ] {
+        assert!(is_local_route(address.parse().unwrap()), "{address}");
+    }
+    for address in ["0.0.0.0", "8.8.8.8", "::", "2001:4860::1"] {
+        assert!(!is_local_route(address.parse().unwrap()), "{address}");
+    }
+}

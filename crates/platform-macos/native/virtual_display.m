@@ -1,7 +1,9 @@
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -84,17 +86,98 @@ static bool wait_for_display(CGDirectDisplayID display, bool expected) {
     return false;
 }
 
+enum {
+    display_virtual_ok = 0,
+    display_virtual_api_unavailable = 1,
+    display_virtual_creation_failed = 2,
+    display_virtual_topology_invalid = 3,
+    display_virtual_cleanup_timeout = 4,
+};
+
+typedef struct {
+    uint32_t display_id;
+    uint32_t width;
+    uint32_t height;
+    double x;
+    double y;
+    double refresh_hz;
+} DisplayVirtualInfo;
+
 static bool is_independent_display(CGDirectDisplayID display) {
-    return display != CGMainDisplayID() && !CGDisplayIsInMirrorSet(display) &&
-           !CGRectIntersectsRect(CGDisplayBounds(display), CGDisplayBounds(CGMainDisplayID()));
+    if (display == CGMainDisplayID() || CGDisplayIsInMirrorSet(display)) {
+        return false;
+    }
+    CGDirectDisplayID ids[64];
+    uint32_t count = 0;
+    if (CGGetActiveDisplayList(64, ids, &count) != kCGErrorSuccess || count == 64) {
+        return false;
+    }
+    CGRect bounds = CGDisplayBounds(display);
+    if (CGRectIsEmpty(bounds)) {
+        return false;
+    }
+    for (uint32_t index = 0; index < count; index++) {
+        if (ids[index] != display &&
+            !CGRectIsEmpty(CGRectIntersection(bounds, CGDisplayBounds(ids[index])))) {
+            return false;
+        }
+    }
+    return true;
 }
 
-static bool matches_mode(CGDisplayModeRef mode, unsigned width, unsigned height, double refresh_rate) {
-    return mode != NULL && CGDisplayModeGetPixelWidth(mode) == width &&
-           CGDisplayModeGetPixelHeight(mode) == height && CGDisplayModeGetRefreshRate(mode) == refresh_rate;
+bool display_virtual_inspect(CGDirectDisplayID display, DisplayVirtualInfo *info) {
+    if (!CGDisplayIsActive(display) || !is_independent_display(display)) {
+        return false;
+    }
+    CGRect bounds = CGDisplayBounds(display);
+    size_t width = CGDisplayPixelsWide(display);
+    size_t height = CGDisplayPixelsHigh(display);
+    double refresh_hz = 0;
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
+    if (mode != NULL) {
+        width = CGDisplayModeGetPixelWidth(mode);
+        height = CGDisplayModeGetPixelHeight(mode);
+        refresh_hz = CGDisplayModeGetRefreshRate(mode);
+        CFRelease(mode);
+    }
+    *info = (DisplayVirtualInfo){
+        .display_id = display,
+        .width = (uint32_t)width,
+        .height = (uint32_t)height,
+        .x = bounds.origin.x,
+        .y = bounds.origin.y,
+        .refresh_hz = refresh_hz,
+    };
+    return true;
 }
 
-int display_probe_virtual_display(unsigned hold_seconds) {
+static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned height,
+                          double refresh_rate, bool hi_dpi, DisplayVirtualInfo *info) {
+    for (unsigned attempt = 0; attempt < 100; attempt++) {
+        if (display_virtual_inspect(display, info)) {
+            // CoreGraphics can cache mode objects per process. When a virtual
+            // display is added after the cache initialized, live pixel geometry
+            // still works but the creating process may not see a mode object.
+            unsigned geometry_scale = hi_dpi && info->refresh_hz == 0 ? 2 : 1;
+            if (info->width == width / geometry_scale && info->height == height / geometry_scale &&
+                (info->refresh_hz == 0 || fabs(info->refresh_hz - refresh_rate) < 0.1)) {
+                return true;
+            }
+        }
+        usleep(20 * 1000);
+    }
+    CGRect bounds = CGDisplayBounds(display);
+    fprintf(stderr, "Display %u geometry: %ux%u pixels, %gx%g bounds, active=%d.\n",
+            display, info->width, info->height, bounds.size.width, bounds.size.height,
+            CGDisplayIsActive(display));
+    return false;
+}
+
+int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
+                           DisplayVirtualInfo *info, void **owner_out) {
+    *owner_out = NULL;
+    CGDirectDisplayID display_id = kCGNullDirectDisplay;
+    int status = display_virtual_creation_failed;
     @autoreleasepool {
         Class descriptor_class = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class mode_class = NSClassFromString(@"CGVirtualDisplayMode");
@@ -102,99 +185,202 @@ int display_probe_virtual_display(unsigned hold_seconds) {
         Class display_class = NSClassFromString(@"CGVirtualDisplay");
         const SEL descriptor_methods[] = {
             @selector(setName:), @selector(setVendorID:), @selector(setProductID:),
-            @selector(setSerialNum:), @selector(setMaxPixelsWide:),
-            @selector(setMaxPixelsHigh:), @selector(setSizeInMillimeters:),
-            @selector(setQueue:)
+            @selector(setMaxPixelsWide:), @selector(setMaxPixelsHigh:),
+            @selector(setSizeInMillimeters:), @selector(setQueue:)
         };
         const SEL mode_methods[] = {@selector(initWithWidth:height:refreshRate:)};
         const SEL settings_methods[] = {@selector(setModes:), @selector(setHiDPI:)};
         const SEL display_methods[] = {
             @selector(initWithDescriptor:), @selector(applySettings:), @selector(displayID)
         };
+        bool has_serial_num = [descriptor_class instancesRespondToSelector:@selector(setSerialNum:)];
+        bool has_serial_number = [descriptor_class instancesRespondToSelector:@selector(setSerialNumber:)];
         if (!has_methods(descriptor_class, descriptor_methods, sizeof descriptor_methods / sizeof(SEL)) ||
             !has_methods(mode_class, mode_methods, sizeof mode_methods / sizeof(SEL)) ||
             !has_methods(settings_class, settings_methods, sizeof settings_methods / sizeof(SEL)) ||
-            !has_methods(display_class, display_methods, sizeof display_methods / sizeof(SEL))) {
-            fprintf(stderr, "The virtual-display creation API is unavailable.\n");
-            return 1;
+            !has_methods(display_class, display_methods, sizeof display_methods / sizeof(SEL)) ||
+            (!has_serial_num && !has_serial_number)) {
+            return display_virtual_api_unavailable;
         }
 
-        const unsigned int width = 1280;
-        const unsigned int height = 720;
-        const double refresh_rate = 60.0;
-        CGDirectDisplayID display_id = kCGNullDirectDisplay;
-        bool extended = false;
-        @autoreleasepool {
-            id<ProbeDisplayDescriptor> descriptor = [[descriptor_class alloc] init];
-            [descriptor setName:@"Display Lab Probe"];
-            [descriptor setVendorID:0xF405];
-            [descriptor setProductID:1];
-            unsigned int serial = (unsigned int)getpid();
+        // Higher advertised densities can make WindowServer prefer a
+        // half-size desktop. At 4K, deliberately use a 2x-backed mode instead.
+        bool hi_dpi = width == 3840;
+        double pixels_per_inch = hi_dpi ? 166.0 : 96.0;
+        id<ProbeDisplayDescriptor> descriptor = [[descriptor_class alloc] init];
+        id<ProbeDisplayMode> mode = [[mode_class alloc] initWithWidth:hi_dpi ? width / 2 : width
+                                                              height:hi_dpi ? height / 2 : height
+                                                         refreshRate:refresh_hz];
+        id<ProbeDisplaySettings> settings = [[settings_class alloc] init];
+        if (descriptor == nil || mode == nil || settings == nil) {
+            return display_virtual_creation_failed;
+        }
+        [descriptor setName:@"Local Display"];
+        [descriptor setVendorID:0xF405];
+        [descriptor setProductID:1];
+        // Give each process and mode a distinct identity. Reopening the same
+        // mode in this process can then reuse WindowServer's saved placement.
+        unsigned int serial = (unsigned int)getpid() * 32 + (width / 640) * 2
+                              + (refresh_hz == 60);
+        if (has_serial_num) {
             [descriptor setSerialNum:serial];
-            if ([descriptor_class instancesRespondToSelector:@selector(setSerialNumber:)]) {
-                [descriptor setSerialNumber:serial];
-            }
-            [descriptor setMaxPixelsWide:width];
-            [descriptor setMaxPixelsHigh:height];
-            [descriptor setSizeInMillimeters:CGSizeMake(300, 169)];
-            [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
-
-            id<ProbeDisplayMode> mode = [[mode_class alloc] initWithWidth:width
-                                                                  height:height
-                                                             refreshRate:refresh_rate];
-            id<ProbeDisplaySettings> settings = [[settings_class alloc] init];
-            if (descriptor == nil || mode == nil || settings == nil) {
-                fputs("Could not allocate virtual-display settings.\n", stderr);
-                return 1;
-            }
-            [settings setHiDPI:0];
-            [settings setModes:@[mode]];
-
-            // ARC must preserve ownership until the verification below finishes.
-            __attribute__((objc_precise_lifetime)) id<ProbeDisplay> display =
-                [[display_class alloc] initWithDescriptor:descriptor];
-            if (display == nil) {
-                fputs("CoreGraphics rejected the virtual-display descriptor.\n", stderr);
-                return 1;
-            }
-            display_id = [display displayID];
-            if (display_id != kCGNullDirectDisplay && [display applySettings:settings] &&
-                wait_for_display(display_id, true)) {
-                CGRect bounds = CGDisplayBounds(display_id);
-                CGDisplayModeRef actual = CGDisplayCopyDisplayMode(display_id);
-                extended = matches_mode(actual, width, height, refresh_rate) &&
-                           is_independent_display(display_id);
-                if (actual != NULL) {
-                    CFRelease(actual);
-                }
-                if (extended) {
-                    printf("Display %u is online and active at (%g, %g), %ux%u at %g Hz, mirror=no\n",
-                           display_id, bounds.origin.x, bounds.origin.y, width, height, refresh_rate);
-                    fflush(stdout);
-                    if (hold_seconds > 0) {
-                        sleep(hold_seconds);
-                    }
-                }
-            } else {
-                fputs("CoreGraphics did not activate the virtual display.\n", stderr);
-            }
         }
+        if (has_serial_number) {
+            [descriptor setSerialNumber:serial];
+        }
+        [descriptor setMaxPixelsWide:width];
+        [descriptor setMaxPixelsHigh:height];
+        [descriptor setSizeInMillimeters:CGSizeMake(width * 25.4 / pixels_per_inch,
+                                                    height * 25.4 / pixels_per_inch)];
+        [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+        [settings setHiDPI:hi_dpi ? 1 : 0];
+        [settings setModes:@[mode]];
 
-        if (display_id != kCGNullDirectDisplay) {
-            if (!wait_for_display(display_id, false)) {
-                fprintf(stderr, "Display %u remained online after its owner released it.\n", display_id);
-                return 1;
+        __attribute__((objc_precise_lifetime)) id<ProbeDisplay> display =
+            [[display_class alloc] initWithDescriptor:descriptor];
+        if (display == nil) {
+            return display_virtual_creation_failed;
+        }
+        display_id = [display displayID];
+        if (display_id == kCGNullDirectDisplay) {
+            fputs("CoreGraphics returned no virtual display ID.\n", stderr);
+        } else if (![display applySettings:settings]) {
+            fprintf(stderr, "CoreGraphics rejected the mode list for display %u.\n", display_id);
+        } else if (!wait_for_display(display_id, true)) {
+            fprintf(stderr, "Display %u stayed inactive after the mode list was applied.\n", display_id);
+        } else {
+            if (wait_for_mode(display_id, width, height, refresh_hz, hi_dpi, info)) {
+                *owner_out = (void *)CFBridgingRetain(display);
+                return display_virtual_ok;
             }
-            printf("Display %u disappeared from the online list after release.\n", display_id);
+            status = display_virtual_topology_invalid;
         }
-        if (!extended) {
-            fputs("Could not verify an independent 1280x720 extended display.\n", stderr);
-            return 1;
-        }
-        return 0;
     }
+
+    if (display_id != kCGNullDirectDisplay && !wait_for_display(display_id, false)) {
+        return display_virtual_cleanup_timeout;
+    }
+    return status;
+}
+
+void display_virtual_release(void *owner) {
+    @autoreleasepool {
+        CFRelease(owner);
+    }
+}
+
+bool display_virtual_wait_removed(CGDirectDisplayID display_id) {
+    return wait_for_display(display_id, false);
 }
 
 bool display_probe_capture_access(void) {
     return CGPreflightScreenCaptureAccess();
+}
+
+static CGDirectDisplayID screen_id(NSScreen *screen) {
+    return [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+}
+
+static NSScreen *find_screen(CGDirectDisplayID display) {
+    for (NSScreen *screen in NSScreen.screens) {
+        if (screen_id(screen) == display) {
+            return screen;
+        }
+    }
+    return nil;
+}
+
+static NSPoint centered_origin(NSSize size, NSScreen *screen) {
+    NSRect frame = screen.visibleFrame;
+    return NSMakePoint(NSMidX(frame) - size.width / 2, NSMidY(frame) - size.height / 2);
+}
+
+static bool verify_window_display(NSWindow *window, CGDirectDisplayID display) {
+    CGWindowID window_id = (CGWindowID)window.windowNumber;
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(
+        CGWindowListCopyWindowInfo(kCGWindowListOptionIncludingWindow, window_id)
+    );
+    for (NSDictionary *info in windows) {
+        if ([info[(__bridge NSString *)kCGWindowNumber] unsignedIntValue] != window_id ||
+            [info[(__bridge NSString *)kCGWindowOwnerPID] intValue] != getpid() ||
+            ![info[(__bridge NSString *)kCGWindowIsOnscreen] boolValue]) {
+            continue;
+        }
+        CGRect bounds;
+        NSDictionary *dictionary = info[(__bridge NSString *)kCGWindowBounds];
+        if (dictionary != nil &&
+            CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)dictionary, &bounds) &&
+            CGRectContainsRect(CGDisplayBounds(display), bounds)) {
+            return screen_id(window.screen) == display;
+        }
+    }
+    return false;
+}
+
+static bool wait_for_window(NSWindow *window, CGDirectDisplayID display) {
+    for (unsigned attempt = 0; attempt < 100; attempt++) {
+        if (verify_window_display(window, display)) {
+            return true;
+        }
+        [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    }
+    return false;
+}
+
+int display_probe_window_on_display(CGDirectDisplayID display_id, unsigned hold_seconds) {
+    @autoreleasepool {
+        if (![NSThread isMainThread]) {
+            return 1;
+        }
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        [NSApp finishLaunching];
+
+        CGDirectDisplayID main_id = CGMainDisplayID();
+        NSScreen *main_screen = find_screen(main_id);
+        NSScreen *target_screen = find_screen(display_id);
+        if (main_screen == nil || target_screen == nil || main_id == display_id ||
+            !is_independent_display(display_id)) {
+            fputs("The requested independent display is unavailable.\n", stderr);
+            return 1;
+        }
+
+        NSWindow *window = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 432, 228)
+                                                      styleMask:NSWindowStyleMaskTitled |
+                                                                NSWindowStyleMaskClosable |
+                                                                NSWindowStyleMaskResizable
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO
+                                                         screen:main_screen];
+        window.releasedWhenClosed = NO;
+        window.title = @"Local Display Test Window";
+        window.backgroundColor = [NSColor colorWithSRGBRed:0.12 green:0.38 blue:0.84 alpha:1.0];
+
+        NSTextField *label = [NSTextField labelWithString:@"Local Display · real desktop window"];
+        label.textColor = NSColor.whiteColor;
+        label.font = [NSFont systemFontOfSize:18 weight:NSFontWeightSemibold];
+        [label sizeToFit];
+        [label setFrameOrigin:NSMakePoint(24, 178)];
+        [window.contentView addSubview:label];
+
+        [window setFrameOrigin:centered_origin(window.frame.size, main_screen)];
+        [window orderFrontRegardless];
+        bool on_main = wait_for_window(window, main_id);
+        bool on_target = false;
+        if (on_main) {
+            [window setFrameOrigin:centered_origin(window.frame.size, target_screen)];
+            on_target = wait_for_window(window, display_id);
+        }
+        if (on_target) {
+            printf("Window %ld moved from display %u to display %u.\n",
+                   (long)window.windowNumber, main_id, display_id);
+            fflush(stdout);
+            [[NSRunLoop mainRunLoop] runUntilDate:[NSDate dateWithTimeIntervalSinceNow:hold_seconds]];
+        } else {
+            fprintf(stderr, "WindowServer did not confirm the window move (source=%s).\n",
+                    on_main ? "verified" : "unverified");
+        }
+        [window close];
+        return on_target ? 0 : 1;
+    }
 }
