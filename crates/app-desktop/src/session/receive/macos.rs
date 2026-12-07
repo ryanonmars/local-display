@@ -53,7 +53,7 @@ pub async fn run(
 ) -> SessionResult {
     run_with(
         endpoint,
-        remote,
+        &[remote],
         request,
         stop,
         |message| {

@@ -16,6 +16,7 @@ pub(crate) struct Preferences {
     requested: bool,
     had_access: bool,
     pub(crate) pending: Option<SessionKind>,
+    pub(crate) pending_remote: bool,
 }
 
 impl Preferences {
@@ -28,6 +29,7 @@ impl Preferences {
                 2 => Some(SessionKind::Mirror),
                 _ => None,
             },
+            pending_remote: bits & 16 != 0,
         }
     }
 
@@ -37,7 +39,10 @@ impl Preferences {
             Some(SessionKind::Mirror) => 2,
             None => 0,
         };
-        u32::from(self.requested) | (u32::from(self.had_access) << 1) | (session << 2)
+        u32::from(self.requested)
+            | (u32::from(self.had_access) << 1)
+            | (session << 2)
+            | (u32::from(self.pending.is_some() && self.pending_remote) << 4)
     }
 }
 
@@ -111,12 +116,14 @@ mod tests {
     fn new_grant_requires_relaunch_and_retains_host_mode() {
         let mut state = Onboarding::new(Preferences::default(), false);
         state.prefs.pending = Some(SessionKind::Mirror);
+        state.prefs.pending_remote = true;
         assert!(state.begin_request());
         state.check(true);
         assert_eq!(state.access(), Access::Relaunch);
         let relaunched = Onboarding::new(Preferences::from_bits(state.prefs.bits()), true);
         assert_eq!(relaunched.access(), Access::Ready);
         assert_eq!(relaunched.prefs.pending, Some(SessionKind::Mirror));
+        assert!(relaunched.prefs.pending_remote);
     }
 
     #[test]

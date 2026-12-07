@@ -3,6 +3,7 @@
 //! Identity storage and the out-of-band exchange belong to the application. mDNS
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
+pub mod pairing;
 pub mod video;
 
 use quinn::{Connection, Endpoint, TransportConfig, VarInt};
@@ -91,6 +92,10 @@ pub fn fingerprint(certificate_der: &[u8]) -> [u8; 32] {
 pub struct TrustedPeer(CertificateDer<'static>);
 
 impl TrustedPeer {
+    pub fn fingerprint(&self) -> [u8; 32] {
+        fingerprint(self.0.as_ref())
+    }
+
     /// Use an expected hash the user verified outside the unauthenticated network.
     pub fn verify(der: &[u8], confirmed_fingerprint: [u8; 32]) -> Result<Self, TransportError> {
         if der.is_empty() || der.len() > 4096 {
@@ -115,6 +120,15 @@ impl PairedEndpoint {
         identity: &Identity,
         peer: &TrustedPeer,
     ) -> Result<Self, TransportError> {
+        Self::bind_protocol(local, identity, peer, ALPN)
+    }
+
+    fn bind_protocol(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        alpn: &[u8],
+    ) -> Result<Self, TransportError> {
         let mut roots = RootCertStore::empty();
         roots.add(peer.0.clone())?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -126,19 +140,19 @@ impl PairedEndpoint {
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
-        server_tls.alpn_protocols = vec![ALPN.to_vec()];
+        server_tls.alpn_protocols = vec![alpn.to_vec()];
         server_tls.send_tls13_tickets = 0;
         let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
-        client_tls.alpn_protocols = vec![ALPN.to_vec()];
+        client_tls.alpn_protocols = vec![alpn.to_vec()];
         client_tls.resumption = rustls::client::Resumption::disabled();
 
         let mut transport = TransportConfig::default();
         transport
             .max_concurrent_bidi_streams(1_u8.into())
-            .max_concurrent_uni_streams(1_u8.into())
+            .max_concurrent_uni_streams(u8::from(alpn == ALPN).into())
             .stream_receive_window(VarInt::from_u32(512 * 1024))
             .receive_window(VarInt::from_u32(1024 * 1024))
             .send_window(1024 * 1024)

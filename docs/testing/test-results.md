@@ -140,3 +140,20 @@ The signed `34550da` bundle finished the 25-cycle 720p test at 23:36 local time.
 The Mac rebooted at 23:43:55. The archived ColorSync display service report covering 23:37–23:39 recorded 90 seconds of CPU over 164 seconds and included WindowServer-driven profile work. The reboot report recorded one boot failure. No available panic report attributes the reboot to a particular process or display operation. Read-only profiling before the restart also found previously created Local Display ColorSync profiles. Repeated use of process-specific serial numbers can leave those profiles after the virtual monitor itself is removed. A stable, bounded identity needs separate runtime validation.
 
 The follow-up code uses active-list membership to recognize a live, independent display. A public query of an unresolved display ID returned `UINT32_MAX` from `CGDisplayIsActive`, which a plain boolean conversion can interpret as active. That sentinel handling error is separate from the observed enumeration timeout. Post-restart validation uses read-only topology, compile checks, and ordinary automated tests. No fresh virtual display is required for those checks. [CoreGraphics reconfiguration callback](https://developer.apple.com/documentation/coregraphics/cgdisplayreconfigurationcallback)
+
+## Native Windows bring-up
+
+December 6, 2026 local time. Windows 11 Pro x64 build 26300, Ryzen 9 6900HS, GeForce RTX 3060 Laptop GPU driver 591.59, VS 2022 Build Tools 17.14.39, MSVC 14.44.35207, Windows SDK 10.0.26100.0, CMake 4.4.3, Rust 1.100.1 and pinned GPUI 0.2.2.
+
+| Check | Evidence |
+| --- | --- |
+| `cargo build --workspace --locked --target x86_64-pc-windows-msvc` | Native build and link passed. |
+| Format, strict workspace Clippy and locked workspace tests | Passed with 32 automated tests. Cargo reported a future-compatibility notice for transitive `proc-macro-error2 2.0.1`. |
+| `cargo test --locked -p display-platform-windows --lib -- --ignored --test-threads=1` | Two native tests passed. The receiver initialized at 720p, 1080p and 1440p at 60 Hz. Closing a native receiver window left the next one usable. |
+| `windows-probe.exe` | Hardware D3D11 feature level 11.0, BGRA8 render target, a 3440×1440 WGC monitor item and two-buffer pool, three registered hardware H.264 encoders and zero registered hardware H.264 decoders. |
+| `display-desktop.exe --smoke-test` | Native window and native font checks passed. The running receiver controls were also visually checked in a window capture. GPUI logged that the optional DXGI debug interface was unavailable. |
+| Synthetic 720p/60 video on the production Windows receiver | A local debug harness fed 960 paced H.264 access units. The Windows Media Foundation transform returned decoder-bound D3D11 textures. The receiver decoded 960 frames, submitted 960 DXGI presents, and recorded zero replacement drops. |
+
+The synthetic test ran for 16 seconds of input plus startup and drain. The process used about 65 MiB working set. Windows attributed 4–15% Video Decode utilization to the process during the timed feed. Mean decoder turnaround was 0.31 ms and mean render submission time was 0.80 ms. These stage timings omit capture, network traffic, display composition, and scan-out. No Mac-to-Windows latency, throughput, or connection stability was measured.
+
+The shared graphical pairing protocol passed Windows loopback tests. An on-LAN pairing attempt and macOS GUI host verification require the updated Mac bundle and a second device.

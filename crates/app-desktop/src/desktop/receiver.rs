@@ -10,6 +10,9 @@ const MODES: [(u16, u16); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 
 
 pub(super) struct ReceiverControl {
     address: String,
+    routes: Vec<SocketAddr>,
+    target: Option<String>,
+    manual: bool,
     focus: FocusHandle,
     labels: Vec<String>,
     label: Option<String>,
@@ -29,6 +32,9 @@ impl ReceiverControl {
     pub(super) fn new(cx: &mut Context<Self>) -> Self {
         let mut receiver = Self {
             address: String::new(),
+            routes: Vec::new(),
+            target: None,
+            manual: false,
             focus: cx.focus_handle(),
             labels: Vec::new(),
             label: None,
@@ -48,14 +54,27 @@ impl ReceiverControl {
         receiver
     }
 
-    pub(super) fn set_address(&mut self, address: SocketAddr, cx: &mut Context<Self>) {
-        if self.stop.is_none() {
+    pub(super) fn set_target(
+        &mut self,
+        routes: Vec<SocketAddr>,
+        label: &str,
+        name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if self.stop.is_none()
+            && let Some(address) = routes.first()
+        {
             self.address = address.to_string();
+            self.routes = routes;
+            self.reload_trust(cx);
+            self.label = Some(label.to_owned());
+            self.target = Some(name.to_owned());
+            self.manual = false;
             cx.notify();
         }
     }
 
-    fn reload_trust(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reload_trust(&mut self, cx: &mut Context<Self>) {
         match display_pairing::trusted_labels() {
             Ok(labels) => {
                 if !self
@@ -64,6 +83,8 @@ impl ReceiverControl {
                     .is_some_and(|label| labels.contains(label))
                 {
                     self.label = labels.first().cloned();
+                    self.target = None;
+                    self.routes.clear();
                 }
                 self.labels = labels;
                 self.notice.clear();
@@ -74,6 +95,7 @@ impl ReceiverControl {
     }
 
     fn edit(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.address.clone();
         let key = &event.keystroke;
         if key.key == "backspace" {
             self.address.pop();
@@ -92,6 +114,10 @@ impl ReceiverControl {
             {
                 self.address.push_str(text);
             }
+        }
+        if self.address != previous {
+            self.target = None;
+            self.routes.clear();
         }
         cx.notify();
     }
@@ -113,6 +139,11 @@ impl ReceiverControl {
             cx.notify();
             return;
         };
+        let routes = if self.routes.is_empty() {
+            vec![address]
+        } else {
+            self.routes.clone()
+        };
         let (width, height) = MODES[self.mode];
         let request = Request {
             kind,
@@ -127,7 +158,7 @@ impl ReceiverControl {
         let worker = thread::Builder::new()
             .name("local-display-windows-receiver".into())
             .spawn(move || {
-                let result = run_windows_receiver(address, &label, request, cancel, |message| {
+                let result = run_windows_receiver(&routes, &label, request, cancel, |message| {
                     sender.send_replace(Update::Progress(message));
                 });
                 let message = match result {
@@ -231,96 +262,127 @@ impl Render for ReceiverControl {
                             .when(selected, |button| button.border_color(palette.accent))
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.label = Some(label.clone());
+                                view.target = None;
+                                view.routes.clear();
                                 cx.notify();
                             })),
                     )
                 },
             );
             panel = panel
-                .child(div().text_sm().child("Host address"))
+                .child(div().text_sm().child(self.target.as_ref().map_or_else(
+                    || "Select a paired Mac above.".into(),
+                    |name| format!("Selected host: {name}"),
+                )))
                 .child(
-                    div()
-                        .id("host-address")
-                        .track_focus(&self.focus)
-                        .tab_index(0)
-                        .rounded_md()
-                        .border_1()
-                        .border_color(if focused {
-                            palette.accent
-                        } else {
-                            palette.border
-                        })
-                        .px_3()
-                        .py_2()
-                        .cursor_text()
-                        .on_click(cx.listener(|view, _, window, cx| {
-                            window.focus(&view.focus);
+                    div().child(
+                        button(
+                            "manual-address",
+                            if self.manual {
+                                "Hide manual connection"
+                            } else {
+                                "Manual connection"
+                            },
+                            &palette,
+                        )
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.manual = !view.manual;
                             cx.notify();
-                        }))
-                        .on_key_down(cx.listener(Self::edit))
-                        .when_else(
-                            self.address.is_empty(),
-                            |field| field.text_color(palette.muted).child("10.0.0.25:45820"),
-                            |field| field.child(self.address.clone()),
-                        ),
+                        })),
+                    ),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_sm().child("Paired host"))
+                .when(self.manual, |panel| {
+                    panel
+                        .child(div().text_sm().child("Host address"))
                         .child(
-                            button("refresh-trust", "Refresh", &palette)
-                                .on_click(cx.listener(|view, _, _, cx| view.reload_trust(cx))),
-                        ),
-                )
-                .child(if self.labels.is_empty() {
-                    div()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .child("Use the pairing commands in the Windows setup guide.")
-                } else {
-                    trust_buttons
-                })
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            button("resolution", format!("{width} × {height}"), &palette).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.mode = (view.mode + 1) % MODES.len();
+                            div()
+                                .id("host-address")
+                                .track_focus(&self.focus)
+                                .tab_index(0)
+                                .rounded_md()
+                                .border_1()
+                                .border_color(if focused {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .px_3()
+                                .py_2()
+                                .cursor_text()
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    window.focus(&view.focus);
                                     cx.notify();
-                                }),
-                            ),
+                                }))
+                                .on_key_down(cx.listener(Self::edit))
+                                .when_else(
+                                    self.address.is_empty(),
+                                    |field| {
+                                        field.text_color(palette.muted).child("10.0.0.25:45820")
+                                    },
+                                    |field| field.child(self.address.clone()),
+                                ),
                         )
                         .child(
-                            button("refresh-rate", format!("{} Hz", self.fps), &palette).on_click(
-                                cx.listener(|view, _, _, cx| {
-                                    view.fps = 90 - view.fps;
-                                    cx.notify();
-                                }),
-                            ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .when(!self.labels.is_empty(), |row| {
-                            row.child(button("receive-extend", "Extend", &palette).on_click(
-                                cx.listener(|view, _, _, cx| view.connect(SessionKind::Extend, cx)),
-                            ))
-                            .child(
-                                button("receive-mirror", "Mirror", &palette).on_click(cx.listener(
-                                    |view, _, _, cx| view.connect(SessionKind::Mirror, cx),
-                                )),
-                            )
-                        }),
-                );
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().text_sm().child("Paired host"))
+                                .child(
+                                    button("refresh-trust", "Refresh", &palette).on_click(
+                                        cx.listener(|view, _, _, cx| view.reload_trust(cx)),
+                                    ),
+                                ),
+                        )
+                        .child(if self.labels.is_empty() {
+                            div()
+                                .text_sm()
+                                .text_color(palette.muted)
+                                .child("Pair with a nearby Mac to receive a display.")
+                        } else {
+                            trust_buttons
+                        })
+                })
+                .when(self.target.is_some() || self.manual, |panel| {
+                    panel
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    button("resolution", format!("{width} × {height}"), &palette)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.mode = (view.mode + 1) % MODES.len();
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    button("refresh-rate", format!("{} Hz", self.fps), &palette)
+                                        .on_click(cx.listener(|view, _, _, cx| {
+                                            view.fps = 90 - view.fps;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(div().flex().flex_wrap().gap_2().when(
+                            !self.labels.is_empty(),
+                            |row| {
+                                row.child(button("receive-extend", "Extend", &palette).on_click(
+                                    cx.listener(|view, _, _, cx| {
+                                        view.connect(SessionKind::Extend, cx)
+                                    }),
+                                ))
+                                .child(
+                                    button("receive-mirror", "Mirror", &palette).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.connect(SessionKind::Mirror, cx)
+                                        }),
+                                    ),
+                                )
+                            },
+                        ))
+                });
         }
         panel.when(!self.notice.is_empty(), |panel| {
             panel.child(

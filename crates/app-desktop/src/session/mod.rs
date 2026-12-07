@@ -25,6 +25,7 @@ use self::receive::{PaintMetrics, ViewSender};
 use std::sync::Arc;
 
 pub(crate) type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+pub(crate) const DISPLAY_PORT: u16 = 45820;
 #[cfg(target_os = "macos")]
 const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 #[cfg(target_os = "macos")]
@@ -108,6 +109,33 @@ pub(crate) fn open_local_host(
         mode: DEFAULT_MODE,
     };
     window::open(cx, request, true, loopback_worker(request))
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_paired_host(
+    label: &str,
+    kind: SessionKind,
+) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
+    if !capture_access_available() {
+        return Err(CAPTURE_ACCESS_ERROR.into());
+    }
+    let identity = display_pairing::load_identity()?;
+    let trusted = display_pairing::load_trusted_peer(label)?;
+    let (stop, cancel) = watch::channel(false);
+    let (finished, completion) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("local-display-mac-host".into())
+        .spawn(move || {
+            let result = runtime().map_err(Into::into).and_then(|runtime| {
+                runtime.block_on(async move {
+                    let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
+                    let endpoint = PairedEndpoint::bind(address, &identity, &trusted)?;
+                    host::serve(endpoint, cancel, kind, false).await
+                })
+            });
+            let _ = finished.send(result);
+        })?;
+    Ok((completion, stop))
 }
 
 #[cfg(target_os = "macos")]
@@ -209,7 +237,7 @@ fn paired_receiver(args: &[OsString]) -> SessionResult {
                     stop_tx.send_replace(true);
                 }
             });
-            let result = receive_windows(address, label, request, stop, |status| {
+            let result = receive_windows(&[address], label, request, stop, |status| {
                 tracing::info!("{status}");
             })
             .await;
@@ -231,25 +259,26 @@ fn receiver_endpoint(address: SocketAddr, label: &str) -> SessionResult<PairedEn
 
 #[cfg(target_os = "windows")]
 async fn receive_windows(
-    address: SocketAddr,
+    addresses: &[SocketAddr],
     label: &str,
     request: Request,
     stop: watch::Receiver<bool>,
     status: impl FnMut(String),
 ) -> SessionResult {
+    let address = *addresses.first().ok_or("No receiver route is available.")?;
     let endpoint = receiver_endpoint(address, label)?;
-    receive::windows::run(endpoint, address, request, stop, status).await
+    receive::windows::run(endpoint, addresses, request, stop, status).await
 }
 
 #[cfg(target_os = "windows")]
 pub(crate) fn run_windows_receiver(
-    address: SocketAddr,
+    addresses: &[SocketAddr],
     label: &str,
     request: Request,
     stop: watch::Receiver<bool>,
     status: impl FnMut(String),
 ) -> SessionResult {
-    runtime()?.block_on(receive_windows(address, label, request, stop, status))
+    runtime()?.block_on(receive_windows(addresses, label, request, stop, status))
 }
 
 fn runtime() -> std::io::Result<tokio::runtime::Runtime> {

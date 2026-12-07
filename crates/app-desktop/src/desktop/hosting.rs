@@ -13,6 +13,7 @@ use tokio::sync::watch;
 pub(super) struct Hosting {
     onboarding: Onboarding,
     host: Option<watch::Sender<bool>>,
+    receiver: Option<(String, String)>,
     notice: Option<String>,
 }
 
@@ -36,7 +37,19 @@ impl Hosting {
         Self {
             onboarding: Onboarding::new(prefs, capture_access_available()),
             host: None,
+            receiver: None,
             notice: None,
+        }
+    }
+
+    pub(super) fn set_receiver(&mut self, label: &str, name: &str, cx: &mut Context<Self>) {
+        if self.host.is_none() {
+            self.receiver = Some((label.to_owned(), name.to_owned()));
+            if self.onboarding.prefs.pending.is_some() {
+                self.onboarding.prefs.pending_remote = true;
+                self.persist();
+            }
+            cx.notify();
         }
     }
 
@@ -72,6 +85,7 @@ impl Hosting {
         }
         self.notice = None;
         self.onboarding.prefs.pending = Some(selection);
+        self.onboarding.prefs.pending_remote = self.receiver.is_some();
         self.check(cx);
         self.persist();
         if self.onboarding.access() == Access::Ready {
@@ -113,6 +127,7 @@ impl Hosting {
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
         self.onboarding.prefs.pending = None;
+        self.onboarding.prefs.pending_remote = false;
         self.notice = None;
         self.persist();
         cx.notify();
@@ -126,10 +141,18 @@ impl Hosting {
         if self.host.is_some() || self.onboarding.access() != Access::Ready {
             return;
         }
-        match crate::session::open_local_host(cx, kind) {
+        if self.onboarding.prefs.pending_remote && self.receiver.is_none() {
+            return;
+        }
+        let session = match &self.receiver {
+            Some((label, _)) => crate::session::open_paired_host(label, kind),
+            None => crate::session::open_local_host(cx, kind),
+        };
+        match session {
             Ok((completion, stop)) => {
                 self.host = Some(stop);
                 self.onboarding.prefs.pending = None;
+                self.onboarding.prefs.pending_remote = false;
                 self.notice = None;
                 self.persist();
                 cx.spawn(async move |view, cx| {
@@ -197,13 +220,18 @@ impl Render for Hosting {
         );
 
         let row = div().flex().flex_wrap().gap_2().items_center().mt_1();
+        let destination = self.receiver.as_ref().map_or_else(
+            || "Test on this Mac or select a paired receiver below.".into(),
+            |(_, name)| format!("Receiver: {name}"),
+        );
+        section = section.child(div().text_sm().text_color(palette.muted).child(destination));
         if self.host.is_some() {
             section = section
                 .child(
                     div()
                         .text_sm()
                         .text_color(palette.muted)
-                        .child("Hosting a local display session."),
+                        .child("Display hosting is on."),
                 )
                 .child(row.child(
                     button("stop-host", "Stop session", &palette, false).on_click(cx.listener(
@@ -259,8 +287,13 @@ impl Render for Hosting {
                             .on_click(cx.listener(|view, _, _, cx| view.relaunch(cx))),
                     ),
                 ),
+                Access::Ready
+                    if self.onboarding.prefs.pending_remote && self.receiver.is_none() =>
+                {
+                    ("Select the paired receiver again to resume hosting.", row)
+                }
                 Access::Ready => (
-                    "Screen Recording is ready. Open a receiver window on this Mac to test the display.",
+                    "Screen Recording is ready.",
                     row.child(
                         button("resume-host", action, &palette, true)
                             .on_click(cx.listener(|view, _, _, cx| view.start(cx))),
@@ -271,14 +304,8 @@ impl Render for Hosting {
                 .child(div().text_sm().text_color(palette.muted).child(message))
                 .child(actions.child(cancel));
         } else {
-            section = section
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(palette.muted)
-                        .child("Open a receiver window on this Mac to test hosting."),
-                )
-                .child(
+            section =
+                section.child(
                     row.child(button("extend-host", "Extend", &palette, true).on_click(
                         cx.listener(|view, _, _, cx| view.choose(SessionKind::Extend, cx)),
                     ))
@@ -288,6 +315,18 @@ impl Render for Hosting {
                         ),
                     ),
                 );
+        }
+        if self.host.is_none() && self.receiver.is_some() {
+            section = section.child(
+                button("local-test", "Use this Mac", &palette, false).on_click(cx.listener(
+                    |view, _, _, cx| {
+                        view.receiver = None;
+                        view.onboarding.prefs.pending_remote = false;
+                        view.persist();
+                        cx.notify();
+                    },
+                )),
+            );
         }
         section.when_some(self.notice.clone(), |section, notice| {
             section.child(div().text_sm().text_color(palette.text).child(notice))

@@ -15,7 +15,7 @@ cargo run --locked -p display-platform-macos --bin macos-probe -- h264 --render
 cargo run --locked -p display-platform-macos --bin macos-probe -- capture-access
 ```
 
-**Scan network** makes a three-second DNS-SD query. It can find advertisements with type `_ldisplay._udp.local.` and TXT fields `v=1`, `name`, and `os=macos` or `os=windows`. The developer app browses on demand. A second developer app window alone does not advertise a service. Preferences use the OS per-user configuration directory and contain the display name only.
+The desktop window advertises and periodically browses for `_ldpair._tcp.local.` pairing listeners. **Scan network** requests an immediate three-second browse. Advertisements provide a name, OS, protocol version, and certificate fingerprint as routing hints. The terminal host can also advertise the diagnostic `_ldisplay._udp.local.` service. Device-name preferences use the OS per-user configuration directory.
 
 Run the native probes from an active graphical desktop. The virtual-display probe temporarily changes display topology and then restores it. The synthetic codec probe requires VideoToolbox hardware. Real capture requires an OS Screen Recording grant for the capture executable or bundle.
 

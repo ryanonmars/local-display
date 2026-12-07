@@ -116,3 +116,34 @@ fn local_route_filter_accepts_local_and_mapped_addresses() {
         assert!(!is_local_route(address.parse().unwrap()), "{address}");
     }
 }
+#[tokio::test]
+async fn interactive_pairing_requires_both_confirmations_and_returns_exact_pins() {
+    use crate::pairing::{IncomingPairing, connect};
+    use tokio::net::TcpListener;
+
+    for accept in [false, true] {
+        let alice = Identity::generate().unwrap();
+        let bob = Identity::generate().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (outgoing, incoming) = tokio::join!(connect([address], &alice, "Alice", None), async {
+            let (stream, _) = listener.accept().await.unwrap();
+            let request = IncomingPairing::read(stream).await.unwrap();
+            assert_eq!(request.name(), "Alice");
+            request.accept(&bob, "Bob").await
+        });
+        let outgoing = outgoing.unwrap();
+        let incoming = incoming.unwrap();
+        assert_eq!(outgoing.name(), "Bob");
+        assert_eq!(outgoing.code(), incoming.code());
+        assert_eq!(outgoing.code().len(), 8);
+        let (left, right) = tokio::join!(outgoing.confirm(true), incoming.confirm(accept));
+        if accept {
+            assert_eq!(left.unwrap().certificate_der(), bob.certificate_der());
+            assert_eq!(right.unwrap().certificate_der(), alice.certificate_der());
+        } else {
+            assert!(left.is_err());
+            assert!(right.is_err());
+        }
+    }
+}
