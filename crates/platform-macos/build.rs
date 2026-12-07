@@ -9,6 +9,7 @@ fn main() {
         "native/metal_probe.m",
         "native/stream.m",
         "native/permissions.m",
+        "native/receiver_view.m",
     ];
     let mut build = cc::Build::new();
     build

@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 
 pub mod permissions;
+pub mod receiver_view;
 pub mod stream;
 pub mod virtual_display;
 

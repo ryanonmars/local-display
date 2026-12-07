@@ -2,11 +2,13 @@ use super::{
     Request, SessionResult,
     receive::{PaintMetrics, ViewSender, ViewState, note_paint},
 };
+use display_platform_macos::receiver_view;
 use gpui::{
     App, Application, Bounds, Context, ObjectFit, TitlebarOptions, Window, WindowBounds,
     WindowOptions, black, canvas, div, prelude::*, px, size, white,
 };
-use std::{cell::RefCell, rc::Rc, sync::Arc, thread};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{cell::RefCell, ffi::c_void, ptr::NonNull, rc::Rc, sync::Arc, thread};
 use tokio::sync::{oneshot, watch};
 
 struct ReceiverView {
@@ -64,6 +66,15 @@ impl Render for ReceiverView {
 
 pub type Completion = oneshot::Receiver<SessionResult>;
 
+pub(super) fn native_receiver_view(window: &Window) -> SessionResult<NonNull<c_void>> {
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|error| format!("could not get the receiver's native window handle: {error}"))?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(handle) => Ok(handle.ns_view),
+        _ => Err("receiver window has no native AppKit view".into()),
+    }
+}
+
 pub fn open(
     cx: &mut App,
     request: Request,
@@ -101,6 +112,19 @@ pub fn open(
             stop: view_stop,
         })
     })?;
+    let detach_on_close = window.update(cx, |_, window, _| -> SessionResult {
+        let view = native_receiver_view(window)?;
+        // SAFETY: GPUI supplies its live AppKit view on the main thread.
+        if unsafe { receiver_view::detach_on_close(view) } {
+            Ok(())
+        } else {
+            Err("receiver view has no AppKit window".into())
+        }
+    })?;
+    if let Err(error) = detach_on_close {
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+        return Err(error);
+    }
 
     let (finished, completion) = oneshot::channel();
     let launched = thread::Builder::new()
