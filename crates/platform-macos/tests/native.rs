@@ -37,19 +37,23 @@ impl Drop for ProbeChild {
 
 #[test]
 #[ignore = "requires an active macOS desktop and runs a temporary display"]
-fn virtual_display_is_extended_and_is_removed_on_release() {
-    let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
-        .arg("virtual-display")
-        .output()
-        .expect("launch virtual-display probe");
-    assert!(
-        output.status.success(),
-        "probe failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let message = String::from_utf8(output.stdout).expect("UTF-8 probe output");
-    assert!(message.contains("1280x720 at 60 Hz, mirror=no"));
-    assert!(message.contains("disappeared from the online list"));
+fn fresh_processes_can_extend_and_release_the_same_mode() {
+    let baseline = online_displays();
+    for attempt in 1..=3 {
+        let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+            .arg("virtual-display")
+            .output()
+            .expect("launch virtual-display probe");
+        assert!(
+            output.status.success(),
+            "fresh process {attempt} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let message = String::from_utf8(output.stdout).expect("UTF-8 probe output");
+        assert!(message.contains("1280x720 at 60 Hz, mirror=no"));
+        assert!(message.contains("disappeared from the online list"));
+        assert_eq!(online_displays(), baseline);
+    }
 }
 
 #[test]

@@ -9,6 +9,7 @@ use std::{
 };
 
 static LEASE_ACTIVE: AtomicBool = AtomicBool::new(false);
+const ACTIVATION_TIMEOUT: c_int = 5;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,6 +87,7 @@ pub enum VirtualDisplayError {
     LeaseActive,
     Unavailable,
     CreationFailed,
+    ActivationTimeout,
     InvalidTopology,
     CleanupTimeout,
 }
@@ -96,7 +98,8 @@ impl fmt::Display for VirtualDisplayError {
             Self::UnsupportedMode => "unsupported virtual display mode",
             Self::LeaseActive => "this process already owns a display lease",
             Self::Unavailable => "CoreGraphics virtual-display API is unavailable",
-            Self::CreationFailed => "CoreGraphics could not activate the virtual display",
+            Self::CreationFailed => "CoreGraphics could not create the virtual display",
+            Self::ActivationTimeout => "CoreGraphics did not report an active virtual display",
             Self::InvalidTopology => {
                 "macOS did not report the expected independent display and mode"
             }
@@ -127,17 +130,26 @@ impl VirtualDisplay {
         }
         let mut info = DisplayObservation::default();
         let mut owner = ptr::null_mut();
-        // SAFETY: The output pointers are writable for the full call. The native
-        // function returns one retained owner on success and null on failure.
-        let status = unsafe {
-            display_virtual_create(
-                mode.width,
-                mode.height,
-                mode.refresh_hz,
-                &mut info,
-                &mut owner,
-            )
+        let mut create = || {
+            // SAFETY: The output pointers are writable for the full call. The native
+            // function returns one retained owner on success and null on failure.
+            unsafe {
+                display_virtual_create(
+                    mode.width,
+                    mode.height,
+                    mode.refresh_hz,
+                    &mut info,
+                    &mut owner,
+                )
+            }
         };
+        let mut status = create();
+        if status == ACTIVATION_TIMEOUT {
+            // The native bridge has already released the first display and
+            // confirmed it is offline. Keep the lease reserved across the retry.
+            eprintln!("Retrying virtual display activation after confirmed cleanup.");
+            status = create();
+        }
         if let (0, Some(owner)) = (status, NonNull::new(owner)) {
             return Ok(Self {
                 owner: Some(owner),
@@ -151,6 +163,7 @@ impl VirtualDisplay {
             1 => VirtualDisplayError::Unavailable,
             3 => VirtualDisplayError::InvalidTopology,
             4 => VirtualDisplayError::CleanupTimeout,
+            ACTIVATION_TIMEOUT => VirtualDisplayError::ActivationTimeout,
             _ => VirtualDisplayError::CreationFailed,
         })
     }

@@ -92,6 +92,7 @@ enum {
     display_virtual_creation_failed = 2,
     display_virtual_topology_invalid = 3,
     display_virtual_cleanup_timeout = 4,
+    display_virtual_activation_timeout = 5,
 };
 
 typedef struct {
@@ -247,7 +248,12 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
         } else if (![display applySettings:settings]) {
             fprintf(stderr, "CoreGraphics rejected the mode list for display %u.\n", display_id);
         } else if (!wait_for_display(display_id, true)) {
-            fprintf(stderr, "Display %u stayed inactive after the mode list was applied.\n", display_id);
+            bool online = false;
+            bool observed = display_is_online(display_id, &online);
+            fprintf(stderr, "Display %u activation timed out after applying its mode (online=%s, active=%u).\n",
+                    display_id, observed ? (online ? "yes" : "no") : "unknown",
+                    CGDisplayIsActive(display_id));
+            status = display_virtual_activation_timeout;
         } else {
             if (wait_for_mode(display_id, width, height, refresh_hz, hi_dpi, info)) {
                 *owner_out = (void *)CFBridgingRetain(display);
