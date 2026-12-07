@@ -1,8 +1,14 @@
 # Security
 
-A LAN peer, advertised name, fingerprint, and IP address are untrusted routing hints. For interactive pairing, select the nearby device and compare the eight-digit code directly on both screens. The terminal diagnostic commands exchange public certificates and require comparison of the complete SHA-256 fingerprints. Peer labels are local aliases. Existing pins cannot be overwritten silently. `--pair forget` removes the stored pin for future sessions. Stop any running host or receiver before revoking because running endpoints keep the selected pin in memory.
+## Device identity and trust
 
-macOS stores device identity records in Keychain. Windows stores a user-scoped DPAPI-protected record in the user's local profile. TLS 1.3 performs mutual certificate authentication with the confirmed certificate as the sole trust root. The connection also checks the actual peer leaf against the exact pin. Session resumption and early data are disabled. Loopback uses disposable certificates on IPv4 loopback and keeps no trust record.
+macOS stores the installation's private identity in Keychain. Windows stores it in a user-scoped DPAPI-protected record in the local profile. The trust store contains the approved peer's public certificate and its SHA-256 pin. A separate, size-limited local file can hold a nickname and the operating system last reported over authenticated presence. Display metadata may be changed independently of the pin. Existing certificate records retain their original formats.
+
+DNS-SD names, fingerprints, and addresses are untrusted route hints. A separate TLS 1.3 presence exchange mutually verifies the saved peer certificates and reports supported session roles. Only a verified, compatible reply can make a trusted device available. Reinstalling with a new identity requires fresh pairing. Media transport repeats exact mutual certificate checks, with session resumption and early data disabled. Loopback tests use disposable identities on IPv4 loopback.
+
+**My Devices → Forget device** removes all local pin aliases and display metadata for the selected certificate. It also stops any matching GUI session and refreshes presence. Trust is pairwise. To revoke the reciprocal relationship, forget this computer on the peer as well. The diagnostic `--pair forget LABEL` removes that specific label. Stop any separate terminal host or receiver before revoking its pin because a running process can retain the certificate in memory.
+
+## Sessions
 
 The host user explicitly selects a paired peer and authorizes either extend or mirror. The control plane checks that choice before native capture starts. The transport admits only private, link-local, or loopback addresses and disables active QUIC migration. Private addressing is a routing constraint. It does not establish peer identity or guarantee a physical network topology.
 
@@ -12,6 +18,8 @@ Logs stay local and cover session state and performance. The developer app does 
 
 ## Interactive pairing
 
+Open **Add Device** on both computers to advertise and listen for pairing requests. The pairing window closes its listener on dismissal, completion or expiry. The terminal diagnostic commands exchange public certificates and require comparison of the complete SHA-256 fingerprints.
+
 The TCP introduction carries bounded public certificates and device names. An accepted request opens a dedicated QUIC connection with pairing-specific ALPN and exact mutual TLS checks against those candidate certificates. The two endpoints commit to fresh random values before revealing them. The commitments and displayed code bind the TLS exporter, the certificate fingerprints, the device names, and the ordered roles. Separate TLS connections created by a relaying attacker have independent bindings. Committing before revealing limits a split-channel attacker to guessing the eight-digit match for each fresh attempt. [TLS exporter channel binding](https://www.rfc-editor.org/rfc/rfc9266.html) · [Short authentication strings and commitments](https://www.rfc-editor.org/rfc/rfc6189.html#section-4.4.1.1)
 
-The app processes one pairing attempt at a time. Incoming attempts require local acceptance before code generation. The code expires and both peers must confirm before either can save a pin. The confirmed name travels with the pin and identifies the paired device in session controls. Pairing opens no media streams and confers no capture authorization. A subsequent display session uses the saved exact pins and separate host consent. Tests cover both confirmations, decline, a tampered introduction, and channel or role changes.
+The app processes one pairing attempt at a time and admits a new incoming introduction at most once every two seconds. Incoming attempts require local acceptance before code generation. Compare the eight digits directly on both screens. The code expires and both peers must confirm before either can save a pin. The confirmed name travels with the pin and identifies the paired device in session controls. A subsequent display session requires the saved exact pins and separate host consent. Tests cover both confirmations, decline, a tampered introduction, and channel or role changes.

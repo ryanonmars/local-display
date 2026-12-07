@@ -8,6 +8,7 @@ Install full Xcode plus its Metal compiler components and select Xcode as the ac
 cargo build --workspace --locked
 cargo run --locked -p display-desktop
 cargo run --locked -p display-desktop -- --smoke-test
+cargo run --locked -p display-desktop -- --design-preview
 cargo run --locked -p display-desktop -- --video-preview
 cargo run --locked -p display-desktop -- --set-name "Office Mac"
 cargo run --locked -p display-platform-macos --bin macos-probe -- virtual-display
@@ -15,7 +16,7 @@ cargo run --locked -p display-platform-macos --bin macos-probe -- h264 --render
 cargo run --locked -p display-platform-macos --bin macos-probe -- capture-access
 ```
 
-The desktop window advertises and periodically browses for `_ldpair._tcp.local.` pairing listeners. **Scan network** requests an immediate three-second browse. Advertisements provide a name, OS, protocol version, and certificate fingerprint as routing hints. The terminal host can also advertise the diagnostic `_ldisplay._udp.local.` service. Device-name preferences use the OS per-user configuration directory.
+The app discovers trusted devices in the background. Open **Add Device** on both computers to make them visible for pairing. **Settings** saves the device name, appearance and display defaults in the OS per-user configuration directory. [Design preview](UI.md#design-preview) · [Discovery lifecycle](ARCHITECTURE.md#device-availability-and-trusted-devices)
 
 Run the native probes from an active graphical desktop. The virtual-display probe temporarily changes display topology and then restores it. The synthetic codec probe requires VideoToolbox hardware. Real capture requires an OS Screen Recording grant for the capture executable or bundle.
 
@@ -59,11 +60,13 @@ LOCAL_DISPLAY_CODESIGN_IDENTITY="your signing identity" scripts/build-macos-dev-
 open "$PWD/target/dev/Local Display.app"
 ```
 
-Choose **Extend** or **Mirror**, read the explanation, and click **Allow Screen Recording**. Follow the macOS prompt or use **Open System Settings** to enable Local Display in **Screen & System Audio Recording**. Return to the app and use **Quit & Relaunch** if it is offered. The app remembers the selected session and waits for you to resume it. The receiver can run without this permission.
+On the Mac, choose **Connect…** beside a trusted display, select **Extend** or **Mirror**, and choose **Start sharing**. If asked, read the explanation and choose **Allow Screen Recording**. Follow the macOS prompt or use **Open System Settings** to enable Local Display in **Screen & System Audio Recording**. Return to the app and use **Quit & Relaunch** if offered. The app remembers the selected mode and waits for you to resume. The receiver can run without this permission.
+
+To try local streaming, open **Settings → Advanced → Troubleshooting → Show**, then choose **Start test** under **Test on this Mac**. The test uses the saved default display settings. Make sure the signed bundle has Screen Recording access first.
 
 The script also supports ad-hoc development signing. macOS may require a new approval when an ad-hoc build changes. The bundled executable is `target/dev/Local Display.app/Contents/MacOS/display-desktop`. See the [real desktop test](testing/macos-desktop-session.md) for verification and measurement.
 
-For two Macs, use the executable in the same built bundle for every pairing command (the executable accepts terminal input):
+For diagnostic terminal pairing, use the executable in the same built bundle for every command.
 
 ```sh
 bin="$PWD/target/dev/Local Display.app/Contents/MacOS/display-desktop"

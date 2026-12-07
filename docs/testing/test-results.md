@@ -183,3 +183,11 @@ Decoder turnaround starts before access-unit conversion and sample scheduling, a
 ### Shutdown check
 
 The user stopped the session and confirmed in Mac System Settings → Displays that only the usual screens remained. The Windows video receiver process had already exited when checked. The remaining GPUI control window accepted a normal close and exited. Windows reported no remaining Local Display process or socket owned by either session process. The Mac display check confirms lease removal at the OS level. Detailed Mac capture and encoder resource counters were not collected at shutdown.
+
+## Desktop redesign
+
+The signed macOS arm64 bundle used the existing development signing identity. Production Displays showed an empty available list when the paired Windows PC was absent. The existing pin remained visible offline in My Devices. Add Device opened a temporary pairing view. Inspected Settings, keyboard focus and activation, and the compact layout. The separate preview rendered the light and dark palettes, trusted Windows and offline states, code comparison, pairing completion, and receiver controls and statistics. The preview process opened no Internet sockets. Its stats and device records were fixtures.
+
+`--verify-receiver-lifecycle 3` painted real extended desktop frames at 1280×720/60 and observed three matching display lease releases after native receiver close. The signed build also passed `--smoke-test` with a native window and native font metrics. This regression did not measure GPU retention or change the previous 25-cycle findings.
+
+Formatting, strict Clippy, the locked macOS workspace build and 52 automated tests passed. Seven native tests remain opt-in. Test coverage includes a real DNS-SD departure and return, exact mTLS presence with wrong-certificate and revocation checks, duplicate and stale route coalescing, legacy settings and trust storage, and preview launch isolation. The Windows x64 GNU/LLVM workspace cross-link passed. This redesigned build awaits native MSVC and physical Windows testing. Earlier physical Wi-Fi results continue to describe the pre-redesign build.

@@ -4,6 +4,7 @@ use core_video::pixel_buffer::CVPixelBuffer;
 use display_platform_macos::stream::{Decoder, monotonic_ns};
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{
+    cell::RefCell,
     net::SocketAddr,
     sync::{
         Arc,
@@ -33,6 +34,16 @@ unsafe impl Sync for Picture {}
 
 pub type ViewSender = watch::Sender<ViewState>;
 
+#[derive(Clone, Copy)]
+pub struct ReceiverStats {
+    pub scene_fps: f64,
+    pub bitrate_mbps: f64,
+    pub rtt_ms: f64,
+    pub decode_ms: Option<f64>,
+    pub scene_ms: Option<f64>,
+    pub dropped: u64,
+}
+
 #[derive(Default)]
 pub struct PaintMetrics {
     pub painted: AtomicU64,
@@ -40,6 +51,7 @@ pub struct PaintMetrics {
     pub capture_to_scene_ns: AtomicU64,
     pub last_sequence: AtomicU64,
     pub paint_dropped: AtomicU64,
+    pub stats: watch::Sender<Option<ReceiverStats>>,
 }
 
 pub async fn run(
@@ -51,15 +63,49 @@ pub async fn run(
     paint: Arc<PaintMetrics>,
     same_clock: bool,
 ) -> SessionResult {
-    run_with(
+    run_with_status(
         endpoint,
         &[remote],
         request,
         stop,
+        (state, paint),
+        same_clock,
+        |_| {},
+    )
+    .await
+}
+
+pub async fn run_with_status(
+    endpoint: PairedEndpoint,
+    routes: &[SocketAddr],
+    request: Request,
+    stop: watch::Receiver<bool>,
+    video: (ViewSender, Arc<PaintMetrics>),
+    same_clock: bool,
+    status: impl FnMut(String),
+) -> SessionResult {
+    let (state, paint) = video;
+    let status = RefCell::new(status);
+    run_with(
+        endpoint,
+        routes,
+        request,
+        stop,
         |message| {
+            paint.stats.send_replace(None);
+            status.borrow_mut()(message.clone());
             state.send_replace(ViewState::Message(message));
         },
-        |_| MacSink::new(state.clone(), paint.clone(), same_clock),
+        |mode| {
+            let sink = MacSink::new(state.clone(), paint.clone(), same_clock)?;
+            status.borrow_mut()(format!(
+                "Connected · {} × {} · {} Hz",
+                mode.width,
+                mode.height,
+                mode.refresh_millihertz / 1000
+            ));
+            Ok(sink)
+        },
     )
     .await
 }
@@ -69,6 +115,7 @@ struct MacSink {
     state: ViewSender,
     paint: Arc<PaintMetrics>,
     same_clock: bool,
+    started_at: u64,
     sequence: u64,
     last_painted: u64,
     last_dropped: u64,
@@ -76,10 +123,12 @@ struct MacSink {
 
 impl MacSink {
     fn new(state: ViewSender, paint: Arc<PaintMetrics>, same_clock: bool) -> SessionResult<Self> {
+        let started_at = paint.last_sequence.load(Ordering::Relaxed);
         Ok(Self {
             decoder: Decoder::new()?,
             state,
-            sequence: paint.last_sequence.load(Ordering::Relaxed),
+            started_at,
+            sequence: started_at,
             last_painted: paint.painted.load(Ordering::Relaxed),
             last_dropped: paint.paint_dropped.load(Ordering::Relaxed),
             paint,
@@ -106,7 +155,7 @@ impl Sink for MacSink {
         })
     }
 
-    fn report(&mut self, _: &Report) -> SinkReport {
+    fn report(&mut self, metrics: &Report) -> SinkReport {
         let painted = self.paint.painted.load(Ordering::Relaxed);
         let dropped = self.paint.paint_dropped.load(Ordering::Relaxed);
         let report = SinkReport {
@@ -122,6 +171,16 @@ impl Sink for MacSink {
         };
         self.last_painted = painted;
         self.last_dropped = dropped;
+        if self.sequence != self.started_at {
+            self.paint.stats.send_replace(Some(ReceiverStats {
+                scene_fps: report.frames as f64 / metrics.elapsed,
+                bitrate_mbps: metrics.bitrate_mbps,
+                rtt_ms: metrics.path.rtt.as_secs_f64() * 1e3,
+                decode_ms: (metrics.decode_fps > 0.).then_some(metrics.decode_ms),
+                scene_ms: report.decode_to_scene_ms.filter(|_| report.frames > 0),
+                dropped: report.dropped,
+            }));
+        }
         report
     }
 }

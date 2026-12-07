@@ -1,6 +1,6 @@
 # First Mac-to-Windows Wi-Fi test
 
-Build the receiver and its capability probe on Windows using the [Windows 11 x64 instructions](../../README.md#windows-11-x64). Build the current signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Both devices need the interactive pairing build.
+Build the receiver and its capability probe on Windows using the [Windows 11 x64 instructions](../../README.md#windows-11-x64). Build the current signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Run the redesign build on both computers for authenticated availability. The first physical Windows run of this interface is pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
 
 ## Windows prerequisites
 
@@ -18,16 +18,16 @@ The first probes D3D11 and registered codecs and also checks capture capabilitie
 
 ## Pair the two computers
 
-Open Local Display on both computers while connected to the same Wi-Fi network. In **Nearby devices** on Windows, select **Pair** beside your Mac. On the Mac, select **Continue** for the request from Windows. Compare both eight-digit codes directly on the two screens. Select **Codes match** on both only if all digits match.
+Connect both computers to the same Wi-Fi network. Open Local Display and choose **Add Device** on each computer. On one computer, choose **Pair** beside the other. On the other computer, choose **Continue** on the incoming request. Compare the eight digits directly on both screens and choose **Codes match** on each only if all digits match. Return to **Displays**. Paired computers appear there automatically once authenticated. Existing pairs can skip this step.
 
 ## Start an extended session
 
-1. On the Mac, select **Use** beside the paired Windows computer, then select **Extend** under **Host a display**. Review the normal macOS Local Network or Screen Recording prompt if one appears.
-2. On Windows, select **Use** beside the paired Mac. Leave the receiver at 1280×720 and 60 Hz, then select **Extend**.
+1. On the Mac, choose **Connect…** beside the paired Windows computer, select **Extend**, and choose **Start sharing**. Review the normal macOS Local Network or Screen Recording prompt if one appears.
+2. On Windows, choose **Connect…** beside the paired Mac. Select **Extend**, 1280×720 and 60 Hz, then choose **Connect**.
 3. In Mac Display Settings, confirm that **Local Display** is separate from the physical display. Move a TextEdit window onto it and check static text, scrolling, window motion, and local video on Windows.
 4. Use **Alt+Enter** in the Windows video window for fullscreen and **Esc** to return to windowed mode. Close the video window or select **Disconnect** to end the session. Verify the temporary display disappears on the Mac. After 720p passes, reconnect at 1080p and then 1440p.
 
-Normal discovery uses IPv4 DNS-SD on the local network. If discovery is unavailable, **Manual connection** on Windows can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
+Normal discovery uses IPv4 DNS-SD and exact mutual certificate authentication on the local network. If discovery is unavailable, the Windows manual connection under **Settings → Advanced** can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
 
 ## Terminal diagnostics
 
@@ -79,7 +79,7 @@ On Windows, run the GUI with local logs:
 .\display-desktop.exe 2> .\windows-wireless-receiver.log
 ```
 
-Open **Manual connection** and paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and click **Extend**. The command-line equivalent is:
+Open **Settings → Advanced**, choose **Show** under **Troubleshooting**, and open **Manual connection**. Paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and choose **Extend**. The command-line equivalent is:
 
 ```powershell
 .\display-desktop.exe --receive MAC_LAN_IP:45820 mac extend 1280 720 60 2> .\windows-wireless-receiver.log

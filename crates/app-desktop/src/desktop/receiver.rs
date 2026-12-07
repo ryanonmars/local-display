@@ -1,8 +1,15 @@
-use super::Palette;
-use crate::session::{Request, parse_address, run_windows_receiver};
+use super::{
+    Palette,
+    design::{self, Button},
+};
+#[cfg(windows)]
+use crate::session::run_windows_receiver;
+use crate::session::{Request, parse_address};
 use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Div, ElementId, FocusHandle, KeyDownEvent, Render, Window, div, prelude::*};
-use std::{ffi::OsStr, net::SocketAddr, thread};
+#[cfg(windows)]
+use std::thread;
+use std::{ffi::OsStr, net::SocketAddr};
 use tokio::sync::watch;
 
 const MAX_ADDRESS_LENGTH: usize = 64;
@@ -12,6 +19,8 @@ pub(super) struct ReceiverControl {
     address: String,
     routes: Vec<SocketAddr>,
     target: Option<String>,
+    expected_pin: Option<[u8; 32]>,
+    active_pin: Option<[u8; 32]>,
     manual: bool,
     focus: FocusHandle,
     labels: Vec<String>,
@@ -20,6 +29,8 @@ pub(super) struct ReceiverControl {
     fps: u32,
     stop: Option<watch::Sender<bool>>,
     notice: String,
+    theme: display_core::config::Appearance,
+    active_mode: Option<Request>,
 }
 
 #[derive(Clone)]
@@ -34,6 +45,8 @@ impl ReceiverControl {
             address: String::new(),
             routes: Vec::new(),
             target: None,
+            expected_pin: None,
+            active_pin: None,
             manual: false,
             focus: cx.focus_handle(),
             labels: Vec::new(),
@@ -42,6 +55,8 @@ impl ReceiverControl {
             fps: 60,
             stop: None,
             notice: String::new(),
+            theme: Default::default(),
+            active_mode: None,
         };
         receiver.reload_trust(cx);
         cx.on_app_quit(|view, _| {
@@ -57,6 +72,7 @@ impl ReceiverControl {
     pub(super) fn set_target(
         &mut self,
         routes: Vec<SocketAddr>,
+        pin: [u8; 32],
         label: &str,
         name: &str,
         cx: &mut Context<Self>,
@@ -69,6 +85,8 @@ impl ReceiverControl {
             self.reload_trust(cx);
             self.label = Some(label.to_owned());
             self.target = Some(name.to_owned());
+            self.expected_pin = Some(pin);
+            self.notice.clear();
             self.manual = false;
             cx.notify();
         }
@@ -84,10 +102,10 @@ impl ReceiverControl {
                 {
                     self.label = labels.first().cloned();
                     self.target = None;
+                    self.expected_pin = None;
                     self.routes.clear();
                 }
                 self.labels = labels;
-                self.notice.clear();
             }
             Err(error) => self.notice = error.to_string(),
         }
@@ -99,7 +117,7 @@ impl ReceiverControl {
         let key = &event.keystroke;
         if key.key == "backspace" {
             self.address.pop();
-        } else if key.modifiers.control && key.key == "v" {
+        } else if (key.modifiers.control || key.modifiers.platform) && key.key == "v" {
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 let text = text.trim();
                 if text.len() <= MAX_ADDRESS_LENGTH && text.chars().all(address_character) {
@@ -117,12 +135,13 @@ impl ReceiverControl {
         }
         if self.address != previous {
             self.target = None;
+            self.expected_pin = None;
             self.routes.clear();
         }
         cx.notify();
     }
 
-    fn connect(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
+    pub(super) fn connect(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
         if self.stop.is_some() {
             return;
         }
@@ -139,6 +158,21 @@ impl ReceiverControl {
             cx.notify();
             return;
         };
+        let peer = match display_pairing::load_trusted_peer(&label) {
+            Ok(peer)
+                if self
+                    .expected_pin
+                    .is_none_or(|pin| pin == peer.fingerprint()) =>
+            {
+                peer
+            }
+            _ => {
+                self.notice = "This device’s trusted identity changed. Select it again.".into();
+                cx.notify();
+                return;
+            }
+        };
+        let pin = peer.fingerprint();
         let routes = if self.routes.is_empty() {
             vec![address]
         } else {
@@ -153,26 +187,18 @@ impl ReceiverControl {
                 refresh_millihertz: self.fps * 1000,
             },
         };
-        let (stop, cancel) = watch::channel(false);
         let (sender, mut updates) = watch::channel(Update::Progress("Connecting…".into()));
-        let worker = thread::Builder::new()
-            .name("local-display-windows-receiver".into())
-            .spawn(move || {
-                let result = run_windows_receiver(&routes, &label, request, cancel, |message| {
-                    sender.send_replace(Update::Progress(message));
-                });
-                let message = match result {
-                    Ok(()) => "Display session ended.".into(),
-                    Err(error) => error.to_string(),
-                };
-                sender.send_replace(Update::Finished(message));
-            });
-        if let Err(error) = worker {
-            self.notice = error.to_string();
-            cx.notify();
-            return;
-        }
+        let stop = match begin(routes, peer, request, sender, cx) {
+            Ok(stop) => stop,
+            Err(error) => {
+                self.notice = error.to_string();
+                cx.notify();
+                return;
+            }
+        };
         self.stop = Some(stop);
+        self.active_pin = Some(pin);
+        self.active_mode = Some(request);
         self.notice = "Connecting…".into();
         cx.spawn(async move |view, cx| {
             loop {
@@ -192,6 +218,8 @@ impl ReceiverControl {
                             Update::Progress(_) => {}
                             Update::Finished(message) => {
                                 view.stop = None;
+                                view.active_pin = None;
+                                view.active_mode = None;
                                 view.notice = message;
                             }
                         }
@@ -209,8 +237,107 @@ impl ReceiverControl {
     }
 }
 
+fn finished(result: crate::session::SessionResult) -> Update {
+    Update::Finished(match result {
+        Ok(()) => "Display session ended.".into(),
+        Err(error) => error.to_string(),
+    })
+}
+
+#[cfg(windows)]
+fn begin(
+    routes: Vec<SocketAddr>,
+    peer: display_transport::TrustedPeer,
+    request: Request,
+    sender: watch::Sender<Update>,
+    _: &mut Context<ReceiverControl>,
+) -> crate::session::SessionResult<watch::Sender<bool>> {
+    let (stop, cancel) = watch::channel(false);
+    let worker = thread::Builder::new()
+        .name("local-display-windows-receiver".into())
+        .spawn(move || {
+            let result = run_windows_receiver(&routes, &peer, request, cancel, |message| {
+                sender.send_replace(Update::Progress(message));
+            });
+            sender.send_replace(finished(result));
+        });
+    worker?;
+    Ok(stop)
+}
+
+#[cfg(target_os = "macos")]
+fn begin(
+    routes: Vec<SocketAddr>,
+    peer: display_transport::TrustedPeer,
+    request: Request,
+    sender: watch::Sender<Update>,
+    cx: &mut Context<ReceiverControl>,
+) -> crate::session::SessionResult<watch::Sender<bool>> {
+    let status = sender.clone();
+    let (completion, stop) =
+        crate::session::open_paired_receiver(cx, routes, peer, request, move |message| {
+            status.send_replace(Update::Progress(message));
+        })?;
+    cx.spawn(async move |_, _| {
+        let result = completion
+            .await
+            .unwrap_or_else(|_| Err("The receiver worker stopped.".into()));
+        sender.send_replace(finished(result));
+    })
+    .detach();
+    Ok(stop)
+}
+
 fn address_character(character: char) -> bool {
     character.is_ascii_hexdigit() || ".:[]%".contains(character)
+}
+
+impl ReceiverControl {
+    pub(super) fn busy(&self) -> bool {
+        self.stop.is_some()
+    }
+
+    pub(super) fn show_session(&self) -> bool {
+        self.busy() || !self.notice.is_empty()
+    }
+
+    pub(super) fn set_mode(&mut self, mode: DisplayMode) {
+        self.mode = MODES
+            .iter()
+            .position(|&(w, h)| w == mode.width && h == mode.height)
+            .unwrap_or(0);
+        self.fps = mode.refresh_millihertz / 1000;
+    }
+
+    pub(super) fn set_theme(
+        &mut self,
+        theme: display_core::config::Appearance,
+        cx: &mut Context<Self>,
+    ) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub(super) fn revoke_peer(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
+        if self.active_pin == Some(pin)
+            && let Some(stop) = &self.stop
+        {
+            stop.send_replace(true);
+        }
+        if self.expected_pin == Some(pin) {
+            self.label = None;
+            self.target = None;
+            self.expected_pin = None;
+            self.routes.clear();
+            self.address.clear();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn hide_manual(&mut self, cx: &mut Context<Self>) {
+        self.manual = false;
+        cx.notify();
+    }
 }
 
 fn button(
@@ -218,28 +345,39 @@ fn button(
     label: impl Into<gpui::SharedString>,
     palette: &Palette,
 ) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .rounded_md()
-        .px_3()
-        .py_2()
-        .text_sm()
-        .border_1()
-        .border_color(palette.border)
-        .hover(|button| button.bg(palette.border))
-        .child(label.into())
+    design::control(id, *palette, Button::Secondary).child(label.into())
 }
 
 impl Render for ReceiverControl {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let palette = Palette::system(window.appearance());
+        let palette = Palette::new(self.theme, window.appearance());
         let heading = div()
             .text_lg()
             .font_weight(gpui::FontWeight::SEMIBOLD)
-            .child("Receive a display");
-        let mut panel = div().flex().flex_col().gap_2().child(heading);
+            .child(
+                self.target
+                    .as_deref()
+                    .unwrap_or("Receive a display")
+                    .to_owned(),
+            );
+        let mut panel = design::panel(palette).child(heading);
         if self.stop.is_some() {
+            if let Some(request) = self.active_mode {
+                let label = if request.kind == SessionKind::Extend {
+                    "Extended display"
+                } else {
+                    "Mirrored display"
+                };
+                panel = panel.child(design::detail(
+                    format!(
+                        "{label} · {} × {} · {} Hz · Local network",
+                        request.mode.width,
+                        request.mode.height,
+                        request.mode.refresh_millihertz / 1000
+                    ),
+                    palette,
+                ));
+            }
             panel = panel.child(button("disconnect", "Disconnect", &palette).on_click(
                 cx.listener(|view, _, _, cx| {
                     if let Some(stop) = &view.stop {
@@ -249,7 +387,7 @@ impl Render for ReceiverControl {
                     }
                 }),
             ));
-        } else {
+        } else if self.manual || self.notice.is_empty() {
             let focused = self.focus.is_focused(window);
             let (width, height) = MODES[self.mode];
             let trust_buttons = self.labels.iter().enumerate().fold(
@@ -263,6 +401,7 @@ impl Render for ReceiverControl {
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.label = Some(label.clone());
                                 view.target = None;
+                                view.expected_pin = None;
                                 view.routes.clear();
                                 cx.notify();
                             })),
@@ -383,6 +522,22 @@ impl Render for ReceiverControl {
                             },
                         ))
                 });
+        }
+        if self.stop.is_none() && !self.notice.is_empty() && !self.manual {
+            panel = panel.child(
+                design::button(
+                    "dismiss-receive",
+                    "Dismiss",
+                    palette,
+                    Button::Quiet,
+                    cx,
+                    |view, _, cx| {
+                        view.notice.clear();
+                        cx.notify();
+                    },
+                )
+                .mr_auto(),
+            );
         }
         panel.when(!self.notice.is_empty(), |panel| {
             panel.child(

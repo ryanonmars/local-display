@@ -1,4 +1,4 @@
-use super::{SessionResult, wait_for_stop};
+use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
     stream::{Capture, CaptureConfig, main_display_id},
     virtual_display::{VirtualDisplay, VirtualDisplayError},
@@ -30,9 +30,19 @@ const VIDEO_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub async fn serve(
     endpoint: PairedEndpoint,
+    stop: watch::Receiver<bool>,
+    allowed: SessionKind,
+    local: bool,
+) -> SessionResult {
+    serve_with_progress(endpoint, stop, allowed, local, None).await
+}
+
+pub async fn serve_with_progress(
+    endpoint: PairedEndpoint,
     mut stop: watch::Receiver<bool>,
     allowed: SessionKind,
     local: bool,
+    progress: Option<&watch::Sender<HostProgress>>,
 ) -> SessionResult {
     tracing::info!(address = %endpoint.local_addr()?, "host is ready for its paired receiver");
     loop {
@@ -49,8 +59,17 @@ pub async fn serve(
                 }
             },
         };
-        let result = serve_session(&connection, &mut stop, allowed, local).await;
+        let result = serve_session(&connection, &mut stop, allowed, local, progress).await;
         connection.close();
+        if let Some(progress) = progress
+            && !*stop.borrow()
+            && matches!(
+                *progress.borrow(),
+                HostProgress::Active { .. } | HostProgress::Starting
+            )
+        {
+            progress.send_replace(HostProgress::Interrupted);
+        }
         if let Err(error) = result {
             if error.downcast_ref::<VirtualDisplayError>()
                 == Some(&VirtualDisplayError::CleanupTimeout)
@@ -67,6 +86,7 @@ async fn serve_session(
     stop: &mut watch::Receiver<bool>,
     allowed: SessionKind,
     local: bool,
+    progress: Option<&watch::Sender<HostProgress>>,
 ) -> SessionResult {
     let (mut control_out, mut control_in) = tokio::select! {
         _ = wait_for_stop(stop) => return Ok(()),
@@ -92,6 +112,9 @@ async fn serve_session(
     };
     if let Err(reason) = check_start(kind, mode, allowed, local) {
         return finish_control(&mut control_out, &Control::Rejected { reason }).await;
+    }
+    if let Some(progress) = progress {
+        progress.send_replace(HostProgress::Starting);
     }
     let (mut capture, ready) = CaptureWorker::new(kind, mode, local)?;
     // Keep the media stream open through native cleanup, so a graceful stop is
@@ -123,6 +146,7 @@ async fn serve_session(
         )
         .await??;
         let video = media.insert(connection.open_video().await?);
+        if let Some(progress) = progress { progress.send_replace(HostProgress::Active { kind, mode }); }
         let keyframe = capture.keyframe.clone();
         let controls = async {
             loop {
