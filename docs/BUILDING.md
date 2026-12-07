@@ -1,0 +1,76 @@
+# Building and running
+
+## macOS
+
+Install full Xcode plus its Metal compiler components and select Xcode as the active developer directory. Rustup loads the Rust 1.100.1 pin from `rust-toolchain.toml`.
+
+```sh
+cargo build --workspace --locked
+cargo run --locked -p display-desktop
+cargo run --locked -p display-desktop -- --smoke-test
+cargo run --locked -p display-desktop -- --video-preview
+cargo run --locked -p display-desktop -- --set-name "Office Mac"
+cargo run --locked -p display-platform-macos --bin macos-probe -- virtual-display
+cargo run --locked -p display-platform-macos --bin macos-probe -- h264 --render
+cargo run --locked -p display-platform-macos --bin macos-probe -- capture-access
+```
+
+**Scan network** makes a three-second DNS-SD query. It can find advertisements with type `_ldisplay._udp.local.` and TXT fields `v=1`, `name`, and `os=macos` or `os=windows`. The developer app browses on demand. A second developer app window alone does not advertise a service. Preferences use the OS per-user configuration directory and contain the display name only.
+
+Run the native probes from an active graphical desktop. The virtual-display probe temporarily changes display topology and then restores it. The synthetic codec probe requires VideoToolbox hardware. Real capture requires an OS Screen Recording grant for the capture executable or bundle.
+
+## Windows x86-64
+
+Follow the [Windows 11 x64 setup and native build commands](../README.md#windows-11-x64) from an x64 MSVC developer prompt. Use the [Windows receiver guide](testing/windows-receiver.md) for pairing and testing on two computers. Consult [compatibility](COMPATIBILITY.md) for the available build and runtime evidence. Future driver work also requires the WDK and its signing and validation toolchain.
+
+## Checks
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo test --locked -p display-platform-macos --test native -- --ignored --test-threads=1
+cargo run --locked -p display-transport --example control-rtt
+```
+
+Native smoke tests are explicit. Cargo test runs shared behavior checks without creating a desktop window or virtual display.
+
+## Reproduce the Windows cross-build from macOS
+
+The initial cross-build used the [LLVM/MinGW 20261202 macOS universal UCRT archive](https://github.com/mstorsjo/llvm-mingw/releases/tag/20261202), SHA-256 `cbf33e0d169989c45f250c01e22f6db85471def1c53474a9b408419de2f2e4fa`. Put its `bin` directory on your PATH, then run:
+
+```sh
+rustup target add --toolchain 1.100.1 x86_64-pc-windows-gnullvm
+export CC_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang
+export CXX_x86_64_pc_windows_gnullvm=x86_64-w64-mingw32-clang++
+export AR_x86_64_pc_windows_gnullvm=llvm-ar
+export CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER=x86_64-w64-mingw32-clang
+cargo build --workspace --locked --target x86_64-pc-windows-gnullvm
+```
+
+The driver and runtime must still be checked on Windows. The cross-build uses a different ABI from the intended MSVC production build.
+
+## macOS streaming and pairing
+
+Use a consistent signing identity and bundle path across builds. Set `LOCAL_DISPLAY_CODESIGN_IDENTITY` to the exact name or SHA-1 of a local Apple Development or Developer ID Application signing identity, then build and open the bundle:
+
+```sh
+LOCAL_DISPLAY_CODESIGN_IDENTITY="your signing identity" scripts/build-macos-dev-app.sh
+open "$PWD/target/dev/Local Display.app"
+```
+
+Choose **Extend** or **Mirror**, read the explanation, and click **Allow Screen Recording**. Follow the macOS prompt or use **Open System Settings** to enable Local Display in **Screen & System Audio Recording**. Return to the app and use **Quit & Relaunch** if it is offered. The app remembers the selected session and waits for you to resume it. The receiver can run without this permission.
+
+The script also supports ad-hoc development signing. macOS may require a new approval when an ad-hoc build changes. The bundled executable is `target/dev/Local Display.app/Contents/MacOS/display-desktop`. See the [real desktop test](testing/macos-desktop-session.md) for verification and measurement.
+
+For two Macs, use the executable in the same built bundle for every pairing command (the executable accepts terminal input):
+
+```sh
+bin="$PWD/target/dev/Local Display.app/Contents/MacOS/display-desktop"
+"$bin" --pair export ./this-mac.der
+"$bin" --pair fingerprint
+```
+
+Exchange both public DER files. On each Mac, display the fingerprint directly on the other Mac's own screen or through another independently authenticated channel. On this Mac, run `"$bin" --pair trust other-mac ./other-mac.der` and type the other Mac's full fingerprint. Repeat the reciprocal step on the other Mac. List and revoke stored pins using `--pair list` and `--pair forget LABEL`.
+
+Run the host with a local IP and a mode you explicitly permit, for example `"$bin" --host 192.168.1.21:5201 other-mac extend`. Launch the receiver with `"$bin" --receive 192.168.1.21:5201 host-mac extend 1280 720 60`. Only the host needs Screen Recording permission. If macOS attributes a terminal-launched capture to the terminal instead of the bundle, launch the host using `open -n -a "$PWD/target/dev/Local Display.app" --args --host 192.168.1.21:5201 other-mac extend` and the bundle's grant. Use Ctrl-C for a terminal host or stop the standalone host process with SIGTERM. Closing the receiver stops its session. The CLI examples use manual addressing and terminal pairing. The running host also advertises its endpoint by DNS-SD for the receiver to find.

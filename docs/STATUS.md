@@ -1,0 +1,18 @@
+# Status
+
+The second development slice wires a macOS ScreenCaptureKit capture worker, required hardware VideoToolbox H.264 codec, authenticated QUIC media stream and GPUI Metal receiver. The developer commands start extend or mirror, disconnect, and reconnect with bounded retry and native display/codec teardown. Each new mode is negotiated on a new lease. The signed developer bundle at `target/dev/Local Display.app` now opens the native Screen Recording onboarding from Extend or Mirror. On macOS 27.0 arm64 the app visibly displayed the explanation and Allow button. Consent and relaunch succeeded through the built-in setup. The grant survived a rebuild with the same signing identity. The local receiver visibly showed a real AppKit window and an ordinary TextEdit document moved to the virtual display, including scrolled text, window movement and video. The host and receiver used mutual TLS over IPv4 loopback.
+
+- CoreGraphics independently confirmed a separate display and native AppKit window placement on it. See [native test results](testing/test-results.md) for tested sizes, refresh rates, and teardown paths.
+- Live testing covered ten minutes at 720p/60, 160 seconds each at 1080p/60, 1440p/60 and 4K/60, and 80 seconds at 4K/30. Native mirror, fullscreen, host stop, receiver close and forced process termination were also exercised. The 4K/60 video workload averaged 31 receiver scene submissions per second. VideoToolbox encode turnaround was the largest measured stage at that setting. Measurements used a debug build with both endpoints on one Mac.
+- The original receiver close released virtual displays and left AppKit views with Metal layers alive. The native close observer now detaches the AppKit view after window close. The repeated-session regression restored the receiver drawable count to baseline.
+- Host/receiver transport and control tests cover rejected peers, malformed or oversized messages, an independent media stream, a failed connection followed by a retry, and host rejection. A hardware test exercised the new AVCC encode/decode bridge. These are partial pipeline evidence.
+- Terminal pairing exchanges public certificates, confirms the full peer fingerprint out of band, and preserves mutual TLS pinning. The Mac Keychain backend passed a native temporary-item test. Windows DPAPI is implemented and cross-checked.
+- The Windows host probe targets hardware D3D11, a primary-monitor WGC item/frame pool, and hardware Media Foundation H.264 enumeration. The separate Windows receiver is implemented and has a cross-linked development build. Windows runtime and physical interoperability remain pending.
+
+The roadmap is wireless-first. Ethernet and other IP-capable interfaces share the QUIC transport. Dedicated direct USB-C is optional.
+
+See [real macOS desktop test](testing/macos-desktop-session.md), [test results](testing/test-results.md), and [compatibility](COMPATIBILITY.md).
+
+The macOS teardown check rendered real desktop frames in 25 consecutive 720p sessions. The backing drawable count returned to baseline after the last close. The pinned GPUI stopped-display-link retention remains separate. The first physical Windows smoke run needs a registered adapter-compatible Media Foundation decoder. [Windows handoff](testing/windows-receiver.md)
+
+A later 1080p retest hit intermittent CoreGraphics activation timeouts and the Mac subsequently rebooted. The reason for the reboot remains unresolved. Post-restart work tightened display enumeration checks and left the Windows test artifact available. Higher-resolution streaming on this Mac remains previously verified, with a fresh successful repeat still needed after the restart. The new 25-cycle evidence was collected at 720p before the restart.
