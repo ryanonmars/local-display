@@ -1,5 +1,7 @@
 use super::{AvailableDevice, Desktop, Dialog, OperatingSystem, Page, PairedDevice, Pin};
 use display_pairing::DevicePlatform;
+use gpui::Context;
+use std::time::Duration;
 
 pub(super) const STUDIO: Pin = [1; 32];
 const MACBOOK: Pin = [2; 32];
@@ -30,6 +32,9 @@ pub(super) const SCENARIOS: &[&str] = &[
     "Forget device",
     "Receiver controls",
     "Receiver stats",
+    "Waiting for confirmation",
+    "Pairing expired",
+    "Disconnecting",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -39,8 +44,10 @@ pub(super) enum Pair {
     Nearby,
     Incoming,
     Code,
+    Confirming,
     Paired,
     Failed,
+    Expired,
 }
 
 #[derive(Clone, Copy)]
@@ -50,6 +57,7 @@ pub(super) enum Session {
     Mirror,
     Interrupted,
     Failed,
+    Disconnecting,
     Permission,
     Granted,
     Denied,
@@ -63,6 +71,21 @@ pub(super) struct Preview {
     pub pair: Pair,
     pub session: Option<Session>,
     pub overlay: Option<bool>,
+    pub reduce_motion: Option<bool>,
+    pub playback: u64,
+}
+
+impl Session {
+    pub(super) fn busy(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting
+                | Self::Extend
+                | Self::Mirror
+                | Self::Interrupted
+                | Self::Disconnecting
+        )
+    }
 }
 
 pub(super) fn select(view: &mut Desktop, index: usize) {
@@ -71,11 +94,14 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     };
     preview.index = index;
     preview.menu = false;
+    preview.playback = preview.playback.wrapping_add(1);
     preview.overlay = None;
     preview.session = None;
     view.dialog = None;
+    view.pair_candidate = None;
     view.page = Page::Displays;
     view.advanced = false;
+    view.show_statistics = false;
     view.receive_session = false;
     view.kind = view.config.default_kind;
     view.mode = view.config.default_mode;
@@ -83,7 +109,7 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     view.notice = None;
     view.trusted.clear();
     view.available.clear();
-    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22) {
+    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22 | 27) {
         fixture(
             view,
             STUDIO,
@@ -143,7 +169,97 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
             });
         }
         23 | 24 => preview.overlay = Some(index == 24),
+        25 | 26 => {
+            view.dialog = Some(Dialog::Add);
+            preview.pair = if index == 25 {
+                Pair::Confirming
+            } else {
+                Pair::Expired
+            };
+        }
+        27 => {
+            preview.session = Some(Session::Disconnecting);
+            view.destination = Some(STUDIO);
+        }
         _ => {}
+    }
+}
+
+impl Desktop {
+    pub(super) fn run_preview_steps(
+        &mut self,
+        steps: &[(Duration, Session)],
+        cx: &mut Context<Self>,
+    ) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        preview.playback = preview.playback.wrapping_add(1);
+        let playback = preview.playback;
+        let steps = steps.to_vec();
+        cx.spawn(async move |view, cx| {
+            for (delay, state) in steps {
+                cx.background_executor().timer(delay).await;
+                let Ok(true) = view.update(cx, |view, cx| {
+                    let Some(preview) = view
+                        .preview
+                        .as_mut()
+                        .filter(|preview| preview.playback == playback)
+                    else {
+                        return false;
+                    };
+                    preview.session = Some(state);
+                    cx.notify();
+                    true
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn replay_preview(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = self.preview.as_ref().map(|preview| preview.index) else {
+            return;
+        };
+        select(self, index);
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if matches!(index, 5..=11 | 25 | 26) {
+            if self.shown_modal.is_some() {
+                let playback = preview.playback;
+                self.dialog = None;
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(235))
+                        .await;
+                    let _ = view.update(cx, |view, cx| {
+                        if view
+                            .preview
+                            .as_ref()
+                            .is_some_and(|preview| preview.playback == playback)
+                        {
+                            select(view, index);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+        } else if let Some(target) = preview
+            .session
+            .filter(|state| state.busy() || matches!(state, Session::Failed))
+        {
+            preview.session = Some(if matches!(target, Session::Disconnecting) {
+                Session::Extend
+            } else {
+                Session::Connecting
+            });
+            self.run_preview_steps(&[(Duration::from_millis(1450), target)], cx);
+        }
+        cx.notify();
     }
 }
 

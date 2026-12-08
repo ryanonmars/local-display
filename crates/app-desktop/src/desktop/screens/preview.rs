@@ -109,7 +109,9 @@ impl Desktop {
             )
             .child(
                 div()
-                    .w(px(36.))
+                    .w(px(46.))
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
                     .text_size(px(11.))
                     .text_color(p.muted)
                     .text_center()
@@ -134,6 +136,44 @@ impl Desktop {
                 ))
                 .w(px(56.)),
                 "Preview appearance",
+                p,
+            ))
+            .child(design::tooltip(
+                toolbar_control(button(
+                    "preview-replay",
+                    "Replay",
+                    p,
+                    Button::Quiet,
+                    cx,
+                    |view, _, cx| view.replay_preview(cx),
+                )),
+                "Replay the selected transition",
+                p,
+            ))
+            .child(design::tooltip(
+                toolbar_control(button(
+                    "preview-motion",
+                    if preview.reduce_motion == Some(true) {
+                        "Reduced"
+                    } else {
+                        "Motion"
+                    },
+                    p,
+                    if preview.reduce_motion == Some(true) {
+                        Button::Selected
+                    } else {
+                        Button::Quiet
+                    },
+                    cx,
+                    |view, _, cx| {
+                        if let Some(preview) = &mut view.preview {
+                            preview.reduce_motion = Some(preview.reduce_motion != Some(true));
+                            cx.notify();
+                        }
+                    },
+                ))
+                .w(px(67.)),
+                "Toggle Reduce Motion for preview",
                 p,
             ))
     }
@@ -168,7 +208,8 @@ impl Desktop {
                                 Button::Quiet
                             },
                             cx,
-                            move |view, _, cx| {
+                            move |view, window, cx| {
+                                window.focus(&view.focus);
                                 design_preview::select(view, i);
                                 cx.notify();
                             },
@@ -179,7 +220,7 @@ impl Desktop {
             )
     }
 
-    pub(super) fn preview_session(
+    pub(super) fn preview_permission(
         &self,
         session: design_preview::Session,
         p: Palette,
@@ -187,31 +228,6 @@ impl Desktop {
     ) -> AnyElement {
         use design_preview::Session::*;
         let (title, copy, color) = match session {
-            Connecting => (
-                "Connecting to Studio PC",
-                "Preparing the extended display.",
-                p.accent,
-            ),
-            Extend => (
-                "Studio PC",
-                "Extended display · 1920 × 1080 · 60 Hz · Local network",
-                p.success,
-            ),
-            Mirror => (
-                "Studio PC",
-                "Mirrored display · 1280 × 720 · 60 Hz · Local network",
-                p.success,
-            ),
-            Interrupted => (
-                "Connection interrupted",
-                "Waiting for the receiver to return.",
-                p.warning,
-            ),
-            Failed => (
-                "Couldn’t connect",
-                "The receiver is unavailable. Try again when it’s online.",
-                p.error,
-            ),
             Permission => (
                 "Allow Screen Recording",
                 "macOS needs your permission to share a display. You can receive without granting access.",
@@ -227,6 +243,7 @@ impl Desktop {
                 "Turn on Local Display in Screen & System Audio Recording, then relaunch.",
                 p.warning,
             ),
+            _ => return div().into_any_element(),
         };
         panel(p)
             .child(status(title, color))
@@ -234,11 +251,7 @@ impl Desktop {
             .child(
                 button(
                     "preview-session-dismiss",
-                    if matches!(session, Extend | Mirror | Connecting | Interrupted) {
-                        "Disconnect"
-                    } else {
-                        "Dismiss"
-                    },
+                    "Dismiss",
                     p,
                     Button::Secondary,
                     cx,

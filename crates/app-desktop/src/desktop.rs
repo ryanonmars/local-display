@@ -2,6 +2,7 @@ mod design;
 mod design_preview;
 #[cfg(target_os = "macos")]
 mod hosting;
+mod motion;
 mod pairing;
 #[cfg(any(target_os = "macos", test))]
 mod permission;
@@ -21,7 +22,13 @@ use gpui::{
 };
 use presence::{AvailableDevice, PairingDiscovery, Presence};
 use raw_window_handle::HasWindowHandle;
-use std::{cell::Cell, collections::BTreeMap, error::Error, rc::Rc, time::Duration};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    error::Error,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use tracing_subscriber::EnvFilter;
 
 actions!(
@@ -31,7 +38,8 @@ actions!(
         PreviousControl,
         Dismiss,
         PreviewResize,
-        PreviewToggleToolbar
+        PreviewToggleToolbar,
+        PreviewReplay
     ]
 );
 
@@ -59,16 +67,22 @@ struct Desktop {
     config: Config,
     page: Page,
     dialog: Option<Dialog>,
+    pair_candidate: Option<Pin>,
     destination: Option<Pin>,
     kind: SessionKind,
     receive_session: bool,
     mode: DisplayMode,
     focus: FocusHandle,
+    modal_focus: FocusHandle,
+    modal_origin: Option<(Page, FocusHandle)>,
+    shown_modal: Option<Dialog>,
+    modal_closed: Option<Instant>,
     input_focus: FocusHandle,
     input: String,
     select_all: bool,
     notice: Option<(String, bool)>,
     advanced: bool,
+    show_statistics: bool,
     live: Option<Live>,
     preview: Option<design_preview::Preview>,
     trusted: BTreeMap<Pin, PairedDevice>,
@@ -100,6 +114,8 @@ impl Desktop {
         window.focus(&focus);
         cx.observe_window_appearance(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         if use_services {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
@@ -111,17 +127,23 @@ impl Desktop {
         let mut this = Self {
             page: Page::Displays,
             dialog: None,
+            pair_candidate: None,
             destination: None,
             kind: config.default_kind,
             receive_session: cfg!(windows),
             mode: config.default_mode,
             config,
             focus,
+            modal_focus: cx.focus_handle(),
+            modal_origin: None,
+            shown_modal: None,
+            modal_closed: None,
             input_focus: cx.focus_handle(),
             input: String::new(),
             select_all: false,
             notice: None,
             advanced: false,
+            show_statistics: false,
             live: None,
             preview: preview.then(design_preview::Preview::default),
             trusted: BTreeMap::new(),
@@ -230,6 +252,7 @@ impl Desktop {
     }
 
     fn add_device(&mut self, cx: &mut Context<Self>) {
+        self.pair_candidate = None;
         self.dialog = Some(Dialog::Add);
         let Some(live) = &mut self.live else {
             if let Some(preview) = &mut self.preview {
@@ -368,15 +391,29 @@ impl Desktop {
             live.nearby.clear();
         }
         self.dialog = None;
+        self.pair_candidate = None;
         window.focus(&self.focus);
         cx.notify();
     }
 
     fn connect(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if self.session_busy(cx) {
+            return;
+        }
+        if let Some(previous) = self.destination.filter(|previous| *previous != pin) {
+            self.dismiss_peer_error(previous, cx);
+        }
+        self.show_statistics = false;
         if let Some(preview) = &mut self.preview {
             preview.session = Some(design_preview::Session::Connecting);
             self.destination = Some(pin);
             self.dialog = None;
+            let terminal = if self.kind == SessionKind::Extend {
+                design_preview::Session::Extend
+            } else {
+                design_preview::Session::Mirror
+            };
+            self.run_preview_steps(&[(Duration::from_millis(1400), terminal)], cx);
             cx.notify();
             return;
         }
@@ -675,6 +712,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
             KeyBinding::new("escape", Dismiss, None),
             KeyBinding::new(if cfg!(target_os = "macos") { "cmd-0" } else { "ctrl-0" }, PreviewResize, None),
             KeyBinding::new(if cfg!(target_os = "macos") { "cmd-shift-p" } else { "ctrl-shift-p" }, PreviewToggleToolbar, None),
+            KeyBinding::new(if cfg!(target_os = "macos") { "cmd-r" } else { "ctrl-r" }, PreviewReplay, None),
         ]);
         let bounds = Bounds::centered(
             None,

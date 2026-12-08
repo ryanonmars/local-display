@@ -17,6 +17,7 @@ use display_transport::{PairedEndpoint, TrustedPeer, is_local_route};
 use std::{
     error::Error,
     ffi::{OsStr, OsString},
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{runtime::Builder, sync::watch};
@@ -42,6 +43,50 @@ const DEFAULT_MODE: DisplayMode = DisplayMode {
 pub(crate) struct Request {
     pub kind: SessionKind,
     pub mode: DisplayMode,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ReceiverProgress {
+    Connecting,
+    Reconnecting(u32),
+    WaitingForFrame,
+    Connected(DisplayMode),
+    Disconnecting,
+    Statistics {
+        mode: DisplayMode,
+        frame_fps: f64,
+        bitrate_mbps: f64,
+        rtt_ms: f64,
+    },
+}
+
+impl fmt::Display for ReceiverProgress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::Connecting => f.write_str("Connecting…"),
+            Self::Reconnecting(attempt) => write!(f, "Reconnecting (attempt {attempt})…"),
+            Self::WaitingForFrame => f.write_str("Waiting for the first frame…"),
+            Self::Disconnecting => f.write_str("Disconnecting…"),
+            Self::Connected(mode) => write!(
+                f,
+                "Connected · {} × {} · {} Hz",
+                mode.width,
+                mode.height,
+                mode.refresh_millihertz / 1000
+            ),
+            Self::Statistics {
+                frame_fps,
+                bitrate_mbps,
+                rtt_ms,
+                ..
+            } => {
+                write!(
+                    f,
+                    "{frame_fps:.0} FPS · {bitrate_mbps:.1} Mbps · {rtt_ms:.0} ms RTT"
+                )
+            }
+        }
+    }
 }
 
 pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
@@ -292,7 +337,7 @@ pub(crate) fn open_paired_receiver(
     routes: Vec<SocketAddr>,
     peer: TrustedPeer,
     request: Request,
-    status: impl FnMut(String) + Send + 'static,
+    status: impl FnMut(ReceiverProgress) + Send + 'static,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
     let address = *routes.first().ok_or("No receiver route is available.")?;
     window::open(cx, request, false, move |stop, state, paint| {
@@ -335,7 +380,7 @@ async fn receive_windows(
     peer: &TrustedPeer,
     request: Request,
     stop: watch::Receiver<bool>,
-    status: impl FnMut(String),
+    status: impl FnMut(ReceiverProgress),
 ) -> SessionResult {
     let address = *addresses.first().ok_or("No receiver route is available.")?;
     let endpoint = receiver_endpoint_for(address, peer)?;
@@ -348,7 +393,7 @@ pub(crate) fn run_windows_receiver(
     peer: &TrustedPeer,
     request: Request,
     stop: watch::Receiver<bool>,
-    status: impl FnMut(String),
+    status: impl FnMut(ReceiverProgress),
 ) -> SessionResult {
     runtime()?.block_on(receive_windows(addresses, peer, request, stop, status))
 }

@@ -4,6 +4,7 @@ fn main() {
     }
 
     let sources = [
+        "native/accessibility.m",
         "native/virtual_display.m",
         "native/video_probe.m",
         "native/metal_probe.m",

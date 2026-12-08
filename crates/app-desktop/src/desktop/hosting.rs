@@ -2,6 +2,7 @@ use super::{
     Palette,
     design::{self, Button},
     permission::{Access, Onboarding, Preferences},
+    receiver::PeerSession,
 };
 use display_platform_macos::{
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
@@ -17,6 +18,7 @@ pub(super) struct Hosting {
     receiver: Option<([u8; 32], String, String)>,
     notice: Option<String>,
     session: Option<crate::session::HostProgress>,
+    generation: u64,
     theme: display_core::config::Appearance,
     local_mode: display_protocol::DisplayMode,
 }
@@ -44,6 +46,7 @@ impl Hosting {
             receiver: None,
             notice: None,
             session: None,
+            generation: 0,
             theme: Default::default(),
             local_mode: display_core::config::Config::new("Local Display")
                 .expect("valid name")
@@ -172,12 +175,16 @@ impl Hosting {
             Ok((completion, stop)) => {
                 self.host = Some(stop);
                 self.session = Some(crate::session::HostProgress::Waiting);
+                self.generation = self.generation.wrapping_add(1);
+                let generation = self.generation;
                 cx.spawn(async move |view, cx| {
                     while progress.changed().await.is_ok() {
                         let state = progress.borrow_and_update().clone();
                         if view
                             .update(cx, |view, cx| {
-                                if view.host.as_ref().is_some_and(|stop| !*stop.borrow()) {
+                                if view.generation == generation
+                                    && view.host.as_ref().is_some_and(|stop| !*stop.borrow())
+                                {
                                     view.session = Some(state);
                                     cx.notify();
                                 }
@@ -270,6 +277,59 @@ impl Hosting {
 
     pub(super) fn busy(&self) -> bool {
         self.host.is_some()
+    }
+
+    pub(super) fn permission_pending(&self) -> bool {
+        self.onboarding.prefs.pending.is_some()
+    }
+
+    pub(super) fn peer_session(&self, pin: [u8; 32]) -> Option<PeerSession> {
+        use crate::session::HostProgress;
+
+        if self
+            .receiver
+            .as_ref()
+            .is_none_or(|receiver| receiver.0 != pin)
+        {
+            return None;
+        }
+        if let Some(stop) = &self.host {
+            return Some(if *stop.borrow() {
+                PeerSession::Disconnecting
+            } else {
+                match &self.session {
+                    Some(HostProgress::Active { kind, mode }) => PeerSession::Connected {
+                        kind: *kind,
+                        mode: *mode,
+                        stats: None,
+                    },
+                    Some(HostProgress::Interrupted) => PeerSession::Interrupted,
+                    Some(HostProgress::Starting) => PeerSession::Connecting,
+                    Some(HostProgress::Waiting) | None => PeerSession::Waiting,
+                }
+            });
+        }
+        if self.onboarding.prefs.pending.is_none() {
+            return self.notice.clone().map(PeerSession::Failed);
+        }
+        None
+    }
+
+    pub(super) fn stop_peer(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
+        if self
+            .receiver
+            .as_ref()
+            .is_some_and(|receiver| receiver.0 == pin)
+        {
+            self.stop(cx);
+        }
+    }
+
+    pub(super) fn dismiss_peer_error(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
+        if matches!(self.peer_session(pin), Some(PeerSession::Failed(_))) {
+            self.notice = None;
+            cx.notify();
+        }
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {

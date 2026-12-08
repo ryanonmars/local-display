@@ -1,10 +1,9 @@
 use super::{Activity, Report, Sink, SinkReport, run_with};
-use crate::session::{Request, SessionResult};
+use crate::session::{ReceiverProgress, Request, SessionResult};
 use core_video::pixel_buffer::CVPixelBuffer;
 use display_platform_macos::stream::{Decoder, monotonic_ns};
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{
-    cell::RefCell,
     net::SocketAddr,
     sync::{
         Arc,
@@ -82,30 +81,29 @@ pub async fn run_with_status(
     stop: watch::Receiver<bool>,
     video: (ViewSender, Arc<PaintMetrics>),
     same_clock: bool,
-    status: impl FnMut(String),
+    mut status: impl FnMut(ReceiverProgress),
 ) -> SessionResult {
     let (state, paint) = video;
-    let status = RefCell::new(status);
     run_with(
         endpoint,
         routes,
         request,
         stop,
-        |message| {
-            paint.stats.send_replace(None);
-            status.borrow_mut()(message.clone());
-            state.send_replace(ViewState::Message(message));
+        |progress| match progress {
+            ReceiverProgress::Connecting
+            | ReceiverProgress::Reconnecting(_)
+            | ReceiverProgress::WaitingForFrame => {
+                paint.stats.send_replace(None);
+                status(progress);
+                state.send_replace(ViewState::Message(progress.to_string()));
+            }
+            ReceiverProgress::Connected(_)
+            | ReceiverProgress::Disconnecting
+            | ReceiverProgress::Statistics { .. } => {
+                status(progress);
+            }
         },
-        |mode| {
-            let sink = MacSink::new(state.clone(), paint.clone(), same_clock)?;
-            status.borrow_mut()(format!(
-                "Connected · {} × {} · {} Hz",
-                mode.width,
-                mode.height,
-                mode.refresh_millihertz / 1000
-            ));
-            Ok(sink)
-        },
+        |_| MacSink::new(state.clone(), paint.clone(), same_clock),
     )
     .await
 }

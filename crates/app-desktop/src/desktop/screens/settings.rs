@@ -1,32 +1,12 @@
 use super::*;
 
 fn settings_group(label: &'static str, rows: impl IntoIterator<Item = Div>, p: Palette) -> Div {
-    let outline = gpui::Rgba {
-        a: 0.75,
-        ..p.border
-    };
-    let divider = gpui::Rgba {
-        a: 0.60,
-        ..p.border
-    };
     div()
         .flex()
         .flex_col()
         .gap_1()
         .child(heading(label).text_color(p.secondary))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .px_3()
-                .rounded(px(design::RADIUS))
-                .border_1()
-                .border_color(outline)
-                .bg(p.surface)
-                .children(rows.into_iter().enumerate().map(|(index, row)| {
-                    row.when(index > 0, |row| row.border_t_1().border_color(divider))
-                })),
-        )
+        .child(design::grouped_surface(rows, p))
 }
 
 impl Desktop {
@@ -208,8 +188,8 @@ impl Desktop {
                     )),
             );
         #[cfg(target_os = "macos")]
-        let diagnostics = if let Some(hosting) = self.hosting() {
-            let busy = hosting.read(cx).busy();
+        let diagnostics = if self.hosting().is_some() {
+            let busy = self.session_busy(cx);
             diagnostics.child(settings_group(
                 "Local test",
                 [design::settings_row(
@@ -225,6 +205,9 @@ impl Desktop {
                         Button::Secondary,
                         cx,
                         |view, _, cx| {
+                            if view.session_busy(cx) {
+                                return;
+                            }
                             if let Some(hosting) = view.hosting() {
                                 hosting.update(cx, |host, cx| {
                                     host.clear_receiver(cx);
@@ -246,7 +229,14 @@ impl Desktop {
         };
         #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
         let diagnostics = if let Some(receiver) = self.receiver() {
-            diagnostics.child(receiver)
+            if self.session_busy(cx) && !receiver.read(cx).busy() {
+                diagnostics.child(detail(
+                    "Finish the current session before connecting by address.",
+                    p,
+                ))
+            } else {
+                diagnostics.child(receiver)
+            }
         } else {
             diagnostics
         };
