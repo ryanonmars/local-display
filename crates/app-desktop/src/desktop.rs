@@ -746,12 +746,14 @@ pub(crate) fn device_name() -> String {
     }
 }
 
+pub(crate) fn tracing_filter() -> EnvFilter {
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,display_desktop=info".into())
+}
+
+#[cfg(not(all(windows, not(debug_assertions))))]
 pub fn init_tracing() {
     tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,display_desktop=info".into()),
-        )
+        .with_env_filter(tracing_filter())
         .with_writer(std::io::stderr)
         .init();
 }
@@ -788,9 +790,8 @@ impl Launch {
     }
 }
 
-pub fn run() -> Result<(), Box<dyn Error>> {
-    let arguments: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [flag, name] = arguments.as_slice()
+pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
+    if let [flag, name] = arguments
         && flag == "--set-name"
     {
         let path = Config::path()?;
@@ -799,7 +800,7 @@ pub fn run() -> Result<(), Box<dyn Error>> {
         config.save(&path)?;
         return Ok(());
     }
-    let mode = Launch::parse(&arguments).ok_or(if cfg!(target_os = "macos") {
+    let mode = Launch::parse(arguments).ok_or(if cfg!(target_os = "macos") {
         "Usage: display-desktop [--smoke-test | --design-preview | --set-name NAME | --video-preview [--smoke-test]]"
     } else {
         "Usage: display-desktop [--smoke-test | --design-preview | --set-name NAME]"
