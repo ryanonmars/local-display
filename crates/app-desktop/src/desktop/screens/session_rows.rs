@@ -72,6 +72,9 @@ impl Desktop {
                     {
                         preview.session = None;
                         view.destination = None;
+                        if view.page == Page::Arrangement {
+                            view.prepare_preview_arrangement();
+                        }
                         cx.notify();
                     }
                 });
@@ -319,7 +322,23 @@ impl Desktop {
                                         row.child(detail("Local network", p).truncate())
                                     }),
                             )
-                            .child(detail(copy, p)),
+                            .child(detail(copy, p))
+                            .when(matches!(session, Connected { .. }), |summary| {
+                                summary.child(
+                                    div().flex().child(on_activate(
+                                        control("arrange-connected-displays", p, Button::Quiet)
+                                            .min_h(px(27.))
+                                            .px_0()
+                                            .mt_1()
+                                            .child(icon("arrangement", p.accent, 15.))
+                                            .child("Arrange Displays"),
+                                        cx,
+                                        |view, window, cx| {
+                                            view.navigate(Page::Arrangement, window, cx)
+                                        },
+                                    )),
+                                )
+                            }),
                     )
                     .when(matches!(session, Connected { .. }), |row| {
                         row.child(

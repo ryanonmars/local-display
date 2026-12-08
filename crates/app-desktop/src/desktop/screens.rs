@@ -41,23 +41,20 @@ impl Render for Desktop {
                 .as_ref()
                 .and_then(|preview| preview.reduce_motion),
         );
-        let modal = self.dialog.filter(|dialog| {
-            matches!(
-                dialog,
-                Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)
-            )
-        });
+        let modal = self
+            .dialog
+            .filter(|dialog| matches!(dialog, Dialog::Add | Dialog::Connect(_)));
         self.sync_modal_focus(modal, window, cx);
         let page_dialog = self.dialog.filter(|_| modal.is_none());
+        let arrangement = self.page == Page::Arrangement && page_dialog.is_none();
         let workspace_id = match page_dialog {
-            Some(Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)) => {
-                unreachable!("sheets render over the page")
-            }
+            Some(Dialog::Add | Dialog::Connect(_)) => unreachable!("sheets render over the page"),
             Some(Dialog::Device(_)) => "device",
             Some(Dialog::Forget(_)) => "forget",
             Some(Dialog::DeviceName | Dialog::Nickname(_)) => "edit-name",
             None => match self.page {
                 Page::Displays => "displays",
+                Page::Arrangement => "arrangement",
                 Page::Devices => "my-devices",
                 Page::Settings if self.advanced => "diagnostics",
                 Page::Settings => "settings",
@@ -68,11 +65,12 @@ impl Render for Desktop {
         } else {
             match self.page {
                 Page::Displays => self.displays(p, motion_enabled && modal.is_none(), cx),
+                Page::Arrangement => self.arrangement_page(p, motion_enabled, window, cx),
                 Page::Devices => self.devices(p, cx),
                 Page::Settings => self.settings(p, cx),
             }
         };
-        if let Some((message, error)) = self.notice.clone() {
+        if !arrangement && let Some((message, error)) = self.notice.clone() {
             main = main.child(
                 div()
                     .flex()
@@ -101,10 +99,10 @@ impl Render for Desktop {
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_y_scroll()
+            .when(!arrangement, |content| content.overflow_y_scroll())
             .child(
                 div()
-                    .max_w(px(824.))
+                    .when(!arrangement, |workspace| workspace.max_w(px(824.)))
                     .mx_auto()
                     .w_full()
                     .min_h_full()
@@ -171,6 +169,11 @@ impl Render for Desktop {
                 {
                     preview.menu = false;
                     window.focus(&view.focus);
+                    cx.notify();
+                } else if view.dialog.is_none()
+                    && view.page == Page::Arrangement
+                    && view.arrangement.cancel_interaction()
+                {
                     cx.notify();
                 } else if view.dialog.is_none() && view.page == Page::Settings && view.advanced {
                     view.advanced = false;
@@ -322,7 +325,6 @@ impl Desktop {
                 panel(p).child(self.pair_dialog(p, cx, motion_enabled)),
             ),
             Dialog::Connect(pin) => ("connection-sheet", self.connection_dialog(pin, p, cx)),
-            Dialog::Arrangement => ("arrangement-sheet", self.arrangement_sheet(p, cx)),
             _ => return None,
         };
         let body = div()
@@ -356,6 +358,12 @@ impl Desktop {
     fn sidebar(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
         let navigation = [
             ("displays-nav", Page::Displays, "display", "Displays"),
+            (
+                "arrangement-nav",
+                Page::Arrangement,
+                "arrangement",
+                "Arrangement",
+            ),
             ("devices-nav", Page::Devices, "devices", "My Devices"),
             ("settings-nav", Page::Settings, "settings", "Settings"),
         ];
@@ -427,17 +435,7 @@ impl Desktop {
                     motion::FAST,
                 ));
                 on_activate(el, cx, move |view, window, cx| {
-                    view.close_dialog(window, cx);
-                    view.page = page;
-                    view.advanced = false;
-                    #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
-                    if page != Page::Settings
-                        && let Some(receiver) = view.receiver()
-                    {
-                        receiver.update(cx, |control, cx| control.hide_manual(cx));
-                    }
-                    view.notice = None;
-                    cx.notify();
+                    view.navigate(page, window, cx);
                 })
             }))
             .child(div().flex_1())
@@ -489,27 +487,13 @@ impl Desktop {
     }
 
     fn displays(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap_3().child(
-            self.screen_title(p, cx, "Displays", "Choose a display to connect.", false)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .flex_shrink_0()
-                        .gap_1()
-                        .when(cfg!(target_os = "macos") || self.preview.is_some(), |row| {
-                            row.child(button(
-                                "open-arrangement",
-                                "Arrangement",
-                                p,
-                                Button::Quiet,
-                                cx,
-                                |view, _, cx| view.open_arrangement(cx),
-                            ))
-                        })
-                        .child(self.add_button(p, cx, "add-device")),
-                ),
-        );
+        let mut body = div().flex().flex_col().gap_3().child(self.screen_title(
+            p,
+            cx,
+            "Displays",
+            "Choose a display to connect.",
+            true,
+        ));
         #[cfg(target_os = "macos")]
         if let Some(stats) = self.preview.as_ref().and_then(|preview| preview.overlay) {
             return body
@@ -765,7 +749,7 @@ impl Desktop {
 
     fn render_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
         let content = match self.dialog {
-            Some(Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)) => return div(),
+            Some(Dialog::Add | Dialog::Connect(_)) => return div(),
             Some(Dialog::Device(pin) | Dialog::Forget(pin)) => {
                 self.device_dialog(pin, p, cx).into_any_element()
             }
