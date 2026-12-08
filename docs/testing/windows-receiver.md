@@ -1,6 +1,65 @@
 # Mac-to-Windows Wi-Fi testing
 
-Use the portable Windows x64 ZIP from the private preview.3 release. Extract the ZIP and open `display-desktop.exe`. Use the matching signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Existing device pairs carry over. Physical Windows runtime and performance verification for preview.3 are pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
+Use the portable Windows x64 ZIP prepared for preview.4. Extract the ZIP and open `display-desktop.exe`. Use the matching signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Existing device pairs carry over. The Dell Precision 3590 preview.3 result is recorded in the test log. Physical preview.4 verification is pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
+
+## Preview.4 regression test
+
+Run the checks on the same Windows laptop and Beryl AX network. Use Windows display settings to record the physical receiver display refresh rate. Keep the laptop plugged in and the receiver window visible. Use the same window size and power profile across runs.
+
+1. Extract the entire ZIP. Open Command Prompt in the extracted folder and run `bench-windows-receiver.cmd 720`, then `bench-windows-receiver.cmd 1080`. Keep each visual probe in the foreground until it closes. Each run saves a `receiver-bench-*.diag` report in the extracted folder. The tools use Windows system media APIs and the included synthetic H.264 clips. They require no compiler or development tools.
+2. Compare **decode**, **render** and **combined** against the 60 FPS target. The first two measure unpaced capacity and the combined run feeds 60 FPS input. Decode reads a local file into the hardware MFT and drains output without opening a window or presenting. Render presents a generated surface. Combined uses the same local fixture, decoder and Direct3D renderer. A slower combined run with healthy independent stages points to contention or coupling. Record failed transforms and write down which stage failed. The optional `--poll-1ms` on the combined command compares 1 ms and 8 ms polling requests. Use the measured wake gaps to see what Windows actually delivered.
+3. Each run repeats the tests with basic timing. Compare these passes before attributing a difference to diagnostics. Detailed timing collects stage distributions and polls DXGI frame statistics. Basic timing retains frame totals but skips distributions and the DXGI query. Keep per-frame tracing off.
+4. Run the network-only check below. Then run the real desktop session at 720p/60 before 1080p/60. Compare separate cursor movement, scrolling, window dragging, and a moving video case. Use the same content and durations for each retest. Do 1440p only after capturing usable 720p and 1080p evidence.
+5. After testing, export the latest report through **Settings → Diagnostics** on the Mac. On Windows, use **Open Log Folder** in Diagnostics for `local-display.log`, and share the benchmark `.diag` files separately. If the log folder cannot be opened from the app, paste `%LOCALAPPDATA%\Local Display\data\logs` into File Explorer's address bar. The extracted ZIP folder and the log folder are separate.
+
+### Network-only test
+
+Quit any `--bench-transport` processes from previous tests. On each computer run its Local Display executable with `--pair list` to find the local label for the other computer. This test still requires an established trusted pair. It sends numbered synthetic frames over the same authenticated QUIC media framing used in a live session. It creates no displays or capture sessions.
+
+On the Mac, open Terminal and run the signed bundle executable. Replace the example IP with the Mac’s Wi-Fi address and `windows` with the Windows peer’s label on the Mac.
+
+```sh
+LD_EXE="$PWD/target/dev/Local Display.app/Contents/MacOS/display-desktop"
+"$LD_EXE" --bench-transport listen MAC_LAN_IP:45821 windows 8
+```
+
+In the extracted folder on Windows, use Command Prompt and the Mac peer’s local label to start receiving.
+
+```bat
+start "" /b /wait display-desktop.exe --bench-transport receive MAC_LAN_IP:45821 mac > transport-8mbps.diag 2>&1
+```
+
+Repeat at 14 Mbps, and at 24 Mbps when needed. The rate applies to the sender command. Each run schedules 900 synthetic frames in 15 seconds. Reports include delivery cadence, pacing lateness, QUIC write wait and estimated enqueue-to-read age bounds from a short clock exchange. They also state the clock uncertainty. These are transport measurements. The fixture stream does not reproduce live H.264 keyframe bursts, and enqueue-to-read age excludes capture, decoding and scan-out.
+
+### Reproduce the retained-frame symptom first
+
+On the Dell, run the matched VideoToolbox pair below. The commands feed 13 frames, pause input for eight seconds while polling the decoder, then resume. Both clips contain identical encoded pictures. The second adds explicit SPS limits of zero reordered pictures and one decoded picture of buffering. This only affects the offline fixture.
+
+```bat
+windows-probe.exe --bench combined 1280 720 60 15 bench\vt-720p60-original.h264 --startup-gap > vt-original.diag 2>&1
+windows-probe.exe --bench combined 1280 720 60 15 bench\vt-720p60-low-reorder.h264 --startup-gap > vt-low-reorder.diag 2>&1
+```
+
+Compare the decoder in-flight peak, output batch when input resumes, and matched decoder turnaround. If the restricted SPS reduces the retained frames while steady inputs and throughput remain comparable, the Windows result supports the reorder-buffer hypothesis. If both behave the same, run the documented codec-property A/B with the original fixture. Keep the default settings for the first live retest.
+
+### Decoder low-latency experiment
+
+Use the 720p combined test to compare the inbox Microsoft decoder with its documented codec property explicitly requested. Keep the fixture and detailed timing setting the same.
+
+```bat
+windows-probe.exe --bench combined 1280 720 60 15 bench\720p60.h264 > normal-720.diag 2>&1
+windows-probe.exe --bench combined 1280 720 60 15 bench\720p60.h264 --codec-low-latency > low-latency-720.diag 2>&1
+```
+
+Check the reported codec property before and after, windowed decode-to-output delay and in-flight peak. If the hardware path ignores the request or the value was already enabled, record that. This experiment leaves production settings unchanged by default. [Microsoft H.264 low-latency property](https://learn.microsoft.com/en-us/windows/win32/medfound/codecapi-avlowlatencymode)
+
+### Live A/B
+
+Compare one setting per repeat. To test the Mac capture cadence hypothesis, quit the Mac app after the default run. From the project root, launch the same signed bundle with `open -n -a "$PWD/target/dev/Local Display.app" --env LOCAL_DISPLAY_CAPTURE_INTERVAL=90`. Repeat the same 60 Hz Extend workload. This changes only ScreenCaptureKit's requested minimum interval to 90% of a frame period. The Mac log shows complete and idle capture callbacks, PTS gaps, and capture-to-QUIC-write age. For the default, quit and launch normally. Keep the encoder, resolution, router and Windows settings fixed.
+
+To test Windows diagnostic cost in a live run, quit Local Display on Windows. Open Command Prompt in the extracted folder, run `set LOCAL_DISPLAY_WINDOWS_BASIC_TIMING=1`, then run `start "" display-desktop.exe`. Compare with a normal launch from a terminal without that variable. Keep per-frame tracing off for both. Record the before and after at the same resolution and the same phase. Use the receiver's measured DXGI-accepted FPS and queue metrics. Use an external camera for physical cursor or scan-out latency.
+
+For a separate live decoder comparison, keep detailed timing fixed and launch Windows from Command Prompt with `set LOCAL_DISPLAY_WINDOWS_CODEC_LOW_LATENCY=1` before `start "" display-desktop.exe`. Aggregate decoder logs record how often a single poll returns multiple frames and how often that happens directly on a keyframe input call. A burst recorded on a later poll may still follow a keyframe. The per-frame trace can help correlate those cases. Clear the variable or launch from a fresh terminal to return to the default.
 
 ## Windows prerequisites
 

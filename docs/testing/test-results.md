@@ -1,5 +1,36 @@
 # Test results
 
+## Preview.3 physical regression and preview.4 capture tests
+
+The local Mac log contained the three most recent physical sessions on the Dell Precision 3590 through the Beryl AX router. They ran for roughly 100 seconds at 720p, 175 seconds at 1080p, and 210 seconds at 1440p. The virtual mode requested 60 Hz in every session. The DXGI rates below come from the tester. The supplied Windows log has separate, matched receive and presentation measurements. [Windows stage analysis](windows-streaming-comparison.md#physical-preview3-evidence)
+
+Capture medians use five-second windows with at least 20 complete capture frames per second to exclude startup and largely static intervals. Network medians use five-second windows over 2 Mbps. The capture and network reporting intervals start at slightly different times. Queue depths are snapshots and drops are cumulative.
+
+| Mode | Capture windows | Complete capture / encoder input / output FPS | Median encode time | Encoder outstanding peak in snapshots | Native queue / send drops at last host sample | Network windows | Median written FPS | Median / largest interval-mean QUIC write | Tester DXGI FPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p/60 | 18 of 19 | 29.74 / 29.74 / 29.83 | 8.35 ms | 1 | 0 / 0 | 19 of 20 | 29.80 | 0.051 / 0.058 ms | 25.6 |
+| 1080p/60 | 32 of 34 | 29.56 / 29.56 / 29.47 | 15.53 ms | 1 | 9 / 17 | 33 of 34 | 29.60 | 0.052 / 2.682 ms | 26–27 |
+| 1440p/60 | 36 of 41 | 29.65 / 29.65 / 29.65 | 25.69 ms | 2 | 447 / 461 | 37 of 42 | 27.83 | 3.212 / 104.482 ms | ~20 |
+
+Median host process CPU was 15.2%, 22.6% and 31.3% of one logical core, respectively. Median RSS was 112.5, 109.8 and 108.5 MiB. At 720p, encoder throughput tracked complete capture and the transport accepted the same cadence without sender drops. At 1440p, one window averaged just 6.4 writes/s at 26.3 Mbps and 104 ms per completed write. The nearby capture interval measured 37.7 complete frames/s and the QUIC RTT was 13.6 ms. A second window averaged 16.2 writes/s and 47 ms per write. The measured upstream cadence was around 30 FPS, with additional sender stalls at 1440p. The later Windows log adds decoder wait and DXGI retries. GPU execution and physical frame age remain unmeasured. A completed write records acceptance by QUIC and can precede delivery.
+
+The host now logs idle and other ScreenCaptureKit samples, gaps between presentation timestamps on consecutive complete source buffers, callback-to-QUIC-write age, and sampled receiver statistics when the peer supplies them. Apple's idle status records that macOS skipped creating a new frame because the display did not change. [Apple ScreenCaptureKit frame status](https://developer.apple.com/documentation/screencapturekit/scframestatus)
+
+The signed Mac build was tested with an AppKit window on the actual virtual 60 Hz display. A 60 FPS movie, scrolling and window movement were held constant while alternating the 100% capture interval with a 90% interval. The movie results below use one full five-second window per run. Quartz verified each of the five independent displays and their removal after the corresponding runs.
+
+| Mac loopback mode | Complete capture FPS at 100% / 90% | Mean gap between complete movie timestamps at 100% / 90% | Mean capture callback to completed write at 100% / 90% |
+| --- | ---: | ---: | ---: |
+| 720p/60 | 56.9 / 58.6 | 17.42 / 17.12 ms | 7.73 / 7.82 ms |
+| 1080p/60 | 55.0 / 58.2 | 18.17 / 17.18 ms | 14.48 / 13.94 ms |
+
+Moving the AppKit window at 90% yielded 53.7 and 51.6 complete FPS, versus 55.7 and 55.3 at the respective resolutions with 100%. Playback at half speed on the same 720p/60 mode and 100% interval produced 28.9 complete FPS, a mean 33.79 ms gap between complete timestamps, and 14.3 idle callbacks/s while QUIC writes averaged 44 µs. Cadence depended on the workload in these tests and the full-speed movie produced well above 30 FPS at both tested intervals. The 90% interval stays opt-in for the physical comparison. Measure display-to-callback timing and transmitted FPS along with complete cadence. Test the Windows endpoint separately before attributing the regression to ScreenCaptureKit.
+
+### Preview.4 verification
+
+Formatting, locked builds, strict Clippy, workspace tests, six opt-in macOS tests and three signed receiver lifecycle cycles passed. The 14 Mbps authenticated network-only loopback delivered all 900 frames at 60.0 FPS with 18.2 ms p95 frame gaps and estimated 3.22 ms p95 upper enqueue-to-read age. Clock calibration uncertainty was 0.15 ms. This run measured one Mac using loopback rather than wireless.
+
+FFmpeg decoded all 240 pictures from the original and reorder-restricted synthetic VideoToolbox clips with identical checksums. Independent NAL validation found only the four SPS payloads differed. The Windows offline probe parser accepted all fixtures on the Mac. Both optimized Windows executables cross-linked as AMD64. The desktop executable remains Windows GUI and the stage probe uses a console. Physical execution is pending on the same Dell. [Repeatable tests](windows-receiver.md)
+
 ## Preview.3 connection and pipeline diagnostics
 
 The locked macOS workspace build, strict Clippy, workspace tests and six opt-in native tests passed. The native tests covered hardware VideoToolbox and Metal, positioning an AppKit window on a virtual display, display recreation across available modes, and cleanup after SIGKILL. The final signed bundle passed three repeated 720p lifecycle cycles and restored the baseline display topology every time. In those cycles, 96 frame IDs matched across capture and encode, QUIC write, and receiver handling. A short idle sample of the production window showed 1.2–1.8% CPU and 56 MB of process memory in macOS top. The Windows x64 release cross-built with the locked dependencies and the documented GPUI shader build patch. Cross-target strict Clippy passed. The PE has the AMD64 machine type, Windows GUI subsystem, and an embedded GPUI manifest. The executable imports the Windows UCRT, Media Foundation, Direct3D, DXGI, DirectWrite, the system D3D compiler and ICU. This pass had no physical Windows runtime.

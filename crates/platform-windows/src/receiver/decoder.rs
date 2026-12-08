@@ -18,9 +18,14 @@ use windows::{
             Dxgi::Common::*,
         },
         Media::MediaFoundation::*,
-        System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-            CoTaskMemFree, CoUninitialize,
+        System::{
+            Com::{
+                CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize,
+            },
+            Variant::{
+                VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4, VariantClear,
+            },
         },
     },
     core::{GUID, Interface},
@@ -97,7 +102,25 @@ pub(super) struct Decoder {
     sync_needs_input: bool,
     pub name: Option<String>,
     pub low_latency_requested: bool,
+    pub codec_low_latency: Option<CodecLowLatency>,
     pub timing: DecodeTiming,
+    detailed_timing: bool,
+}
+
+/// The Microsoft H.264 transform's separate codec property, sampled at setup.
+#[derive(Clone, Copy, Debug)]
+pub struct CodecLowLatency {
+    pub requested: bool,
+    pub interface: Result<(), i32>,
+    pub before: Option<Result<CodecLowLatencyValue, i32>>,
+    pub set: Option<Result<(), i32>>,
+    pub after: Option<Result<CodecLowLatencyValue, i32>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CodecLowLatencyValue {
+    pub variant_type: u16,
+    pub enabled: Option<bool>,
 }
 
 enum Output {
@@ -123,6 +146,7 @@ impl Decoder {
         width: u32,
         height: u32,
         fps: u32,
+        codec_low_latency: bool,
     ) -> Result<Self, ReceiverError> {
         let candidates = hardware_decoders(adapter)?;
         for candidate in candidates {
@@ -132,9 +156,9 @@ impl Decoder {
                     transform,
                     Some(ActiveTransform(candidate)),
                     device,
-                    width,
-                    height,
+                    (width, height),
                     fps,
+                    codec_low_latency,
                 )
             {
                 return Ok(decoder);
@@ -145,17 +169,25 @@ impl Decoder {
         // SAFETY: The inbox COM class is activated on the initialized receiver MTA.
         let transform =
             unsafe { CoCreateInstance(&SYSTEM_H264_DECODER, None, CLSCTX_INPROC_SERVER)? };
-        Self::configure(transform, None, device, width, height, fps)
+        Self::configure(
+            transform,
+            None,
+            device,
+            (width, height),
+            fps,
+            codec_low_latency,
+        )
     }
 
     fn configure(
         transform: IMFTransform,
         activation: Option<ActiveTransform>,
         device: &ID3D11Device,
-        width: u32,
-        height: u32,
+        mode: (u32, u32),
         fps: u32,
+        codec_low_latency: bool,
     ) -> Result<Self, ReceiverError> {
+        let (width, height) = mode;
         // SAFETY: The MFT, media types and manager are retained by this object. All calls run
         // on one COM MTA receiver thread. The manager receives the D3D device before streaming.
         unsafe {
@@ -221,9 +253,17 @@ impl Decoder {
                 sync_needs_input: false,
                 name,
                 low_latency_requested,
+                codec_low_latency: None,
                 timing: DecodeTiming::default(),
+                detailed_timing: true,
             };
             decoder.set_output_type()?;
+            if decoder.events.is_none() {
+                decoder.codec_low_latency = Some(probe_codec_low_latency(
+                    &decoder.transform,
+                    codec_low_latency,
+                ));
+            }
             decoder
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
@@ -318,7 +358,9 @@ impl Decoder {
             sample
         };
         let ready_at = Instant::now();
-        self.timing.prepared.note(ready_at - start);
+        if self.detailed_timing {
+            self.timing.prepared.note(ready_at - start);
+        }
         self.next_sample_time += self.duration;
         self.pending.push_back((
             sample,
@@ -331,6 +373,14 @@ impl Decoder {
         ));
         self.note_depth();
         self.feed()
+    }
+
+    pub fn benchmark_has_input_space(&self) -> bool {
+        self.pending.len() < MAX_PENDING && self.submitted.len() < MAX_TRACKED - MAX_PENDING
+    }
+
+    pub fn set_detailed_timing(&mut self, enabled: bool) {
+        self.detailed_timing = enabled;
     }
 
     pub fn is_asynchronous(&self) -> bool {
@@ -371,11 +421,15 @@ impl Decoder {
             return Err(ReceiverError::DecoderBackpressure);
         }
         let started_at = Instant::now();
-        self.timing.pending.note(started_at - timing.ready_at);
+        if self.detailed_timing {
+            self.timing.pending.note(started_at - timing.ready_at);
+        }
         // SAFETY: The MFT requested input and takes its own reference if needed.
         unsafe { self.transform.ProcessInput(self.input_id, &sample, 0)? };
         let submitted_at = Instant::now();
-        self.timing.input_call.note(submitted_at - started_at);
+        if self.detailed_timing {
+            self.timing.input_call.note(submitted_at - started_at);
+        }
         self.timing.submitted += 1;
         self.submitted.push_back((timing, submitted_at));
         self.note_depth();
@@ -448,7 +502,7 @@ impl Decoder {
             ..Default::default()
         }];
         let mut status = 0;
-        let started = Instant::now();
+        let started = self.detailed_timing.then(Instant::now);
         // SAFETY: Output metadata is writable and initially empty. The transform allocates
         // the sample if one is produced. Move both owned COM references out on every path.
         let (result, sample) = unsafe {
@@ -457,7 +511,9 @@ impl Decoder {
             ManuallyDrop::drop(&mut data[0].pEvents);
             (result, sample)
         };
-        self.timing.output_call.note(started.elapsed());
+        if let Some(started) = started {
+            self.timing.output_call.note(started.elapsed());
+        }
         match result {
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 self.set_output_type()?;
@@ -503,7 +559,9 @@ impl Decoder {
             self.submitted.remove(entry)
         });
         let (captured_ns, decode_elapsed) = if let Some((input, submitted_at)) = timing {
-            self.timing.decoder.note(decoded_at - submitted_at);
+            if self.detailed_timing {
+                self.timing.decoder.note(decoded_at - submitted_at);
+            }
             (Some(input.captured_ns), Some(decoded_at - input.started_at))
         } else {
             self.timing.unmatched += 1;
@@ -523,6 +581,63 @@ impl Decoder {
             sequence: self.output_sequence,
             decoded_at,
         }))
+    }
+}
+
+fn probe_codec_low_latency(transform: &IMFTransform, requested: bool) -> CodecLowLatency {
+    let codec: Result<ICodecAPI, _> = transform.cast();
+    let mut report = CodecLowLatency {
+        requested,
+        interface: codec.as_ref().map(|_| ()).map_err(|error| error.code().0),
+        before: None,
+        set: None,
+        after: None,
+    };
+    let Ok(codec) = codec else { return report };
+    report.before = Some(read_codec_low_latency(&codec));
+    if requested {
+        // Unlike other codecs, the inbox H.264 decoder expects VT_UI4 for this
+        // property. A successful MF_LOW_LATENCY attribute write does not imply
+        // this codec property was accepted.
+        let value = VARIANT {
+            Anonymous: VARIANT_0 {
+                Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                    vt: VT_UI4,
+                    Anonymous: VARIANT_0_0_0 { ulVal: 1 },
+                    ..Default::default()
+                }),
+            },
+        };
+        // SAFETY: The variant contains an initialized, non-owning ULONG and
+        // both the GUID and variant outlive this COM call.
+        report.set = Some(
+            unsafe { codec.SetValue(&CODECAPI_AVLowLatencyMode, &value) }
+                .map_err(|error| error.code().0),
+        );
+        report.after = Some(read_codec_low_latency(&codec));
+    }
+    report
+}
+
+fn read_codec_low_latency(codec: &ICodecAPI) -> Result<CodecLowLatencyValue, i32> {
+    // SAFETY: The initialized COM interface owns the returned tagged VARIANT.
+    // Read the appropriate union member based on its tag and then clear it.
+    unsafe {
+        let mut value = codec
+            .GetValue(&CODECAPI_AVLowLatencyMode)
+            .map_err(|error| error.code().0)?;
+        let tagged = &*value.Anonymous.Anonymous;
+        let enabled = match tagged.vt {
+            VT_UI4 => Some(tagged.Anonymous.ulVal != 0),
+            VT_BOOL => Some(tagged.Anonymous.boolVal.0 != 0),
+            _ => None,
+        };
+        let report = CodecLowLatencyValue {
+            variant_type: tagged.vt.0,
+            enabled,
+        };
+        let _ = VariantClear(&mut value);
+        Ok(report)
     }
 }
 

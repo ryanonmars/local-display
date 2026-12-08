@@ -74,6 +74,7 @@ Screen\ Shot*.png
 !/docs/testing/macos-desktop-session.md
 !/docs/testing/test-results.md
 !/docs/testing/windows-receiver.md
+!/docs/testing/windows-streaming-comparison.md
 
 # Proprietary research and local agent files
 /docs/research/

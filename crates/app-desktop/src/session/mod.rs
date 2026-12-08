@@ -4,6 +4,7 @@ mod host;
 mod lifecycle_check;
 mod receive;
 mod statistics;
+mod transport_probe;
 #[cfg(target_os = "macos")]
 mod window;
 #[cfg(target_os = "macos")]
@@ -92,6 +93,7 @@ pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
         #[cfg(target_os = "macos")]
         "--host" => paired_host(rest),
         "--receive" => paired_receiver(rest),
+        "--bench-transport" => transport_probe::command(rest),
         _ => return None,
     })
 }
