@@ -1,10 +1,32 @@
 use super::*;
 
-fn settings_group(label: &'static str, p: Palette) -> Div {
+fn settings_group(label: &'static str, rows: impl IntoIterator<Item = Div>, p: Palette) -> Div {
+    let outline = gpui::Rgba {
+        a: 0.75,
+        ..p.border
+    };
+    let divider = gpui::Rgba {
+        a: 0.60,
+        ..p.border
+    };
     div()
         .flex()
         .flex_col()
-        .child(heading(label).pb(px(2.)).text_color(p.secondary))
+        .gap_1()
+        .child(heading(label).text_color(p.secondary))
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .px_3()
+                .rounded(px(design::RADIUS))
+                .border_1()
+                .border_color(outline)
+                .bg(p.surface)
+                .children(rows.into_iter().enumerate().map(|(index, row)| {
+                    row.when(index > 0, |row| row.border_t_1().border_color(divider))
+                })),
+        )
 }
 
 impl Desktop {
@@ -39,8 +61,9 @@ impl Desktop {
 
         let name = self.config.device_name().to_owned();
         let mode = self.config.default_mode;
-        let general = settings_group("General", p)
-            .child(
+        let general = settings_group(
+            "General",
+            [
                 design::settings_row("Device name", None, p).child(
                     div()
                         .flex()
@@ -68,39 +91,37 @@ impl Desktop {
                             .flex_shrink_0(),
                         ),
                 ),
-            )
-            .child(
                 design::settings_row("Appearance", None, p).child(self.appearance_control(p, cx)),
-            );
-        let display = settings_group("Display defaults", p)
-            .child(
+            ],
+            p,
+        );
+        let display = settings_group(
+            "Display defaults",
+            [
                 design::settings_row("Default mode", None, p).child(self.mode_control(
                     p,
                     cx,
                     self.config.default_kind,
                     true,
                 )),
-            )
-            .child(
                 design::settings_row("Resolution", None, p)
                     .child(self.resolution_control(p, cx, mode, true)),
-            )
-            .child(
                 design::settings_row("Refresh rate", None, p)
                     .child(self.refresh_control(p, cx, mode, true)),
-            );
-        let privacy = settings_group("Privacy & security", p).child(
-            design::settings_row("Local connections", None, p)
-                .child(detail("Encrypted sessions", p)),
+            ],
+            p,
         );
+        let privacy = [design::settings_row("Local connections", None, p)
+            .child(detail("Encrypted sessions", p))];
         #[cfg(target_os = "macos")]
         let privacy = {
             let label = self
                 .hosting()
                 .map(|view| view.read(cx).permission_label())
                 .unwrap_or("Granted");
-            privacy.child(
-                design::settings_row("Screen Recording", None, p).child(
+            privacy
+                .into_iter()
+                .chain([design::settings_row("Screen Recording", None, p).child(
                     div()
                         .flex()
                         .items_center()
@@ -129,8 +150,7 @@ impl Desktop {
                             "Required for sharing a display from this Mac",
                             p,
                         )),
-                ),
-            )
+                )])
         };
 
         div()
@@ -138,7 +158,7 @@ impl Desktop {
             .max_w(px(544.))
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
@@ -159,33 +179,40 @@ impl Desktop {
             )
             .child(general)
             .child(display)
-            .child(privacy)
+            .child(settings_group("Privacy & security", privacy, p))
     }
 
     fn diagnostics(&self, p: Palette, cx: &Context<Self>) -> Div {
-        let diagnostics = div().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(title("Diagnostics"))
-                .child(button(
-                    "advanced-back",
-                    "Back",
-                    p,
-                    Button::Quiet,
-                    cx,
-                    |view, _, cx| {
-                        view.advanced = false;
-                        cx.notify();
-                    },
-                )),
-        );
+        let diagnostics = div()
+            .w_full()
+            .max_w(px(544.))
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(title("Diagnostics"))
+                    .child(button(
+                        "advanced-back",
+                        "Back",
+                        p,
+                        Button::Quiet,
+                        cx,
+                        |view, _, cx| {
+                            view.advanced = false;
+                            cx.notify();
+                        },
+                    )),
+            );
         #[cfg(target_os = "macos")]
         let diagnostics = if let Some(hosting) = self.hosting() {
             let busy = hosting.read(cx).busy();
-            diagnostics.child(
-                design::settings_row(
+            diagnostics.child(settings_group(
+                "Local test",
+                [design::settings_row(
                     "Test on this Mac",
                     Some("Open a receiver window on this computer."),
                     p,
@@ -211,8 +238,9 @@ impl Desktop {
                             }
                         },
                     ))
-                }),
-            )
+                })],
+                p,
+            ))
         } else {
             diagnostics
         };
@@ -222,15 +250,17 @@ impl Desktop {
         } else {
             diagnostics
         };
-        diagnostics.child(settings_group("About", p).child(
-            design::settings_row("Local Display", None, p).child(detail(
+        diagnostics.child(settings_group(
+            "About",
+            [design::settings_row("Local Display", None, p).child(detail(
                 concat!(
                     "Version ",
                     env!("CARGO_PKG_VERSION"),
                     " · Development build"
                 ),
                 p,
-            )),
+            ))],
+            p,
         ))
     }
 
