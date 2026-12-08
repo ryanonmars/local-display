@@ -1,6 +1,6 @@
-# First Mac-to-Windows Wi-Fi test
+# Mac-to-Windows Wi-Fi testing
 
-Build the receiver and its capability probe on Windows using the [Windows 11 x64 instructions](../../README.md#windows-11-x64). Build the current signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Run the redesign build on both computers for authenticated availability. The first physical Windows run of this interface is pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
+Use the portable Windows x64 ZIP from the private preview.3 release. Extract the ZIP and open `display-desktop.exe`. Use the matching signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Existing device pairs carry over. Physical Windows runtime and performance verification for preview.3 are pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
 
 ## Windows prerequisites
 
@@ -22,10 +22,12 @@ Connect both computers to the same Wi-Fi network. Open Local Display and choose 
 
 ## Start an extended session
 
-1. On the Mac, choose **Connect…** beside the paired Windows computer, select **Extend**, and choose **Start sharing**. Review the normal macOS Local Network or Screen Recording prompt if one appears.
-2. On Windows, choose **Connect…** beside the paired Mac. Select **Extend**, 1280×720 and 60 Hz, then choose **Connect**.
-3. In Mac Display Settings, confirm that **Local Display** is separate from the physical display. Move a TextEdit window onto it and check static text, scrolling, window motion, and local video on Windows.
-4. Use **Alt+Enter** in the Windows video window for fullscreen and **Esc** to return to windowed mode. Close the video window or select **Disconnect** to end the session. Verify the temporary display disappears on the Mac. After 720p passes, reconnect at 1080p and then 1440p.
+1. On the Mac, choose **Extend my desktop…** for the paired Windows computer. Select 1280×720 at 60 Hz. Review the native macOS Local Network or Screen Recording prompt if one appears.
+2. On Windows, accept the incoming request naming the Mac. To skip future prompts on this computer, turn on automatic acceptance in Local Display Settings. Only a trusted peer can request that Windows receive its display.
+3. In Mac Display Settings, confirm that **Local Display** is separate from the physical display. Move TextEdit onto it and check static text, scrolling, window motion, and local video on Windows.
+4. Open **Stats** on either computer. The Mac shows Windows DXGI-accepted presents once a receiver sample arrives. Check both endpoint readings during motion. DXGI acceptance and GPUI scene submission both precede physical panel output.
+5. Use **Alt+Enter** in the Windows video window for fullscreen and **Esc** for windowed mode. Close the video window or choose **Disconnect** on either computer. Verify the temporary Mac display disappears. Repeat at 1920×1080 and 2560×1440, starting each run at 60 Hz.
+6. Run for ten minutes at each passing mode. Include cursor movement, window dragging, text scrolling, browsing and video. Try one interruption and record what happens before retrying. From **Settings → Diagnostics**, export the latest session report from either endpoint. On Windows use **Open Log Folder** to collect any requested detailed local log.
 
 Normal discovery uses IPv4 DNS-SD and exact mutual certificate authentication on the local network. If discovery is unavailable, the Windows manual connection under **Settings → Diagnostics** can use the Mac's Wi-Fi address and port 45820 with an existing paired identity. A separate terminal workflow is available for diagnosis.
 
@@ -91,7 +93,9 @@ To stop the Mac host after the session, identify the exact `display-desktop --ho
 
 ## Measurements
 
-The host log records capture and encode FPS, drops, native and one-slot send queue depth, QUIC RTT, changes in sampled RTT, congestion window, and sender-side packet loss counts. The receiver logs payload bitrate, decode FPS, DXGI submission FPS, decode turnaround, render submission time, replaced decoded frames, and RTT. The five-second RTT change describes smoothed RTT variation between reports. It does not measure network packet jitter. The Windows window status exposes FPS, payload bitrate and RTT.
+Stats use bounded periodic samples on the authenticated QUIC control stream. Host readings include capture and encoder cadence, encode latency, queue depths, drops and transmitted cadence. Receiver readings specify DXGI-accepted presents on Windows or GPUI scene submissions on macOS, with decode and render timing where available. The Windows local log adds the selected adapter and decoder, decoder queue and MFT timing, DXGI return codes, and DXGI frame statistics on supported swap chains. Neither presentation API reading measures physical scan-out. The change between smoothed RTT samples is not packet jitter. Stats report whole-process CPU and resident memory when sampled. GPU utilization and motion-to-photon latency require separate measurement.
+
+The Windows log is at `%LOCALAPPDATA%\Local Display\data\logs\local-display.log`. For a short, controlled frame trace in PowerShell, quit Local Display, set `$env:RUST_LOG = 'info,display_desktop::session=trace,display_platform_windows::receiver=trace'`, and relaunch from that terminal. On macOS use the same filter through `RUST_LOG=info,display_desktop::session=trace` when launching the bundle executable. Compare captures by frame identifier. Compare stage time differences only within each computer. Detailed tracing can affect performance. Use interval logging for baseline runs and reserve per-frame tracing for diagnosis.
 
 On Windows, use Task Manager to observe the app's CPU, working set and GPU engine. During video playback record the **Video Decode** and **Video Processing** engine readings where available. On macOS, record process CPU and RSS and use Metal System Trace when measuring the renderer. Report each endpoint separately. Available path throughput needs a separate, controlled LAN capacity test. Streaming payload bitrate alone measures application demand. For end-to-end display latency, use a shared visual clock or external high-speed recording. The host and receiver monotonic clocks have independent origins.
 

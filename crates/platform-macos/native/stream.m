@@ -5,6 +5,8 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <mach/mach.h>
+#include <sys/resource.h>
 
 enum {
     MaxAccessUnit = 8 * 1024 * 1024,
@@ -29,7 +31,26 @@ typedef struct {
     uint64_t encoder_dropped;
     uint64_t queue_dropped;
     uint64_t queue_depth;
+    uint64_t encoder_pending;
 } LDCaptureMetrics;
+
+unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
+    unsigned available = 0;
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage) == 0) {
+        uint64_t seconds = (uint64_t)usage.ru_utime.tv_sec + (uint64_t)usage.ru_stime.tv_sec;
+        uint64_t micros = (uint64_t)usage.ru_utime.tv_usec + (uint64_t)usage.ru_stime.tv_usec;
+        *cpu_ns = seconds * NSEC_PER_SEC + micros * NSEC_PER_USEC;
+        available |= 1;
+    }
+    mach_task_basic_info_data_t task;
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&task, &count) == KERN_SUCCESS) {
+        *resident_bytes = task.resident_size;
+        available |= 2;
+    }
+    return available;
+}
 
 typedef struct {
     CFDataRef data;
@@ -380,6 +401,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     [_lock lock];
     LDCaptureMetrics result = _metrics;
     result.queue_depth = _frames.count;
+    for (size_t i = 0; i < MaxEncoderFrames; i++) {
+        result.encoder_pending += _pending[i].token != 0;
+    }
     [_lock unlock];
     return result;
 }

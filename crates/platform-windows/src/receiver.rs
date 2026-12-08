@@ -4,12 +4,20 @@
 //! messages and decoder output while waiting for packets. Window closure is a local stop.
 
 mod decoder;
+mod diagnostics;
 mod renderer;
 mod window;
 
 use decoder::{Decoder, Frame, MediaRuntime};
+pub use diagnostics::{DecoderReport, PresentationReport, ProcessReport, TimingSummary};
+use diagnostics::{ProcessUsage, Timing};
 use renderer::Renderer;
-use std::{fmt, marker::PhantomData, rc::Rc, time::Instant};
+use std::{
+    fmt,
+    marker::PhantomData,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use window::NativeWindow;
 
 #[derive(Debug)]
@@ -65,14 +73,24 @@ impl From<windows::core::Error> for ReceiverError {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameResult {
     pub decoded: u32,
-    /// Number of successful DXGI Present submissions.
+    /// New decoded frames accepted by DXGI Present. Excludes resize redraws.
     pub presented: u32,
     /// Decoded surfaces replaced before their first successful Present submission.
     pub dropped: u32,
     /// Total elapsed time from scheduling input to collecting decoded output.
     pub decode_ns: u64,
+    pub decode_samples: u32,
     /// Time spent issuing D3D rendering commands and submitting the presentation.
     pub render_ns: u64,
+    pub presentation: Option<PresentationTrace>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct PresentationTrace {
+    /// The host clock value identifies the frame. Do not subtract it from a receiver clock.
+    pub captured_ns: u64,
+    pub decode_elapsed: Option<Duration>,
+    pub decode_to_submit: Duration,
 }
 
 pub struct Receiver {
@@ -83,7 +101,10 @@ pub struct Receiver {
     _runtime: MediaRuntime,
     window_error: Option<windows::core::Error>,
     frame_pending: bool,
+    frame_render_elapsed: Duration,
     refresh_pending: bool,
+    decode_to_present: Timing,
+    process_usage: ProcessUsage,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -113,7 +134,10 @@ impl Receiver {
             _runtime: runtime,
             window_error: None,
             frame_pending: false,
+            frame_render_elapsed: Duration::ZERO,
             refresh_pending: false,
+            decode_to_present: Timing::default(),
+            process_usage: ProcessUsage::new(),
             _thread_bound: PhantomData,
         })
     }
@@ -132,10 +156,11 @@ impl Receiver {
     /// Send one complete 4-byte big-endian length-prefixed H.264 access unit.
     pub fn decode_and_present(
         &mut self,
-        access_unit: &[u8],
+        access_unit: &mut [u8],
         keyframe: bool,
+        captured_ns: u64,
     ) -> Result<FrameResult, ReceiverError> {
-        self.decoder.send(access_unit, keyframe)?;
+        self.decoder.send(access_unit, keyframe, captured_ns)?;
         self.poll_frames()
     }
 
@@ -147,24 +172,65 @@ impl Receiver {
         let mut result = FrameResult::default();
         self.decoder.poll(|frame| {
             result.decoded += 1;
-            result.decode_ns = result.decode_ns.saturating_add(frame.decode_ns);
+            if let Some(elapsed) = frame.decode_elapsed {
+                result.decode_ns = result.decode_ns.saturating_add(elapsed.as_nanos() as u64);
+                result.decode_samples += 1;
+            }
             result.dropped += u32::from(self.frame_pending);
             self.last_frame = Some(frame);
             self.frame_pending = true;
+            self.frame_render_elapsed = Duration::ZERO;
         })?;
-        if let (Some(size), Some(frame)) = (self.window.client_size()?, &self.last_frame)
-            && (self.frame_pending || self.refresh_pending || self.renderer.needs_resize(size))
-        {
-            let render_start = Instant::now();
-            let presented = self.renderer.present(frame, size)?;
-            self.refresh_pending = !presented;
-            if presented {
-                self.frame_pending = false;
-                result.presented = 1;
-                result.render_ns = render_start.elapsed().as_nanos() as u64;
+        if let (Some(size), Some(frame)) = (self.window.client_size()?, &self.last_frame) {
+            if self.frame_pending || self.refresh_pending || self.renderer.needs_resize(size) {
+                let render_start = Instant::now();
+                let presented = self.renderer.present(frame, size)?;
+                self.refresh_pending = !presented;
+                if self.frame_pending {
+                    self.frame_render_elapsed += render_start.elapsed();
+                    if presented {
+                        let decode_to_submit = frame.decoded_at.elapsed();
+                        self.decode_to_present.note(decode_to_submit);
+                        self.frame_pending = false;
+                        result.presented = 1;
+                        result.render_ns = self.frame_render_elapsed.as_nanos() as u64;
+                        result.presentation =
+                            frame.captured_ns.map(|captured_ns| PresentationTrace {
+                                captured_ns,
+                                decode_elapsed: frame.decode_elapsed,
+                                decode_to_submit,
+                            });
+                    }
+                }
             }
+            self.renderer.sample_display();
         }
         Ok(result)
+    }
+
+    pub fn gpu_name(&self) -> &str {
+        &self.renderer.adapter_name
+    }
+
+    pub fn decoder_name(&self) -> Option<&str> {
+        self.decoder.name.as_deref()
+    }
+
+    pub fn decoder_is_asynchronous(&self) -> bool {
+        self.decoder.is_asynchronous()
+    }
+
+    pub fn decoder_low_latency_requested(&self) -> bool {
+        self.decoder.low_latency_requested
+    }
+
+    pub fn take_diagnostics(&mut self) -> (DecoderReport, PresentationReport, ProcessReport) {
+        (
+            self.decoder.take_diagnostics(),
+            self.renderer
+                .take_diagnostics(self.decode_to_present.finish()),
+            self.process_usage.sample(),
+        )
     }
 }
 

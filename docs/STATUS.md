@@ -1,5 +1,11 @@
 # Status
 
+## Preview.3 connection and diagnostics
+
+Start an extended or mirrored session from the Mac. The paired receiver asks for consent by default and can opt into automatic acceptance. The Windows app exposes receiver operation. Stats are available on both endpoints and separate host, receiver and QUIC measurements. Diagnostics exports the latest session report locally and opens the log folder. Refer to the [portable Windows test procedure](testing/windows-receiver.md) for graduated physical testing.
+
+The Windows decoder now bounds outstanding work, avoids an access-unit copy and skips repeat blits when a DXGI present is busy. Timings now separate Media Foundation queuing and calls from render submission. The previous 333 ms captures combined decoder turnaround. The source of the delay within those stages, the work laptop’s frame rate and physical cursor latency need a new two-computer trace. Adaptive bitrate, one-way latency, GPU utilization and path capacity measurement remain open.
+
 ## Desktop redesign
 
 Displays shows authenticated trusted devices that are available for the relevant role. My Devices manages online and offline trust, local nicknames and revocation. Add Device opens an expiring pairing listener only for its workflow. Settings saves the appearance, name and display defaults. The signed Mac app retains the existing host permission path. Design preview runs with in-memory fixtures. [UI and preview guide](UI.md) · [Discovery lifecycle](ARCHITECTURE.md#device-availability-and-trusted-devices)

@@ -10,12 +10,21 @@ use display_platform_macos::{
 };
 use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Render, Window, div, prelude::*};
+use std::net::SocketAddr;
 use tokio::sync::watch;
+
+pub(super) struct RemoteReceiver {
+    pub pin: [u8; 32],
+    pub label: String,
+    pub name: String,
+    pub addresses: Vec<SocketAddr>,
+    pub mode: DisplayMode,
+}
 
 pub(super) struct Hosting {
     onboarding: Onboarding,
     host: Option<watch::Sender<bool>>,
-    receiver: Option<([u8; 32], String, String)>,
+    receiver: Option<RemoteReceiver>,
     notice: Option<String>,
     session: Option<crate::session::HostProgress>,
     generation: u64,
@@ -54,15 +63,9 @@ impl Hosting {
         }
     }
 
-    pub(super) fn set_receiver(
-        &mut self,
-        pin: [u8; 32],
-        label: &str,
-        name: &str,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn set_receiver(&mut self, receiver: RemoteReceiver, cx: &mut Context<Self>) {
         if self.host.is_none() {
-            self.receiver = Some((pin, label.to_owned(), name.to_owned()));
+            self.receiver = Some(receiver);
             if self.onboarding.prefs.pending.is_some() {
                 self.onboarding.prefs.pending_remote = true;
                 self.persist();
@@ -161,7 +164,16 @@ impl Hosting {
         }
         let (send, mut progress) = watch::channel(crate::session::HostProgress::Waiting);
         let session = match &self.receiver {
-            Some((pin, label, _)) => crate::session::open_paired_host(label, *pin, kind, send),
+            Some(receiver) => crate::session::open_paired_host(
+                &receiver.label,
+                receiver.pin,
+                &receiver.addresses,
+                crate::session::Request {
+                    kind,
+                    mode: receiver.mode,
+                },
+                send,
+            ),
             None => crate::session::open_local_host(
                 cx,
                 crate::session::Request {
@@ -269,7 +281,7 @@ impl Hosting {
         if self
             .receiver
             .as_ref()
-            .is_some_and(|(pin, _, _)| *pin == forgotten)
+            .is_some_and(|receiver| receiver.pin == forgotten)
         {
             self.clear_receiver(cx);
         }
@@ -289,6 +301,7 @@ impl Hosting {
                 kind,
                 mode,
                 display_id,
+                ..
             } => Some((*kind, *mode, *display_id)),
             _ => None,
         }
@@ -300,7 +313,7 @@ impl Hosting {
         if self
             .receiver
             .as_ref()
-            .is_none_or(|receiver| receiver.0 != pin)
+            .is_none_or(|receiver| receiver.pin != pin)
         {
             return None;
         }
@@ -309,10 +322,16 @@ impl Hosting {
                 PeerSession::Disconnecting
             } else {
                 match &self.session {
-                    Some(HostProgress::Active { kind, mode, .. }) => PeerSession::Connected {
+                    Some(HostProgress::Active {
+                        kind,
+                        mode,
+                        statistics,
+                        ..
+                    }) => PeerSession::Connected {
                         kind: *kind,
                         mode: *mode,
-                        stats: None,
+                        statistics: Some(statistics.clone()),
+                        local_is_host: true,
                     },
                     Some(HostProgress::Interrupted) => PeerSession::Interrupted,
                     Some(HostProgress::Starting) => PeerSession::Connecting,
@@ -330,7 +349,7 @@ impl Hosting {
         if self
             .receiver
             .as_ref()
-            .is_some_and(|receiver| receiver.0 == pin)
+            .is_some_and(|receiver| receiver.pin == pin)
         {
             self.stop(cx);
         }
@@ -359,7 +378,7 @@ impl Render for Hosting {
         let name = self
             .receiver
             .as_ref()
-            .map_or("This Mac", |(_, _, name)| name.as_str())
+            .map_or("This Mac", |receiver| receiver.name.as_str())
             .to_owned();
         let mut actions = div().flex().flex_wrap().gap_2().items_center();
         if self.host.is_some() {
@@ -393,7 +412,7 @@ impl Render for Hosting {
                 ),
                 _ => (
                     "Waiting for receiver",
-                    "Open Displays on the other computer and select this Mac.".into(),
+                    "The other computer will open a display window when it accepts.".into(),
                     p.accent,
                 ),
             };

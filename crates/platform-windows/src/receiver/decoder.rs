@@ -1,10 +1,10 @@
-use super::ReceiverError;
+use super::{DecoderReport, ReceiverError, diagnostics::DecodeTiming};
 use crate::h264::to_annex_b;
 use std::{
     collections::VecDeque,
     mem::{ManuallyDrop, size_of},
     ptr,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use windows::Win32::Media::MediaFoundation::{
     MEError as MEDIA_ERROR, METransformHaveOutput as MEDIA_HAVE_OUTPUT,
@@ -65,7 +65,17 @@ pub(super) struct Frame {
     pub texture: ID3D11Texture2D,
     pub subresource: u32,
     pub color_space: DXGI_COLOR_SPACE_TYPE,
-    pub decode_ns: u64,
+    pub decode_elapsed: Option<Duration>,
+    pub captured_ns: Option<u64>,
+    pub sequence: u64,
+    pub decoded_at: Instant,
+}
+
+struct InputTiming {
+    sample_time: i64,
+    captured_ns: u64,
+    started_at: Instant,
+    ready_at: Instant,
 }
 
 pub(super) struct Decoder {
@@ -78,17 +88,23 @@ pub(super) struct Decoder {
     width: u32,
     height: u32,
     color_space: DXGI_COLOR_SPACE_TYPE,
-    pending: VecDeque<(IMFSample, i64, Instant)>,
-    submitted: VecDeque<(i64, Instant)>,
+    pending: VecDeque<(IMFSample, InputTiming)>,
+    submitted: VecDeque<(InputTiming, Instant)>,
+    output_sequence: u64,
     next_sample_time: i64,
     duration: i64,
     credits: usize,
+    sync_needs_input: bool,
+    pub name: Option<String>,
+    pub low_latency_requested: bool,
+    pub timing: DecodeTiming,
 }
 
 enum Output {
     Frame(Frame),
     FormatChanged,
     NeedInput,
+    NoSample,
 }
 
 struct ActiveTransform(IMFActivate);
@@ -147,7 +163,11 @@ impl Decoder {
             if attributes.GetUINT32(&MF_SA_D3D11_AWARE)? == 0 {
                 return Err(ReceiverError::DecoderUnavailable);
             }
-            let _ = attributes.SetUINT32(&MF_LOW_LATENCY, 1);
+            let low_latency_requested = attributes.SetUINT32(&MF_LOW_LATENCY, 1).is_ok();
+            let name = match &activation {
+                Some(activation) => decoder_name(&activation.0),
+                None => Some("Microsoft H.264 decoder with DXVA".to_owned()),
+            };
             let events = if activation.is_some() {
                 attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1)?;
                 Some(transform.cast()?)
@@ -194,9 +214,14 @@ impl Decoder {
                 color_space: DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709,
                 pending: VecDeque::new(),
                 submitted: VecDeque::new(),
+                output_sequence: 0,
                 next_sample_time: 0,
                 duration: 10_000_000 / i64::from(fps),
                 credits: 0,
+                sync_needs_input: false,
+                name,
+                low_latency_requested,
+                timing: DecodeTiming::default(),
             };
             decoder.set_output_type()?;
             decoder
@@ -254,7 +279,12 @@ impl Decoder {
         Err(ReceiverError::DecoderUnavailable)
     }
 
-    pub fn send(&mut self, bytes: &[u8], keyframe: bool) -> Result<(), ReceiverError> {
+    pub fn send(
+        &mut self,
+        bytes: &mut [u8],
+        keyframe: bool,
+        captured_ns: u64,
+    ) -> Result<(), ReceiverError> {
         if self.next_sample_time == 0 && !keyframe {
             return Ok(());
         }
@@ -264,10 +294,10 @@ impl Decoder {
             return Err(ReceiverError::DecoderBackpressure);
         }
         let start = Instant::now();
-        let bytes = to_annex_b(bytes, keyframe).ok_or(ReceiverError::MalformedFrame)?;
+        to_annex_b(bytes, keyframe).ok_or(ReceiverError::MalformedFrame)?;
         let sample_time = self.next_sample_time;
         // SAFETY: The allocated buffer is at least bytes.len() and is locked during the copy.
-        // The media sample retains the buffer and the Rust byte vector is then free to drop.
+        // The media sample retains the buffer. It does not reference the source payload.
         let sample = unsafe {
             let buffer = MFCreateMemoryBuffer(bytes.len() as u32)?;
             let mut data = ptr::null_mut();
@@ -287,9 +317,38 @@ impl Decoder {
             }
             sample
         };
+        let ready_at = Instant::now();
+        self.timing.prepared.note(ready_at - start);
         self.next_sample_time += self.duration;
-        self.pending.push_back((sample, sample_time, start));
+        self.pending.push_back((
+            sample,
+            InputTiming {
+                sample_time,
+                captured_ns,
+                started_at: start,
+                ready_at,
+            },
+        ));
+        self.note_depth();
         self.feed()
+    }
+
+    pub fn is_asynchronous(&self) -> bool {
+        self.events.is_some()
+    }
+
+    pub fn take_diagnostics(&mut self) -> DecoderReport {
+        let report = self.timing.finish();
+        self.note_depth();
+        report
+    }
+
+    fn note_depth(&mut self) {
+        let pending = self.pending.len() as u32;
+        let inflight = self.submitted.len() as u32;
+        self.timing.pending_high_water = self.timing.pending_high_water.max(pending);
+        self.timing.inflight_high_water = self.timing.inflight_high_water.max(inflight);
+        self.timing.queue_high_water = self.timing.queue_high_water.max(pending + inflight);
     }
 
     fn feed(&mut self) -> Result<(), ReceiverError> {
@@ -303,26 +362,42 @@ impl Decoder {
     }
 
     fn feed_sample(&mut self) -> Result<bool, ReceiverError> {
-        let Some((sample, sample_time, start)) = self.pending.pop_front() else {
+        let Some((sample, timing)) = self.pending.pop_front() else {
             return Ok(false);
         };
+        if self.submitted.len() == MAX_TRACKED {
+            // Do not queue another reference picture behind a stalled decoder.
+            // The caller restarts the session at a fresh keyframe on this error.
+            return Err(ReceiverError::DecoderBackpressure);
+        }
+        let started_at = Instant::now();
+        self.timing.pending.note(started_at - timing.ready_at);
         // SAFETY: The MFT requested input and takes its own reference if needed.
         unsafe { self.transform.ProcessInput(self.input_id, &sample, 0)? };
-        if self.submitted.len() == MAX_TRACKED {
-            self.submitted.pop_front();
-        }
-        self.submitted.push_back((sample_time, start));
+        let submitted_at = Instant::now();
+        self.timing.input_call.note(submitted_at - started_at);
+        self.timing.submitted += 1;
+        self.submitted.push_back((timing, submitted_at));
+        self.note_depth();
         Ok(true)
     }
 
     pub fn poll(&mut self, mut output: impl FnMut(Frame)) -> Result<(), ReceiverError> {
         if self.events.is_none() {
             for _ in 0..MAX_EVENTS_PER_POLL {
+                // NEED_MORE_INPUT tells us calling ProcessOutput again without another
+                // successful ProcessInput cannot produce a picture.
+                if self.sync_needs_input {
+                    if !self.feed_sample()? {
+                        break;
+                    }
+                    self.sync_needs_input = false;
+                }
                 match self.next_frame()? {
                     Output::Frame(frame) => output(frame),
                     Output::FormatChanged => {}
-                    Output::NeedInput if self.feed_sample()? => {}
-                    Output::NeedInput => break,
+                    Output::NeedInput => self.sync_needs_input = true,
+                    Output::NoSample => break,
                 }
             }
             return Ok(());
@@ -373,6 +448,7 @@ impl Decoder {
             ..Default::default()
         }];
         let mut status = 0;
+        let started = Instant::now();
         // SAFETY: Output metadata is writable and initially empty. The transform allocates
         // the sample if one is produced. Move both owned COM references out on every path.
         let (result, sample) = unsafe {
@@ -381,6 +457,7 @@ impl Decoder {
             ManuallyDrop::drop(&mut data[0].pEvents);
             (result, sample)
         };
+        self.timing.output_call.note(started.elapsed());
         match result {
             Err(error) if error.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                 self.set_output_type()?;
@@ -392,7 +469,7 @@ impl Decoder {
             result => result?,
         }
         let Some(sample) = sample else {
-            return Ok(Output::NeedInput);
+            return Ok(Output::NoSample);
         };
         // SAFETY: DXGI supplies an owned resource pointer for the requested texture IID.
         // The sample stays alive while D3D reads the decoder's texture-array slice.
@@ -417,24 +494,52 @@ impl Decoder {
                 sample.GetSampleTime().ok(),
             )
         };
-        let decode_ns = time
-            .and_then(|time| {
-                let entry = self
-                    .submitted
-                    .iter()
-                    .position(|(submitted, _)| *submitted == time)?;
-                self.submitted
-                    .remove(entry)
-                    .map(|(_, start)| start.elapsed().as_nanos() as u64)
-            })
-            .unwrap_or(0);
+        let decoded_at = Instant::now();
+        let timing = time.and_then(|time| {
+            let entry = self
+                .submitted
+                .iter()
+                .position(|(input, _)| input.sample_time == time)?;
+            self.submitted.remove(entry)
+        });
+        let (captured_ns, decode_elapsed) = if let Some((input, submitted_at)) = timing {
+            self.timing.decoder.note(decoded_at - submitted_at);
+            (Some(input.captured_ns), Some(decoded_at - input.started_at))
+        } else {
+            self.timing.unmatched += 1;
+            // The driver delivered output without an identifiable timestamp. Retire
+            // one outstanding picture for the queue estimate, without reporting timing.
+            self.submitted.pop_front();
+            (None, None)
+        };
+        self.output_sequence = self.output_sequence.wrapping_add(1);
         Ok(Output::Frame(Frame {
             _sample: sample,
             texture,
             subresource,
             color_space: self.color_space,
-            decode_ns,
+            decode_elapsed,
+            captured_ns,
+            sequence: self.output_sequence,
+            decoded_at,
         }))
+    }
+}
+
+fn decoder_name(activation: &IMFActivate) -> Option<String> {
+    // SAFETY: Media Foundation writes at most the supplied buffer size, including its NUL.
+    unsafe {
+        let length = activation
+            .GetStringLength(&MFT_FRIENDLY_NAME_Attribute)
+            .ok()? as usize;
+        if !(1..=512).contains(&length) {
+            return None;
+        }
+        let mut buffer = vec![0; length + 1];
+        activation
+            .GetString(&MFT_FRIENDLY_NAME_Attribute, &mut buffer, None)
+            .ok()?;
+        Some(String::from_utf16_lossy(&buffer[..length]))
     }
 }
 

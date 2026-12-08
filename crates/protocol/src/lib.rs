@@ -5,6 +5,11 @@ use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+mod statistics;
+pub use statistics::{
+    HostStatistics, PathStatistics, Presentation, ReceiverStatistics, SessionStatistics,
+};
+
 pub const VERSION: u16 = 1;
 pub const MAX_CONTROL_BYTES: usize = 4096;
 
@@ -67,6 +72,12 @@ pub enum Control {
         mode: DisplayMode,
     },
     RequestKeyframe {},
+    HostStatistics {
+        statistics: HostStatistics,
+    },
+    ReceiverStatistics {
+        statistics: ReceiverStatistics,
+    },
     Stop {},
     Stopped {},
     Rejected {
@@ -145,17 +156,27 @@ pub async fn write_control(
     writer: &mut (impl AsyncWrite + Unpin),
     message: &Control,
 ) -> Result<(), ProtocolError> {
-    message.validate()?;
-    let bytes = serde_json::to_vec(&Outgoing {
-        version: VERSION,
-        message,
-    })?;
-    if bytes.len() > MAX_CONTROL_BYTES {
-        return Err(ProtocolError::Length(bytes.len()));
-    }
-    writer.write_u32(bytes.len() as u32).await?;
-    writer.write_all(&bytes).await?;
+    writer.write_all(&encode_control(message)?).await?;
     Ok(())
+}
+
+/// Encode one bounded control frame, including its length prefix.
+pub fn encode_control(message: &Control) -> Result<Vec<u8>, ProtocolError> {
+    message.validate()?;
+    let mut bytes = vec![0; 4];
+    serde_json::to_writer(
+        &mut bytes,
+        &Outgoing {
+            version: VERSION,
+            message,
+        },
+    )?;
+    let length = bytes.len() - 4;
+    if length > MAX_CONTROL_BYTES {
+        return Err(ProtocolError::Length(length));
+    }
+    bytes[..4].copy_from_slice(&(length as u32).to_be_bytes());
+    Ok(bytes)
 }
 
 #[cfg(test)]

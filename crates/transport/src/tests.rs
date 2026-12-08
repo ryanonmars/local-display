@@ -45,6 +45,40 @@ async fn exchanges_control_in_both_directions_and_reconnects() {
 }
 
 #[tokio::test]
+async fn negotiates_session_statistics_with_legacy_fallback_in_each_direction() {
+    let host = Identity::generate().unwrap();
+    let receiver = Identity::generate().unwrap();
+    let legacy = |local: &Identity, peer: &Identity| {
+        let certificate = peer.certificate_der();
+        PairedEndpoint::bind_protocol(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            local,
+            &TrustedPeer::verify(certificate, fingerprint(certificate)).unwrap(),
+            ALPN,
+        )
+        .unwrap()
+    };
+    for (server, client, negotiated) in [
+        (endpoint(&host, &receiver), endpoint(&receiver, &host), true),
+        (legacy(&host, &receiver), endpoint(&receiver, &host), false),
+        (endpoint(&host, &receiver), legacy(&receiver, &host), false),
+    ] {
+        let (server_conn, client_conn) = tokio::join!(
+            server.accept(),
+            client.connect(server.local_addr().unwrap())
+        );
+        assert_eq!(
+            server_conn.unwrap().supports_session_statistics(),
+            negotiated
+        );
+        assert_eq!(
+            client_conn.unwrap().supports_session_statistics(),
+            negotiated
+        );
+    }
+}
+
+#[tokio::test]
 async fn rejects_unpaired_client_and_wrong_server() {
     let host = Identity::generate().unwrap();
     let paired = Identity::generate().unwrap();

@@ -1,16 +1,22 @@
+use super::statistics::{
+    CONTROL_TIMEOUT, ControlOutput, ProcessUsage, REPORT_INTERVAL, average_us, milli_rate,
+    path_sample,
+};
 use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
     stream::{Capture, CaptureConfig, main_display_id},
     virtual_display::{VirtualDisplay, VirtualDisplayError},
 };
 use display_protocol::{
-    Codec, Control, DisplayMode, RejectReason, SessionKind, read_control, write_control,
+    Codec, Control, DisplayMode, HostStatistics, ReceiverStatistics, RejectReason, SessionKind,
+    SessionStatistics, read_control, write_control,
 };
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,
     video::{VideoFrame, write_frame},
 };
 use std::{
+    cell::Cell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,9 +30,9 @@ use tokio::{
 };
 
 const CAPTURE_POLL: Duration = Duration::from_millis(100);
-const CONTROL_TIMEOUT: Duration = Duration::from_secs(3);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(2);
+const INVITATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn serve(
     endpoint: PairedEndpoint,
@@ -39,16 +45,41 @@ pub async fn serve(
 
 pub async fn serve_with_progress(
     endpoint: PairedEndpoint,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
 ) -> SessionResult {
+    serve_allowed(endpoint, stop, allowed, local, progress, None).await
+}
+
+pub async fn serve_with_mode(
+    endpoint: PairedEndpoint,
+    stop: watch::Receiver<bool>,
+    allowed: SessionKind,
+    mode: DisplayMode,
+    progress: &watch::Sender<HostProgress>,
+) -> SessionResult {
+    serve_allowed(endpoint, stop, allowed, false, Some(progress), Some(mode)).await
+}
+
+async fn serve_allowed(
+    endpoint: PairedEndpoint,
+    mut stop: watch::Receiver<bool>,
+    allowed: SessionKind,
+    local: bool,
+    progress: Option<&watch::Sender<HostProgress>>,
+    expected_mode: Option<DisplayMode>,
+) -> SessionResult {
     tracing::info!(address = %endpoint.local_addr()?, "host is ready for its paired receiver");
+    let mut deadline = tokio::time::Instant::now() + INVITATION_TIMEOUT;
     loop {
         let connection = tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop) => return Ok(()),
+            _ = tokio::time::sleep_until(deadline), if expected_mode.is_some() => {
+                return Err("The receiver did not open a display connection in time.".into());
+            }
             incoming = endpoint.accept() => match incoming {
                 Ok(connection) => connection,
                 Err(TransportError::Timeout(_)) => continue,
@@ -59,8 +90,21 @@ pub async fn serve_with_progress(
                 }
             },
         };
-        let result = serve_session(&connection, &mut stop, allowed, local, progress).await;
+        let result = serve_session(
+            &connection,
+            &mut stop,
+            allowed,
+            local,
+            progress,
+            expected_mode,
+        )
+        .await;
         connection.close();
+        if let Ok(true) = result
+            && expected_mode.is_some()
+        {
+            return Ok(());
+        }
         if let Some(progress) = progress
             && !*stop.borrow()
             && matches!(
@@ -69,6 +113,7 @@ pub async fn serve_with_progress(
             )
         {
             progress.send_replace(HostProgress::Interrupted);
+            deadline = tokio::time::Instant::now() + INVITATION_TIMEOUT;
         }
         if let Err(error) = result {
             if error.downcast_ref::<VirtualDisplayError>()
@@ -87,13 +132,14 @@ async fn serve_session(
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
-) -> SessionResult {
+    expected_mode: Option<DisplayMode>,
+) -> SessionResult<bool> {
     let (mut control_out, mut control_in) = tokio::select! {
-        _ = wait_for_stop(stop) => return Ok(()),
+        _ = wait_for_stop(stop) => return Ok(false),
         result = connection.accept_control() => result?,
     };
     let request = tokio::select! {
-        _ = wait_for_stop(stop) => return Ok(()),
+        _ = wait_for_stop(stop) => return Ok(false),
         result = timeout(CONTROL_TIMEOUT, read_control(&mut control_in)) => result??,
     };
     let Control::Start {
@@ -102,16 +148,18 @@ async fn serve_session(
         codec: Codec::H264,
     } = request
     else {
-        return finish_control(
+        finish_control(
             &mut control_out,
             &Control::Rejected {
                 reason: RejectReason::Unsupported,
             },
         )
-        .await;
+        .await?;
+        return Ok(false);
     };
-    if let Err(reason) = check_start(kind, mode, allowed, local) {
-        return finish_control(&mut control_out, &Control::Rejected { reason }).await;
+    if let Err(reason) = check_start(kind, mode, allowed, local, expected_mode) {
+        finish_control(&mut control_out, &Control::Rejected { reason }).await?;
+        return Ok(false);
     }
     if let Some(progress) = progress {
         progress.send_replace(HostProgress::Starting);
@@ -120,6 +168,7 @@ async fn serve_session(
     // Keep the media stream open through native cleanup, so a graceful stop is
     // visible on the control stream before the receiver sees the media end.
     let mut media = None;
+    let mut control_output = ControlOutput::default();
     let media_result = async {
         let result = tokio::select! {
             _ = wait_for_stop(stop) => return Ok(false),
@@ -148,9 +197,16 @@ async fn serve_session(
         .await??;
         let video = media.insert(connection.open_video().await?);
         if let Some(progress) = progress {
-            progress.send_replace(HostProgress::Active { kind, mode, display_id });
+            progress.send_replace(HostProgress::Active {
+                kind,
+                mode,
+                display_id,
+                statistics: Arc::new(SessionStatistics::default()),
+            });
         }
+        let negotiated = connection.supports_session_statistics();
         let keyframe = capture.keyframe.clone();
+        let latest_receiver = Cell::new(None::<ReceiverStatistics>);
         let controls = async {
             loop {
                 match read_control(&mut control_in).await? {
@@ -158,15 +214,94 @@ async fn serve_session(
                         return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
                     }
                     Control::RequestKeyframe {} => keyframe.store(true, Ordering::Release),
+                    Control::ReceiverStatistics { statistics } if negotiated => {
+                        latest_receiver.set(Some(statistics))
+                    }
                     _ => return Err("unexpected control message in running session".into()),
                 }
+                tokio::task::yield_now().await;
             }
         };
+        let sent = Cell::new(CompletedWrites::default());
+        let reports = &capture.reports;
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
+                let start = Instant::now();
                 timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
+                let elapsed = start.elapsed();
+                sent.set(sent.get().record(frame.bytes.len(), elapsed));
+                tracing::trace!(
+                    frame_id = frame.captured_ns,
+                    media_bytes = frame.bytes.len(),
+                    quic_write_us = elapsed.as_micros() as u64,
+                    "host wrote media frame"
+                );
             }
             Err::<(), Box<dyn std::error::Error + Send + Sync>>("capture stopped".into())
+        };
+        let statistics = async {
+            let started = Instant::now();
+            let mut last_sample = started;
+            let mut previous_path = connection.path_metrics();
+            let mut process = ProcessUsage::begin();
+            let mut tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + REPORT_INTERVAL,
+                REPORT_INTERVAL,
+            );
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let now = Instant::now();
+                let elapsed = now.duration_since(last_sample).as_secs_f64();
+                last_sample = now;
+                let current_path = connection.path_metrics();
+                let path = path_sample(current_path, previous_path);
+                previous_path = current_path;
+                let sent = sent.take();
+                let mut host = *reports.borrow();
+                host.elapsed_secs = now.duration_since(started).as_secs();
+                host.transmitted_millifps = milli_rate(sent.frames, elapsed);
+                host.send_write_us = average_us(sent.write_ns, sent.frames);
+                host.video_bps = (sent.bytes as f64 * 8.0 / elapsed) as u64;
+                host.path = path;
+                host.hardware_encoder = Some(true);
+                (host.cpu_one_core_millipercent, host.resident_bytes) = process.sample(elapsed);
+                tracing::info!(
+                    transmitted_fps = f64::from(host.transmitted_millifps) / 1e3,
+                    quic_write_us = host.send_write_us,
+                    video_mbps = host.video_bps as f64 / 1e6,
+                    cpu_one_core_millipercent = host.cpu_one_core_millipercent,
+                    resident_bytes = host.resident_bytes,
+                    rtt_ms = f64::from(path.rtt_us) / 1e3,
+                    interval_rtt_delta_ms = f64::from(path.rtt_sample_delta_us) / 1e3,
+                    path_sent_packets = path.sent_packets,
+                    path_lost_packets = path.lost_packets,
+                    congestion_window_bytes = path.congestion_window_bytes,
+                    "host network"
+                );
+                if let Some(progress) = progress {
+                    let statistics = SessionStatistics {
+                        host: Some(host),
+                        receiver: latest_receiver.get(),
+                    };
+                    progress.send_replace(HostProgress::Active {
+                        kind,
+                        mode,
+                        display_id,
+                        statistics: Arc::new(statistics),
+                    });
+                }
+                if negotiated
+                    && let Err(error) = control_output
+                        .send(
+                            &mut control_out,
+                            &Control::HostStatistics { statistics: host },
+                        )
+                        .await
+                {
+                    break Err(error);
+                }
+            }
         };
         let graceful = tokio::select! {
             biased;
@@ -174,37 +309,34 @@ async fn serve_session(
             result = controls => { result?; true },
             _ = connection.closed() => false,
             result = transmission => { result?; false },
-            _ = report_network(connection) => unreachable!("network reporting runs until cancellation"),
+            result = statistics => { result?; false },
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(graceful)
     }
     .await;
     capture.shutdown().await?;
-    if media_result? {
+    let graceful = media_result?;
+    if graceful {
+        control_output.flush(&mut control_out).await?;
         finish_control(&mut control_out, &Control::Stopped {}).await?;
     }
-    Ok(())
+    Ok(graceful)
 }
 
-async fn report_network(connection: &PeerConnection) {
-    let mut reports = tokio::time::interval_at(
-        tokio::time::Instant::now() + Duration::from_secs(5),
-        Duration::from_secs(5),
-    );
-    reports.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut previous = connection.path_metrics();
-    loop {
-        reports.tick().await;
-        let path = connection.path_metrics();
-        tracing::info!(
-            rtt_ms = path.rtt.as_secs_f64() * 1e3,
-            interval_rtt_delta_ms = path.rtt.abs_diff(previous.rtt).as_secs_f64() * 1e3,
-            path_sent_packets = path.sent_packets.saturating_sub(previous.sent_packets),
-            path_lost_packets = path.lost_packets.saturating_sub(previous.lost_packets),
-            congestion_window_bytes = path.congestion_window,
-            "host network"
-        );
-        previous = path;
+#[derive(Clone, Copy, Default)]
+struct CompletedWrites {
+    frames: u64,
+    bytes: u64,
+    write_ns: u64,
+}
+
+impl CompletedWrites {
+    fn record(self, bytes: usize, elapsed: Duration) -> Self {
+        Self {
+            frames: self.frames + 1,
+            bytes: self.bytes + bytes as u64,
+            write_ns: self.write_ns + elapsed.as_nanos() as u64,
+        }
     }
 }
 
@@ -220,9 +352,13 @@ fn check_start(
     mode: DisplayMode,
     allowed: SessionKind,
     local: bool,
+    expected_mode: Option<DisplayMode>,
 ) -> Result<(), RejectReason> {
     use display_platform_macos::stream::capture_access_available;
-    if kind != allowed || !matches!(mode.refresh_millihertz, 30_000 | 60_000) {
+    if kind != allowed
+        || expected_mode.is_some_and(|expected| expected != mode)
+        || !matches!(mode.refresh_millihertz, 30_000 | 60_000)
+    {
         return Err(RejectReason::Unsupported);
     }
     if !capture_access_available() {
@@ -237,6 +373,7 @@ fn check_start(
 
 struct CaptureWorker {
     frames: mpsc::Receiver<VideoFrame>,
+    reports: watch::Receiver<HostStatistics>,
     stop: Arc<AtomicBool>,
     keyframe: Arc<AtomicBool>,
     thread: Option<JoinHandle<Result<(), VirtualDisplayError>>>,
@@ -247,6 +384,7 @@ type Startup = oneshot::Receiver<Result<u32, String>>;
 impl CaptureWorker {
     fn new(kind: SessionKind, mode: DisplayMode, local: bool) -> SessionResult<(Self, Startup)> {
         let (frames_tx, frames) = mpsc::channel(1);
+        let (reports_tx, reports) = watch::channel(HostStatistics::default());
         let (ready_tx, ready) = oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let keyframe = Arc::new(AtomicBool::new(false));
@@ -292,7 +430,13 @@ impl CaptureWorker {
                     }
                 };
                 if ready_tx.send(Ok(display_id)).is_ok() {
-                    send_frames(&capture, &frames_tx, &task_stop, &task_keyframe);
+                    send_frames(
+                        &capture,
+                        &frames_tx,
+                        &reports_tx,
+                        &task_stop,
+                        &task_keyframe,
+                    );
                 }
                 drop(capture);
                 close_display(display)?;
@@ -302,6 +446,7 @@ impl CaptureWorker {
         Ok((
             Self {
                 frames,
+                reports,
                 stop,
                 keyframe,
                 thread: Some(thread),
@@ -344,6 +489,7 @@ fn close_display(display: Option<VirtualDisplay>) -> Result<(), VirtualDisplayEr
 fn send_frames(
     capture: &Capture,
     output: &mpsc::Sender<VideoFrame>,
+    reports: &watch::Sender<HostStatistics>,
     stop: &AtomicBool,
     keyframe: &AtomicBool,
 ) {
@@ -351,12 +497,35 @@ fn send_frames(
     let mut send_drops = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
+    let mut delivery_ns = 0u64;
+    let mut delivery_samples = 0u64;
+    let mut encode_ns = 0u64;
+    let mut encode_samples = 0u64;
     while !stop.load(Ordering::Acquire) {
         if keyframe.swap(false, Ordering::AcqRel) {
             capture.request_keyframe();
         }
         match capture.next_frame(CAPTURE_POLL) {
-            Ok(Some(frame)) if !wait_for_idr || frame.keyframe => {
+            Ok(Some(frame)) => {
+                if frame.capture_delay_ns != 0 {
+                    delivery_ns += frame.capture_delay_ns;
+                    delivery_samples += 1;
+                }
+                if frame.encode_ns != 0 {
+                    encode_ns += frame.encode_ns;
+                    encode_samples += 1;
+                }
+                tracing::trace!(
+                    frame_id = frame.captured_ns,
+                    sc_delivery_us = frame.capture_delay_ns / 1000,
+                    encode_us = frame.encode_ns / 1000,
+                    keyframe = frame.keyframe,
+                    "host pulled encoded frame"
+                );
+                if wait_for_idr && !frame.keyframe {
+                    send_drops += 1;
+                    continue;
+                }
                 let frame = VideoFrame {
                     keyframe: frame.keyframe,
                     captured_ns: frame.captured_ns,
@@ -374,7 +543,6 @@ fn send_frames(
                     Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
-            Ok(Some(_)) => send_drops += 1,
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "native capture failed");
@@ -382,21 +550,54 @@ fn send_frames(
             }
         }
         let elapsed = last_report.elapsed().as_secs_f64();
-        if elapsed >= 5.0 {
+        if elapsed >= REPORT_INTERVAL.as_secs_f64() {
             let metrics = capture.metrics();
+            let capture_fps =
+                milli_rate(metrics.captured.saturating_sub(previous.captured), elapsed);
+            let encoder_input_fps = milli_rate(
+                metrics.submitted.saturating_sub(previous.submitted),
+                elapsed,
+            );
+            let encoder_output_fps =
+                milli_rate(metrics.encoded.saturating_sub(previous.encoded), elapsed);
+            let capture_delivery_us = average_us(delivery_ns, delivery_samples);
+            let encode_us = average_us(encode_ns, encode_samples);
+            let send_queue_depth = (output.max_capacity() - output.capacity()) as u32;
+            reports.send_replace(HostStatistics {
+                capture_millifps: Some(capture_fps),
+                encoder_input_millifps: Some(encoder_input_fps),
+                encoder_output_millifps: Some(encoder_output_fps),
+                capture_delivery_us,
+                encode_us,
+                encoder_queue_depth: Some(metrics.encoder_pending as u32),
+                transport_queue_depth: Some(send_queue_depth),
+                capture_dropped: Some(metrics.capture_dropped),
+                encoder_dropped: Some(metrics.encoder_dropped),
+                encoded_queue_dropped: Some(metrics.queue_dropped),
+                transport_dropped: Some(send_drops),
+                ..HostStatistics::default()
+            });
             tracing::info!(
-                capture_fps = (metrics.captured - previous.captured) as f64 / elapsed,
-                encode_fps = (metrics.encoded - previous.encoded) as f64 / elapsed,
+                capture_fps = f64::from(capture_fps) / 1e3,
+                encoder_input_fps = f64::from(encoder_input_fps) / 1e3,
+                encode_fps = f64::from(encoder_output_fps) / 1e3,
+                capture_delivery_us,
+                encode_us,
                 capture_dropped = metrics.capture_dropped,
                 encoder_dropped = metrics.encoder_dropped,
+                encoder_queue_depth = metrics.encoder_pending,
                 native_queue_dropped = metrics.queue_dropped,
                 native_queue_depth = metrics.queue_depth,
-                send_queue_depth = output.max_capacity() - output.capacity(),
+                send_queue_depth,
                 send_drops,
                 "host performance"
             );
             previous = metrics;
             last_report = Instant::now();
+            delivery_ns = 0;
+            delivery_samples = 0;
+            encode_ns = 0;
+            encode_samples = 0;
         }
     }
 }

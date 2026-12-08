@@ -4,6 +4,9 @@ use std::time::Duration;
 
 impl Desktop {
     pub(in crate::desktop) fn session_busy(&self, cx: &Context<Self>) -> bool {
+        if self.incoming.is_some() {
+            return true;
+        }
         if let Some(preview) = &self.preview {
             return preview.session.is_some_and(design_preview::Session::busy);
         }
@@ -18,7 +21,11 @@ impl Desktop {
             .is_some_and(|receiver| receiver.read(cx).busy())
     }
 
-    pub(super) fn peer_session(&self, pin: Pin, cx: &Context<Self>) -> Option<PeerSession> {
+    pub(in crate::desktop) fn peer_session(
+        &self,
+        pin: Pin,
+        cx: &Context<Self>,
+    ) -> Option<PeerSession> {
         if let Some(preview) = &self.preview {
             if self.destination != Some(pin) {
                 return None;
@@ -33,7 +40,8 @@ impl Desktop {
                         SessionKind::Mirror
                     },
                     mode: self.mode,
-                    stats: Some("59 fps · 9.2 Mb/s · 5 ms network RTT".into()),
+                    statistics: None,
+                    local_is_host: true,
                 }),
                 Interrupted => Some(PeerSession::Interrupted),
                 Disconnecting => Some(PeerSession::Disconnecting),
@@ -56,6 +64,7 @@ impl Desktop {
 
     fn stop_peer(&mut self, pin: Pin, cx: &mut Context<Self>) {
         self.show_statistics = false;
+        self.show_stat_details = false;
         if let Some(preview) = &mut self.preview {
             preview.playback = preview.playback.wrapping_add(1);
             preview.session = Some(design_preview::Session::Disconnecting);
@@ -107,28 +116,33 @@ impl Desktop {
     }
 
     pub(super) fn open_connection(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        if self.session_busy(cx) || !self.available.get(&pin).is_some_and(relevant) {
+        if self.session_busy(cx) || !self.can_share_with(pin) {
             return;
         }
         self.dismiss_peer_error(pin, cx);
         self.kind = self.config.default_kind;
         self.mode = self.config.default_mode;
-        self.receive_session = cfg!(windows)
-            || self
-                .available
-                .get(&pin)
-                .is_some_and(|device| !device.can_receive && device.can_host);
+        self.receive_session = false;
         self.dialog = Some(Dialog::Connect(pin));
         cx.notify();
     }
 
-    fn display_card_art(
+    fn can_share_with(&self, pin: Pin) -> bool {
+        (cfg!(target_os = "macos") || self.preview.is_some())
+            && self
+                .available
+                .get(&pin)
+                .is_some_and(|device| device.can_receive)
+    }
+
+    pub(super) fn display_card_art(
         &self,
         pin: Pin,
         device: &crate::desktop::PairedDevice,
         p: Palette,
         phase: motion::Phase,
         motion_enabled: bool,
+        direction: Option<bool>,
     ) -> Div {
         let platform = known_platform(device).or_else(|| self.available.get(&pin).map(|a| a.os));
         let computer = match platform {
@@ -164,12 +178,20 @@ impl Desktop {
                     .justify_between()
                     .child(computer_label(
                         self.config.device_name(),
-                        "This computer",
+                        match direction {
+                            Some(true) => "Host · This computer",
+                            Some(false) => "Display · This computer",
+                            None => "This computer",
+                        },
                         p,
                     ))
                     .child(computer_label(
                         &device.name,
-                        platform.map_or("Trusted display", OperatingSystem::label),
+                        match direction {
+                            Some(true) => "Display",
+                            Some(false) => "Host",
+                            None => platform.map_or("Trusted device", OperatingSystem::label),
+                        },
                         p,
                     )),
             )
@@ -186,19 +208,29 @@ impl Desktop {
             return div();
         };
         display_card(p)
-            .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false))
+            .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false, None))
             .child(
                 card_footer(p)
                     .child(
                         div()
                             .flex_1()
                             .child(status("Available", p.muted))
-                            .child(detail("Local network", p)),
+                            .child(detail(
+                                if self.can_share_with(pin) {
+                                    "Use as a display · Local network"
+                                } else {
+                                    "Can share its desktop · Local network"
+                                },
+                                p,
+                            )),
                     )
-                    .when(!busy, |footer| {
+                    .when(!busy && self.can_share_with(pin), |footer| {
                         footer.child(button(
                             device_id("connect", pin),
-                            "Connect…",
+                            match self.config.default_kind {
+                                SessionKind::Extend => "Extend my desktop…",
+                                SessionKind::Mirror => "Mirror my desktop…",
+                            },
                             p,
                             Button::Primary,
                             cx,
@@ -225,9 +257,9 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             Waiting => (
                 "Waiting for receiver",
-                "Select this Mac in Displays on the receiving computer.".into(),
+                "The other computer will open a display window when it accepts.".into(),
                 p.accent,
-                Phase::Idle,
+                Phase::Connecting,
             ),
             Connecting => (
                 "Connecting",
@@ -239,10 +271,20 @@ impl Desktop {
                 p.accent,
                 Phase::Connecting,
             ),
-            Connected { kind, mode, .. } => (
+            Connected {
+                kind,
+                mode,
+                local_is_host,
+                ..
+            } => (
                 "Connected",
                 format!(
-                    "{} · {} × {} · {}\u{a0}Hz",
+                    "{} · {} · {} × {} · {}\u{a0}Hz",
+                    if *local_is_host {
+                        "Hosting"
+                    } else {
+                        "Receiving"
+                    },
                     if *kind == SessionKind::Extend {
                         "Extended display"
                     } else {
@@ -281,16 +323,19 @@ impl Desktop {
                     cx,
                     move |view, _, cx| view.dismiss_peer_error(pin, cx),
                 ))
-                .when(self.available.get(&pin).is_some_and(relevant), |actions| {
-                    actions.child(button(
-                        "retry-peer",
-                        "Retry…",
-                        p,
-                        Button::Secondary,
-                        cx,
-                        move |view, _, cx| view.open_connection(pin, cx),
-                    ))
-                }),
+                .when(
+                    !self.receive_session && self.can_share_with(pin),
+                    |actions| {
+                        actions.child(button(
+                            "retry-peer",
+                            "Retry…",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            move |view, _, cx| view.open_connection(pin, cx),
+                        ))
+                    },
+                ),
             _ => actions.child(button(
                 "stop-peer",
                 if matches!(session, Connected { .. }) {
@@ -305,7 +350,14 @@ impl Desktop {
             )),
         };
         display_card(p)
-            .child(self.display_card_art(pin, device, p, phase, motion_enabled))
+            .child(self.display_card_art(
+                pin,
+                device,
+                p,
+                phase,
+                motion_enabled,
+                Some(!self.receive_session),
+            ))
             .child(
                 card_footer(p)
                     .child(
@@ -323,22 +375,25 @@ impl Desktop {
                                     }),
                             )
                             .child(detail(copy, p))
-                            .when(matches!(session, Connected { .. }), |summary| {
-                                summary.child(
-                                    div().flex().child(on_activate(
-                                        control("arrange-connected-displays", p, Button::Quiet)
-                                            .min_h(px(27.))
-                                            .px_0()
-                                            .mt_1()
-                                            .child(icon("arrangement", p.accent, 15.))
-                                            .child("Arrange Displays"),
-                                        cx,
-                                        |view, window, cx| {
-                                            view.navigate(Page::Arrangement, window, cx)
-                                        },
-                                    )),
-                                )
-                            }),
+                            .when(
+                                !self.receive_session && matches!(session, Connected { .. }),
+                                |summary| {
+                                    summary.child(
+                                        div().flex().child(on_activate(
+                                            control("arrange-connected-displays", p, Button::Quiet)
+                                                .min_h(px(27.))
+                                                .px_0()
+                                                .mt_1()
+                                                .child(icon("arrangement", p.accent, 15.))
+                                                .child("Arrange Displays"),
+                                            cx,
+                                            |view, window, cx| {
+                                                view.navigate(Page::Arrangement, window, cx)
+                                            },
+                                        )),
+                                    )
+                                },
+                            ),
                     )
                     .when(matches!(session, Connected { .. }), |row| {
                         row.child(
@@ -363,28 +418,73 @@ impl Desktop {
                     .child(actions),
             )
             .when_some(
-                if self.show_statistics {
-                    match session {
-                        Connected { stats, .. } => Some(stats),
-                        _ => None,
-                    }
-                } else {
-                    None
+                match session {
+                    Connected { statistics, .. } if self.show_statistics => Some(statistics),
+                    _ => None,
                 },
-                |row, stats| {
-                    let copy = stats.unwrap_or_else(|| {
-                        "Statistics are available from the receiver when samples arrive.".into()
-                    });
+                |row, statistics| {
+                    let statistics = statistics.as_deref().copied().unwrap_or_default();
+                    let summary = if self.preview.is_some() {
+                        "59 FPS DXGI present · 9.2 Mbps · 5 ms RTT · Simulated".into()
+                    } else {
+                        statistics
+                            .summary()
+                            .unwrap_or_else(|| "Waiting for session measurements…".into())
+                    };
+                    let panel = div()
+                        .mx_3()
+                        .py_2()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .child(heading(summary))
+                        .when(
+                            statistics.host.is_some() || statistics.receiver.is_some(),
+                            |panel| {
+                                panel
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .gap_2()
+                                            .child(button(
+                                                "show-session-details",
+                                                if self.show_stat_details {
+                                                    "Hide details"
+                                                } else {
+                                                    "Details"
+                                                },
+                                                p,
+                                                Button::Quiet,
+                                                cx,
+                                                |view, _, cx| {
+                                                    view.show_stat_details =
+                                                        !view.show_stat_details;
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(button(
+                                                "copy-session-statistics",
+                                                "Copy report",
+                                                p,
+                                                Button::Quiet,
+                                                cx,
+                                                |view, _, cx| view.copy_report(cx),
+                                            )),
+                                    )
+                                    .when(self.show_stat_details, |panel| {
+                                        panel.children(
+                                            crate::desktop::statistics::metric_groups(statistics)
+                                                .into_iter()
+                                                .map(|(name, rows)| {
+                                                    div().mt_2().child(heading(name)).children(
+                                                        rows.into_iter().map(|row| detail(row, p)),
+                                                    )
+                                                }),
+                                        )
+                                    })
+                            },
+                        );
                     row.child(motion::reveal(
-                        div()
-                            .mx_3()
-                            .py_2()
-                            .border_t_1()
-                            .border_color(p.border)
-                            .when(self.preview.is_some(), |panel| {
-                                panel.child(heading("Simulated statistics"))
-                            })
-                            .child(detail(copy, p)),
+                        panel,
                         "peer-stats",
                         motion_enabled,
                         motion::EXPAND,

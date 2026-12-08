@@ -5,6 +5,8 @@
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod local_diagnostics;
 
 #[cfg(target_os = "macos")]
 mod preview;
@@ -19,7 +21,7 @@ fn main() -> std::process::ExitCode {
     #[cfg(all(windows, not(debug_assertions)))]
     let startup = windows_startup::Startup::init(&args);
     #[cfg(not(all(windows, not(debug_assertions))))]
-    desktop::init_tracing();
+    desktop::init_tracing(args.is_empty());
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

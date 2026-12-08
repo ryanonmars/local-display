@@ -36,6 +36,8 @@ pub struct Config {
     pub default_kind: SessionKind,
     #[serde(default = "default_mode")]
     pub default_mode: DisplayMode,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_accept_trusted_displays: bool,
 }
 
 fn default_kind() -> SessionKind {
@@ -76,6 +78,7 @@ impl Config {
             appearance: Appearance::System,
             default_kind: default_kind(),
             default_mode: default_mode(),
+            auto_accept_trusted_displays: false,
         };
         config.validate()?;
         Ok(config)
@@ -200,6 +203,7 @@ mod tests {
         assert_eq!(config.default_mode.width, 1280);
         assert_eq!(config.default_mode.height, 720);
         assert_eq!(config.default_mode.refresh_millihertz, 60_000);
+        assert!(!config.auto_accept_trusted_displays);
     }
 
     #[test]
@@ -209,6 +213,7 @@ mod tests {
         let mut config = Config::new("Work Mac").unwrap();
         config.appearance = Appearance::Dark;
         config.default_kind = display_protocol::SessionKind::Mirror;
+        config.auto_accept_trusted_displays = true;
         config.default_mode = display_protocol::DisplayMode {
             width: 2560,
             height: 1440,
@@ -226,6 +231,7 @@ mod tests {
         assert_eq!(restored.device_name(), "Studio Mac");
         assert_eq!(restored.appearance, Appearance::Dark);
         assert_eq!(restored.default_kind, display_protocol::SessionKind::Mirror);
+        assert!(restored.auto_accept_trusted_displays);
         assert_eq!(restored.default_mode.width, 2560);
         assert_eq!(restored.default_mode.height, 1440);
         assert_eq!(restored.default_mode.refresh_millihertz, 30_000);

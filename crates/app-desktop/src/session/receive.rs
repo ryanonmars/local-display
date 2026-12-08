@@ -6,15 +6,21 @@ pub(super) mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
+use super::statistics::{ControlOutput, REPORT_INTERVAL, average_us, milli_rate, path_sample};
 use super::{ReceiverProgress, Request, SessionResult, wait_for_stop};
-use display_protocol::{Codec, Control, DisplayMode, RejectReason, read_control, write_control};
+use display_protocol::{
+    Codec, Control, DisplayMode, HostStatistics, PathStatistics, Presentation, ReceiverStatistics,
+    RejectReason, SessionStatistics, read_control, write_control,
+};
 use display_transport::{
     PairedEndpoint, PeerConnection,
     video::{VideoFrame, read_frame},
 };
 use std::{
+    cell::Cell,
     future::pending,
     net::SocketAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -26,14 +32,22 @@ use tokio::{
 struct Activity {
     decoded: u32,
     decode_ns: u64,
+    decode_samples: u32,
 }
 
 struct SinkReport {
     frames: u64,
+    observed_dxgi_updates: Option<u64>,
     dropped: u64,
     decode_to_scene_ms: Option<f64>,
     render_ms: Option<f64>,
     loopback_capture_to_scene_ms: Option<f64>,
+    decoder_input: Option<u64>,
+    decoder_queue_high_water: Option<u32>,
+    presentation: Presentation,
+    hardware_decoder: Option<bool>,
+    cpu_one_core_millipercent: Option<u32>,
+    resident_bytes: Option<u64>,
 }
 
 trait Sink: Sized {
@@ -157,13 +171,14 @@ async fn receive_session<S: Sink>(
         Control::Rejected { reason } => return Ok(End::Rejected(reason)),
         _ => return Err("host returned an unexpected start response".into()),
     };
+    let negotiated = connection.supports_session_statistics();
 
     // Accepting the media stream can wait for its first frame on the wire.
     let mut video = tokio::select! {
         biased;
         _ = wait_for_stop(stop) => {
             status(ReceiverProgress::Disconnecting);
-            return stop_session(&mut control_out, &mut control_in).await;
+            return stop_session(&mut control_out, read_running_control(&mut control_in, negotiated, &Cell::new(None))).await;
         }
         result = connection.accept_video() => result?,
     };
@@ -172,14 +187,18 @@ async fn receive_session<S: Sink>(
         Ok(sink) => sink,
         Err(error) => {
             drop(video);
-            let _ = stop_session(&mut control_out, &mut control_in).await;
+            let _ = stop_session(
+                &mut control_out,
+                read_running_control(&mut control_in, negotiated, &Cell::new(None)),
+            )
+            .await;
             return Ok(End::SetupFailed(error));
         }
     };
     status(ReceiverProgress::Connected(mode));
     let mut started = false;
     let mut metrics = ReceiveMetrics::new(connection);
-    let mut tick = tokio::time::interval(Duration::from_secs(5));
+    let mut tick = tokio::time::interval(REPORT_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tick.tick().await;
     let mut events = S::EVENT_INTERVAL.map(|duration| {
@@ -188,9 +207,30 @@ async fn receive_session<S: Sink>(
         interval
     });
 
+    let started_at = Instant::now();
+    let latest_host = Cell::new(None);
+    let control = read_running_control(&mut control_in, negotiated, &latest_host);
+    tokio::pin!(control);
+    let mut control_output = ControlOutput::default();
     let stopped_by_peer = {
-        let control = read_control(&mut control_in);
-        tokio::pin!(control);
+        let (sample, mut outgoing) = watch::channel(None);
+        let reports = async {
+            loop {
+                outgoing.changed().await?;
+                let statistics = *outgoing.borrow_and_update();
+                if let Some(statistics) = statistics
+                    && let Err(error) = control_output
+                        .send(
+                            &mut control_out,
+                            &Control::ReceiverStatistics { statistics },
+                        )
+                        .await
+                {
+                    break Err(error);
+                }
+            }
+        };
+        tokio::pin!(reports);
         'media: loop {
             let reading = read_frame(&mut video);
             tokio::pin!(reading);
@@ -199,22 +239,23 @@ async fn receive_session<S: Sink>(
                     biased;
                     _ = wait_for_stop(stop) => break 'media false,
                     result = &mut control => {
-                        if result? == (Control::Stopped {}) {
-                            break 'media true;
-                        }
-                        return Err("unexpected control message in running session".into());
+                        result?;
+                        break 'media true;
                     }
+                    result = &mut reports, if negotiated => { result?; break 'media false; }
                     _ = tick.tick() => {
                         let report = metrics.report(connection);
                         let present = sink.report(&report);
                         report.log(&present);
                         if started {
+                            let receiver = report.statistics(&present, started_at.elapsed());
                             status(ReceiverProgress::Statistics {
                                 mode,
-                                frame_fps: present.frames as f64 / report.elapsed,
-                                bitrate_mbps: report.bitrate_mbps,
-                                rtt_ms: report.path.rtt.as_secs_f64() * 1e3,
+                                statistics: Arc::new(SessionStatistics { host: latest_host.get(), receiver: Some(receiver) }),
                             });
+                            if negotiated {
+                                sample.send_replace(Some(receiver));
+                            }
                         }
                     }
                     _ = async {
@@ -232,15 +273,23 @@ async fn receive_session<S: Sink>(
                     result = &mut reading => break result?,
                 }
             };
+            metrics.frames += 1;
             metrics.bytes += frame.bytes.len() as u64;
             if !started && !frame.keyframe {
                 continue;
             }
             started = true;
-            metrics.frames += 1;
-            metrics.capture_delay_ns += frame.capture_delay_ns.min(10_000_000_000);
-            metrics.encode_ns += frame.encode_ns.min(10_000_000_000);
-            metrics.note_activity(sink.decode(frame)?);
+            metrics.note_host_frame(&frame);
+            let frame_id = frame.captured_ns;
+            let handling = Instant::now();
+            let activity = sink.decode(frame)?;
+            tracing::trace!(
+                frame_id,
+                decode_handling_us = handling.elapsed().as_micros() as u64,
+                decoded_outputs = activity.decoded,
+                "receiver handled media frame"
+            );
+            metrics.note_activity(activity);
         }
     };
     drop(sink);
@@ -248,20 +297,38 @@ async fn receive_session<S: Sink>(
         Ok(End::Stopped)
     } else {
         status(ReceiverProgress::Disconnecting);
-        stop_session(&mut control_out, &mut control_in).await
+        if control_output.flush(&mut control_out).await.is_err() {
+            tracing::debug!("statistics frame could not finish before disconnect");
+            return Ok(End::Stopped);
+        }
+        stop_session(&mut control_out, control).await
+    }
+}
+
+async fn read_running_control(
+    control: &mut display_transport::RecvStream,
+    negotiated: bool,
+    latest_host: &Cell<Option<HostStatistics>>,
+) -> SessionResult {
+    loop {
+        match read_control(control).await? {
+            Control::Stopped {} => return Ok(()),
+            Control::HostStatistics { statistics } if negotiated => {
+                latest_host.set(Some(statistics))
+            }
+            _ => return Err("unexpected control message in running session".into()),
+        }
+        tokio::task::yield_now().await;
     }
 }
 
 async fn stop_session(
     control_out: &mut display_transport::SendStream,
-    control_in: &mut display_transport::RecvStream,
+    acknowledgement: impl Future<Output = SessionResult>,
 ) -> SessionResult<End> {
     let acknowledged = timeout(Duration::from_secs(8), async {
         write_control(control_out, &Control::Stop {}).await?;
-        if read_control(control_in).await? != (Control::Stopped {}) {
-            return Err("host did not acknowledge stop".into());
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+        acknowledgement.await
     })
     .await;
     if !matches!(acknowledged, Ok(Ok(()))) {
@@ -277,21 +344,24 @@ struct ReceiveMetrics {
     frames: u64,
     bytes: u64,
     capture_delay_ns: u64,
+    capture_delivery_samples: u64,
     encode_ns: u64,
+    encode_samples: u64,
     decode_ns: u64,
+    decode_samples: u64,
 }
 
 struct Report {
     elapsed: f64,
+    frames: u64,
+    decoded: u64,
     decode_fps: f64,
     bitrate_mbps: f64,
-    sc_delivery_ms: f64,
-    encode_ms: f64,
-    decode_ms: f64,
+    sc_delivery_ms: Option<f64>,
+    encode_ms: Option<f64>,
+    decode_ms: Option<f64>,
     path: display_transport::PathMetrics,
-    sent_packets: u64,
-    lost_packets: u64,
-    rtt_delta_ms: f64,
+    path_sample: PathStatistics,
 }
 
 impl ReceiveMetrics {
@@ -303,32 +373,46 @@ impl ReceiveMetrics {
             frames: 0,
             bytes: 0,
             capture_delay_ns: 0,
+            capture_delivery_samples: 0,
             encode_ns: 0,
+            encode_samples: 0,
             decode_ns: 0,
+            decode_samples: 0,
         }
     }
 
     fn note_activity(&mut self, activity: Activity) {
         self.decoded += u64::from(activity.decoded);
         self.decode_ns += activity.decode_ns;
+        self.decode_samples += u64::from(activity.decode_samples);
+    }
+
+    fn note_host_frame(&mut self, frame: &VideoFrame) {
+        if frame.capture_delay_ns != 0 {
+            self.capture_delay_ns += frame.capture_delay_ns.min(10_000_000_000);
+            self.capture_delivery_samples += 1;
+        }
+        if frame.encode_ns != 0 {
+            self.encode_ns += frame.encode_ns.min(10_000_000_000);
+            self.encode_samples += 1;
+        }
     }
 
     fn report(&mut self, connection: &PeerConnection) -> Report {
         let elapsed = self.previous.elapsed().as_secs_f64();
-        let frame_divisor = self.frames.max(1) as f64 * 1e6;
-        let decode_divisor = self.decoded.max(1) as f64 * 1e6;
         let path = connection.path_metrics();
         let report = Report {
             elapsed,
+            frames: self.frames,
+            decoded: self.decoded,
             decode_fps: self.decoded as f64 / elapsed,
             bitrate_mbps: self.bytes as f64 * 8.0 / elapsed / 1e6,
-            sc_delivery_ms: self.capture_delay_ns as f64 / frame_divisor,
-            encode_ms: self.encode_ns as f64 / frame_divisor,
-            decode_ms: self.decode_ns as f64 / decode_divisor,
+            sc_delivery_ms: average_us(self.capture_delay_ns, self.capture_delivery_samples)
+                .map(us_to_ms),
+            encode_ms: average_us(self.encode_ns, self.encode_samples).map(us_to_ms),
+            decode_ms: average_us(self.decode_ns, self.decode_samples).map(us_to_ms),
             path,
-            sent_packets: path.sent_packets.saturating_sub(self.path.sent_packets),
-            lost_packets: path.lost_packets.saturating_sub(self.path.lost_packets),
-            rtt_delta_ms: path.rtt.abs_diff(self.path.rtt).as_secs_f64() * 1e3,
+            path_sample: path_sample(path, self.path),
         };
         *self = Self::new(connection);
         report
@@ -336,9 +420,40 @@ impl ReceiveMetrics {
 }
 
 impl Report {
+    fn statistics(&self, present: &SinkReport, session: Duration) -> ReceiverStatistics {
+        ReceiverStatistics {
+            elapsed_secs: session.as_secs(),
+            presentation: present.presentation,
+            presented_millifps: milli_rate(present.frames, self.elapsed),
+            observed_dxgi_millifps: present
+                .observed_dxgi_updates
+                .map(|count| milli_rate(count, self.elapsed)),
+            received_millifps: milli_rate(self.frames, self.elapsed),
+            decoder_input_millifps: present
+                .decoder_input
+                .map(|count| milli_rate(count, self.elapsed)),
+            decoded_millifps: milli_rate(self.decoded, self.elapsed),
+            decode_us: self.decode_ms.map(ms_to_us),
+            render_submit_us: present.render_ms.map(ms_to_us),
+            decode_to_scene_us: present.decode_to_scene_ms.map(ms_to_us),
+            decoder_queue_high_water: present.decoder_queue_high_water,
+            dropped: present.dropped,
+            video_bps: (self.bitrate_mbps * 1e6) as u64,
+            rtt_us: self.path_sample.rtt_us,
+            hardware_decoder: present.hardware_decoder,
+            cpu_one_core_millipercent: present.cpu_one_core_millipercent,
+            resident_bytes: present.resident_bytes,
+            path: self.path_sample,
+        }
+    }
+
     fn log(&self, present: &SinkReport) {
         tracing::info!(
             decode_fps = self.decode_fps,
+            received_fps = self.frames as f64 / self.elapsed,
+            decoder_input_fps = present
+                .decoder_input
+                .map(|count| count as f64 / self.elapsed),
             paint_fps = present.frames as f64 / self.elapsed,
             bitrate_mbps = self.bitrate_mbps,
             sc_delivery_ms = self.sc_delivery_ms,
@@ -348,14 +463,24 @@ impl Report {
             render_submit_ms = present.render_ms,
             last_loopback_capture_to_scene_ms = present.loopback_capture_to_scene_ms,
             rtt_ms = self.path.rtt.as_secs_f64() * 1e3,
-            interval_rtt_delta_ms = self.rtt_delta_ms,
-            path_sent_packets = self.sent_packets,
-            path_lost_packets = self.lost_packets,
+            interval_rtt_delta_ms = us_to_ms(self.path_sample.rtt_sample_delta_us),
+            path_sent_packets = self.path_sample.sent_packets,
+            path_lost_packets = self.path_sample.lost_packets,
             congestion_window_bytes = self.path.congestion_window,
             paint_dropped = present.dropped,
+            cpu_one_core_millipercent = present.cpu_one_core_millipercent,
+            resident_bytes = present.resident_bytes,
             "receiver performance"
         );
     }
+}
+
+fn us_to_ms(us: u32) -> f64 {
+    f64::from(us) / 1e3
+}
+
+fn ms_to_us(ms: f64) -> u32 {
+    (ms * 1e3).round() as u32
 }
 
 #[cfg(test)]
@@ -375,7 +500,20 @@ mod tests {
         }
 
         fn report(&mut self, _: &Report) -> SinkReport {
-            unreachable!("this test stops before the first report")
+            SinkReport {
+                frames: u64::from(self.0.get()),
+                observed_dxgi_updates: None,
+                dropped: 0,
+                decode_to_scene_ms: None,
+                render_ms: None,
+                loopback_capture_to_scene_ms: None,
+                decoder_input: None,
+                decoder_queue_high_water: None,
+                presentation: Presentation::SceneSubmitted,
+                hardware_decoder: None,
+                cpu_one_core_millipercent: None,
+                resident_bytes: None,
+            }
         }
     }
 
@@ -478,5 +616,95 @@ mod tests {
                 ReceiverProgress::Disconnecting,
             ] if *accepted == mode
         ));
+    }
+
+    #[tokio::test]
+    async fn exchanges_session_statistics_and_stops_with_an_in_flight_host_sample() {
+        let host = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let pin = |identity: &Identity| {
+            let certificate = identity.certificate_der();
+            TrustedPeer::verify(certificate, fingerprint(certificate)).unwrap()
+        };
+        let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+        let host_endpoint = PairedEndpoint::bind(bind, &host, &pin(&receiver)).unwrap();
+        let receiver_endpoint = PairedEndpoint::bind(bind, &receiver, &pin(&host)).unwrap();
+        let remote = host_endpoint.local_addr().unwrap();
+        let mode = crate::session::DEFAULT_MODE;
+        let request = Request {
+            mode,
+            kind: SessionKind::Extend,
+        };
+        let (stop_tx, stop) = watch::channel(false);
+        let decoded = Cell::new(0);
+        let host_statistics = HostStatistics {
+            transmitted_millifps: 57_900,
+            ..HostStatistics::default()
+        };
+        let saw_host_statistics = Cell::new(false);
+        let host_task = async {
+            let connection = host_endpoint.accept().await.unwrap();
+            let (mut out, mut input) = connection.accept_control().await.unwrap();
+            assert!(matches!(
+                read_control(&mut input).await.unwrap(),
+                Control::Start { .. }
+            ));
+            write_control(&mut out, &Control::Started { mode })
+                .await
+                .unwrap();
+            let mut media = connection.open_video().await.unwrap();
+            write_frame(
+                &mut media,
+                &VideoFrame {
+                    keyframe: true,
+                    captured_ns: 42,
+                    capture_delay_ns: 0,
+                    encode_ns: 0,
+                    bytes: vec![1],
+                },
+            )
+            .await
+            .unwrap();
+            let stats = Control::HostStatistics {
+                statistics: host_statistics,
+            };
+            write_control(&mut out, &stats).await.unwrap();
+            let Control::ReceiverStatistics { statistics } =
+                read_control(&mut input).await.unwrap()
+            else {
+                panic!("expected a negotiated receiver sample");
+            };
+            assert_eq!(statistics.presentation, Presentation::SceneSubmitted);
+            assert!(statistics.presented_millifps > 0);
+            assert_eq!(statistics.decode_us, None);
+            write_control(&mut out, &stats).await.unwrap();
+            stop_tx.send_replace(true);
+            assert_eq!(read_control(&mut input).await.unwrap(), Control::Stop {});
+            write_control(&mut out, &Control::Stopped {}).await.unwrap();
+            out.finish().unwrap();
+            let _ = out.stopped().await;
+        };
+        let routes = [remote];
+        let receiving = run_with(
+            receiver_endpoint,
+            &routes,
+            request,
+            stop,
+            |event| {
+                if let ReceiverProgress::Statistics { statistics, .. } = event {
+                    assert_eq!(statistics.host, Some(host_statistics));
+                    assert!(statistics.receiver.is_some());
+                    saw_host_statistics.set(true);
+                }
+            },
+            |_| Ok(CountingSink(&decoded)),
+        );
+        let (result, ()) = timeout(Duration::from_secs(12), async {
+            tokio::join!(receiving, host_task)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert!(saw_host_statistics.get());
     }
 }

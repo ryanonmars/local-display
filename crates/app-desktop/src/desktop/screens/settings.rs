@@ -91,8 +91,31 @@ impl Desktop {
             ],
             p,
         );
-        let privacy = [design::settings_row("Local connections", None, p)
-            .child(detail("Encrypted sessions", p))];
+        let privacy = [design::settings_row("Incoming display requests", None, p).child(
+            design::segments(p).children(
+                [("Ask", false), ("Auto-accept", true)]
+                    .into_iter()
+                    .map(|(label, accept)| {
+                        on_activate(
+                            design::tooltip(
+                                design::segment(
+                                    ("accept-trusted-displays", usize::from(accept)),
+                                    p,
+                                    self.config.auto_accept_trusted_displays == accept,
+                                ).child(label),
+                                "Allow trusted devices to use this computer as a display over an encrypted local connection",
+                                p,
+                            ),
+                            cx,
+                            move |view, _, cx| {
+                                let mut candidate = view.config.clone();
+                                candidate.auto_accept_trusted_displays = accept;
+                                view.apply_config(candidate, cx);
+                            },
+                        )
+                    }),
+            ),
+        )];
         #[cfg(target_os = "macos")]
         let privacy = {
             let label = self
@@ -240,18 +263,118 @@ impl Desktop {
         } else {
             diagnostics
         };
-        diagnostics.child(settings_group(
-            "About",
-            [design::settings_row("Local Display", None, p).child(detail(
-                concat!(
-                    "Version ",
-                    env!("CARGO_PKG_VERSION"),
-                    " · Development build"
-                ),
+        diagnostics
+            .when(self.preview.is_none(), |page| {
+                page.child(settings_group(
+                    "Local diagnostics",
+                    [
+                        design::settings_row("Application logs", None, p).child(button(
+                            "open-log-folder",
+                            "Open Log Folder",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            |view, _, cx| match crate::local_diagnostics::log_directory().and_then(
+                                |path| {
+                                    std::fs::create_dir_all(&path)?;
+                                    Ok(path)
+                                },
+                            ) {
+                                Ok(path) => cx.open_with_system(&path),
+                                Err(error) => {
+                                    view.notice = Some((
+                                        format!("Could not open the log folder: {error}"),
+                                        true,
+                                    ));
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                        design::settings_row("Session report", None, p)
+                            .when(self.latest_report.is_none(), |row| {
+                                row.child(detail("No session measurements yet", p))
+                            })
+                            .when(self.latest_report.is_some(), |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(button(
+                                            "copy-diagnostics",
+                                            "Copy",
+                                            p,
+                                            Button::Quiet,
+                                            cx,
+                                            |view, _, cx| view.copy_report(cx),
+                                        ))
+                                        .child(button(
+                                            "export-diagnostics",
+                                            "Export…",
+                                            p,
+                                            Button::Secondary,
+                                            cx,
+                                            |view, _, cx| view.export_report(cx),
+                                        )),
+                                )
+                            }),
+                    ],
+                    p,
+                ))
+            })
+            .child(settings_group(
+                "About",
+                [design::settings_row("Local Display", None, p)
+                    .child(detail(crate::local_diagnostics::version(), p))],
                 p,
-            ))],
-            p,
-        ))
+            ))
+    }
+
+    pub(in crate::desktop) fn copy_report(&mut self, cx: &mut Context<Self>) {
+        if let Some(report) = &self.latest_report {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report.clone()));
+            self.notice = Some(("Session report copied.".into(), false));
+            cx.notify();
+        }
+    }
+
+    fn export_report(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.latest_report.clone() else {
+            return;
+        };
+        let Some(dirs) = directories::UserDirs::new() else {
+            self.notice = Some(("A folder for the export is unavailable.".into(), true));
+            cx.notify();
+            return;
+        };
+        let path = cx.prompt_for_new_path(
+            dirs.document_dir().unwrap_or_else(|| dirs.home_dir()),
+            Some("local-display-session.txt"),
+        );
+        cx.spawn(async move |view, cx| {
+            let result = match path.await {
+                Ok(Ok(Some(path))) => {
+                    cx.background_executor()
+                        .spawn(async move {
+                            use std::io::Write;
+                            std::fs::File::create_new(path)
+                                .and_then(|mut file| file.write_all(report.as_bytes()))
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+                Ok(Ok(None)) => return,
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => return,
+            };
+            let _ = view.update(cx, |view, cx| {
+                view.notice = Some(match result {
+                    Ok(()) => ("Session report saved.".into(), false),
+                    Err(error) => (format!("Could not save the session report: {error}"), true),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(super) fn start_edit(
