@@ -1,3 +1,4 @@
+mod arrangement;
 mod design;
 mod design_preview;
 #[cfg(target_os = "macos")]
@@ -56,6 +57,7 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     Add,
+    Arrangement,
     Device(Pin),
     Forget(Pin),
     Connect(Pin),
@@ -69,6 +71,10 @@ struct Desktop {
     dialog: Option<Dialog>,
     pair_candidate: Option<Pin>,
     destination: Option<Pin>,
+    illustration_peer: Option<Pin>,
+    arrangement: arrangement::Arrangement,
+    #[cfg(target_os = "macos")]
+    arrangement_task: Option<gpui::Task<()>>,
     kind: SessionKind,
     receive_session: bool,
     mode: DisplayMode,
@@ -129,6 +135,10 @@ impl Desktop {
             dialog: None,
             pair_candidate: None,
             destination: None,
+            illustration_peer: None,
+            arrangement: arrangement::Arrangement::default(),
+            #[cfg(target_os = "macos")]
+            arrangement_task: None,
             kind: config.default_kind,
             receive_session: cfg!(windows),
             mode: config.default_mode,
@@ -378,6 +388,10 @@ impl Desktop {
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.dialog == Some(Dialog::Arrangement) {
+            self.arrangement_task = None;
+        }
         if self.dialog == Some(Dialog::Add)
             && let Some(live) = &mut self.live
         {
@@ -394,6 +408,94 @@ impl Desktop {
         self.pair_candidate = None;
         window.focus(&self.focus);
         cx.notify();
+    }
+
+    fn open_arrangement(&mut self, cx: &mut Context<Self>) {
+        if self.preview.is_some() {
+            self.open_preview_arrangement(cx);
+        } else {
+            #[cfg(target_os = "macos")]
+            self.open_native_arrangement(cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_native_arrangement(&mut self, cx: &mut Context<Self>) {
+        self.dialog = Some(Dialog::Arrangement);
+        self.arrangement = arrangement::Arrangement::loading();
+        self.arrangement_task = Some(cx.spawn(async move |view, cx| {
+            let background = cx.background_executor().clone();
+            loop {
+                let snapshot = background
+                    .spawn(async { display_platform_macos::display_topology::snapshot() })
+                    .await;
+                if !view
+                    .update(cx, |view, cx| {
+                        if view.dialog != Some(Dialog::Arrangement) {
+                            return false;
+                        }
+                        view.update_arrangement(snapshot.unwrap_or_default(), cx);
+                        true
+                    })
+                    .unwrap_or(false)
+                {
+                    break;
+                }
+                background.timer(Duration::from_secs(2)).await;
+            }
+        }));
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn update_arrangement(
+        &mut self,
+        snapshot: Vec<display_platform_macos::display_topology::Display>,
+        cx: &mut Context<Self>,
+    ) {
+        let captured = self
+            .hosting()
+            .and_then(|host| host.read(cx).captured_display());
+        let remote_name = self
+            .destination
+            .and_then(|pin| self.trusted.get(&pin))
+            .map_or("Local Display", |device| &device.name);
+        let displays = snapshot
+            .into_iter()
+            .map(|display| {
+                let mode = captured.and_then(|(kind, mode, id)| {
+                    (kind == SessionKind::Extend && id == display.id).then_some(mode)
+                });
+                let remote = mode.is_some();
+                let dimensions = (display.pixel_width, display.pixel_height);
+                let (pixel_width, pixel_height) = mode
+                    .filter(|_| dimensions == (0, 0))
+                    .map_or(dimensions, |mode| (mode.width.into(), mode.height.into()));
+                arrangement::Screen {
+                    id: display.id,
+                    name: if remote {
+                        remote_name.to_owned()
+                    } else {
+                        display.name
+                    },
+                    x: display.x,
+                    y: display.y,
+                    width: display.width,
+                    height: display.height,
+                    pixel_width,
+                    pixel_height,
+                    main: display.main,
+                    remote,
+                    mirrors: display.mirrors,
+                }
+            })
+            .collect();
+        if self.arrangement.update_production(
+            displays,
+            captured.is_some_and(|(kind, _, _)| kind == SessionKind::Mirror),
+        ) {
+            cx.notify();
+        }
     }
 
     fn connect(&mut self, pin: Pin, cx: &mut Context<Self>) {

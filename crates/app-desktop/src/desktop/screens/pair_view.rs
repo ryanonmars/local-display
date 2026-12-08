@@ -89,6 +89,39 @@ impl Desktop {
             }
             _ => None,
         };
+        let candidate = self.pair_candidate.and_then(|pin| {
+            self.live
+                .as_ref()?
+                .nearby
+                .iter()
+                .find(|peer| peer.fingerprint == Some(pin))
+        });
+        let remote_name = prompt
+            .as_ref()
+            .map(|(name, _, _)| *name)
+            .or_else(|| match state {
+                Some(pairing::Status::Paired(name)) => Some(name.as_str()),
+                _ => candidate.map(|peer| peer.name.as_str()),
+            })
+            .or_else(|| {
+                matches!(
+                    preview,
+                    Some(
+                        design_preview::Pair::Nearby
+                            | design_preview::Pair::Confirming
+                            | design_preview::Pair::Paired
+                            | design_preview::Pair::Failed
+                    )
+                )
+                .then_some("Studio PC")
+            });
+        let remote_art = if preview.is_some() && remote_name.is_some()
+            || candidate.is_some_and(|peer| peer.os == OperatingSystem::Windows)
+        {
+            motion::Computer::Monitor
+        } else {
+            motion::Computer::Display
+        };
 
         let actions = div().flex().justify_end().items_center().gap_2();
         let (phase, content, actions) = if let Some((name, code, answer)) = prompt {
@@ -228,7 +261,7 @@ impl Desktop {
                 _ => "Studio PC",
             };
             (
-                Phase::Connected,
+                Phase::Paired,
                 pairing_summary(
                     format!("{name} is trusted"),
                     "It will appear in Displays whenever it is available.",
@@ -302,6 +335,7 @@ impl Desktop {
                         cx,
                         move |view, _, cx| {
                             if let Some(peer) = &peer {
+                                view.pair_candidate = peer.fingerprint;
                                 view.begin_pairing(peer.clone(), cx);
                             } else if let Some(preview) = &mut view.preview {
                                 preview.pair = design_preview::Pair::Code;
@@ -319,21 +353,43 @@ impl Desktop {
             )
         };
 
+        let caption = |name: &str| {
+            detail(name.to_owned(), p)
+                .w(px(110.))
+                .text_center()
+                .truncate()
+        };
         div()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(9.))
             .child(title("Add Device"))
-            .child(div().flex().justify_center().child(motion::link(
-                p,
-                phase,
-                motion_enabled,
-                "pairing-link",
-            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(motion::illustrated_link(
+                        p,
+                        phase,
+                        motion_enabled,
+                        "pairing-link",
+                        remote_art,
+                        false,
+                    ))
+                    .child(
+                        div()
+                            .w(px(282.))
+                            .flex()
+                            .justify_between()
+                            .child(caption("This computer"))
+                            .child(caption(remote_name.unwrap_or("Other computer"))),
+                    ),
+            )
             .child(
                 div()
                     .id("pairing-body")
-                    .h(px(136.))
+                    .h(px(112.))
                     .overflow_y_scroll()
                     .child(content),
             )

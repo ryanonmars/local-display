@@ -151,6 +151,7 @@ pub(crate) enum HostProgress {
     Active {
         kind: SessionKind,
         mode: DisplayMode,
+        display_id: u32,
     },
     Interrupted,
 }

@@ -1,7 +1,7 @@
 //! Opt-in native regression. Use the signed development bundle with capture consent.
 
 use super::{Request, SessionResult, loopback_worker, window};
-use display_platform_macos::receiver_view;
+use display_platform_macos::{display_topology, receiver_view};
 use display_protocol::SessionKind;
 use gpui::{
     App, Application, AsyncApp, Bounds, Context, Window, WindowBounds, WindowOptions, div,
@@ -62,6 +62,7 @@ async fn verify_cycle(
     request: Request,
     cycle: u32,
 ) -> SessionResult {
+    let baseline = read_topology(cx).await?;
     let (paint_tx, paint_rx) = oneshot::channel();
     let worker = loopback_worker(request);
     let (mut completion, stop) = cx.update(|cx| {
@@ -83,6 +84,23 @@ async fn verify_cycle(
                 return Err("the receiver stopped before its first desktop frame".into());
             }
         }
+        let streaming = read_topology(cx).await?;
+        let mut added = streaming
+            .iter()
+            .filter(|display| !baseline.iter().any(|existing| existing.id == display.id));
+        let extended = added
+            .next()
+            .filter(|display| !display.main && display.mirrors.is_none() && added.next().is_none())
+            .ok_or("Quartz did not report one independent extended display")?;
+        tracing::info!(
+            cycle,
+            display_id = extended.id,
+            x = extended.x,
+            y = extended.y,
+            width = extended.width,
+            height = extended.height,
+            "lifecycle Quartz arrangement"
+        );
         tracing::info!(cycle, "lifecycle streaming");
         let dwell = if cycle == 1 {
             Duration::from_secs(4)
@@ -119,6 +137,13 @@ async fn verify_cycle(
         if cx.update(|cx| cx.windows().len())? != 1 {
             return Err("the receiver window stayed open after disconnect".into());
         }
+        if read_topology(cx)
+            .await?
+            .iter()
+            .any(|entry| entry.id == extended.id)
+        {
+            return Err("Quartz still reports the released extended display".into());
+        }
         tracing::info!(cycle, "lifecycle disconnected");
         cx.background_executor()
             .timer(Duration::from_millis(150))
@@ -130,6 +155,13 @@ async fn verify_cycle(
         stop.send_replace(true);
     }
     result
+}
+
+async fn read_topology(cx: &AsyncApp) -> SessionResult<Vec<display_topology::Display>> {
+    cx.background_executor()
+        .spawn(async { display_topology::snapshot() })
+        .await
+        .ok_or_else(|| "could not read the Quartz display arrangement".into())
 }
 
 fn check_deadline(until: Instant, message: &'static str) -> SessionResult {

@@ -8,7 +8,7 @@ use display_platform_macos::{
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
     stream::{capture_access_available, request_capture_access},
 };
-use display_protocol::SessionKind;
+use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Render, Window, div, prelude::*};
 use tokio::sync::watch;
 
@@ -283,6 +283,17 @@ impl Hosting {
         self.onboarding.prefs.pending.is_some()
     }
 
+    pub(super) fn captured_display(&self) -> Option<(SessionKind, DisplayMode, u32)> {
+        match self.session.as_ref()? {
+            crate::session::HostProgress::Active {
+                kind,
+                mode,
+                display_id,
+            } => Some((*kind, *mode, *display_id)),
+            _ => None,
+        }
+    }
+
     pub(super) fn peer_session(&self, pin: [u8; 32]) -> Option<PeerSession> {
         use crate::session::HostProgress;
 
@@ -298,7 +309,7 @@ impl Hosting {
                 PeerSession::Disconnecting
             } else {
                 match &self.session {
-                    Some(HostProgress::Active { kind, mode }) => PeerSession::Connected {
+                    Some(HostProgress::Active { kind, mode, .. }) => PeerSession::Connected {
                         kind: *kind,
                         mode: *mode,
                         stats: None,
@@ -353,7 +364,7 @@ impl Render for Hosting {
         let mut actions = div().flex().flex_wrap().gap_2().items_center();
         if self.host.is_some() {
             let (state, copy, tone) = match self.session.as_ref() {
-                Some(crate::session::HostProgress::Active { kind, mode }) => {
+                Some(crate::session::HostProgress::Active { kind, mode, .. }) => {
                     let label = if *kind == SessionKind::Extend {
                         "Extended display"
                     } else {

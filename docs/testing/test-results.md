@@ -207,3 +207,22 @@ December 7, 2026. Reviewed screenshots of all 28 isolated GPUI preview scenarios
 On the Apple Silicon Mac, `top` one-second samples of signed debug builds put foreground preview idle CPU at 1.0–1.2% of one core before this pass and approximately 1.2–1.3% in the stable samples after it. An early display-rate pulse used roughly 60% of one core. With a 42 ms redraw interval, the active Connecting preview sampled 21.5–22.9% at steady state and sampled 0.0% after the preview lost activation. A `vmmap -summary` snapshot taken as the preview lost activation showed 68.7 MiB physical footprint. The inactive snapshot settled at 64.2 MiB. The same seven IOSurface mappings were present in both snapshots. These are short samples of the control window. Sustained leak testing, GPU utilization, and the animation cost during a physical streaming session remain unmeasured.
 
 `--verify-receiver-lifecycle 3` in the signed bundle captured and painted real 720p/60 extended-display content over macOS loopback. Each close released the corresponding capture and display lease. Formatting, strict Clippy, the locked macOS workspace build, and 54 automated tests passed. Seven native tests are opt-in. The Windows x64 LLVM/MinGW build linked successfully. Native Windows motion, rendering, and cross-device verification remain pending for this revision.
+
+## Illustrated displays and arrangement
+
+December 7, 2026. Inspected the signed GPUI app on Apple Silicon at 800 × 540 and 640 × 460 logical points. Checked light and dark artwork and live pairing motion, inactive and illuminated screens, the selected-device card, grouped device rows, Reduce Motion, and the compact Settings layout. Reviewed all seven new arrangement layouts in preview. Dragged the simulated remote above the host, then docked it to the right with the keyboard. The production sheet reported the built-in main display at 3024 × 1964 backing pixels and rejected dragging. The separate worker-thread Quartz probe measured 1512 × 982 logical bounds at (0, 0).
+
+The signed `--verify-receiver-lifecycle 3` regression read the Quartz topology during actual 720p/60 capture. Each of three cycles found an independent 1280 × 720 rectangle at (−1280, 0). Each display disappeared from the read-only snapshot after native receiver close. The regression used macOS’s existing placement. The intermittent 1080p activation issue and earlier WindowServer and AppKit enumeration observations still apply. [Prior activation evidence](#mac-restart-during-follow-up-mode-checks)
+
+Foreground process measurements used `top` at one-second intervals on the M3 Pro, with signed previews and no streaming. CPU percentages are relative to one logical core. The previous revision was sampled only in the signed debug build with the smaller pulse.
+
+| Build and preview state | CPU sample range | Process footprint |
+| --- | ---: | ---: |
+| Release, idle | 0.7–1.0% | 55 MiB |
+| Release, pulsing | 5.5–9.4% | 171–172 MiB |
+| Release, settled connected | 1.0–1.7% | 85 MiB |
+| Debug, pulsing | 15.5–25.7% | 173 MiB |
+
+The new pulse rests between passes. The debug median was 19.0%, down from roughly 22% in the previous short sample, with overlapping ranges. Footprint covers the whole process, including temporary GPUI allocations. Longer runs and the animation’s cost during physical streaming remain unmeasured.
+
+Formatting, strict Clippy, locked macOS debug and release builds, and 62 automated tests passed. Eight native tests are opt-in. Strict Windows x64 LLVM/MinGW Clippy and cross-link passed. Physical Windows rendering and cross-device regression testing remain pending.

@@ -41,13 +41,18 @@ impl Render for Desktop {
                 .as_ref()
                 .and_then(|preview| preview.reduce_motion),
         );
-        let modal = self
-            .dialog
-            .filter(|dialog| matches!(dialog, Dialog::Add | Dialog::Connect(_)));
+        let modal = self.dialog.filter(|dialog| {
+            matches!(
+                dialog,
+                Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)
+            )
+        });
         self.sync_modal_focus(modal, window, cx);
         let page_dialog = self.dialog.filter(|_| modal.is_none());
         let workspace_id = match page_dialog {
-            Some(Dialog::Add | Dialog::Connect(_)) => unreachable!("sheets render over the page"),
+            Some(Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)) => {
+                unreachable!("sheets render over the page")
+            }
             Some(Dialog::Device(_)) => "device",
             Some(Dialog::Forget(_)) => "forget",
             Some(Dialog::DeviceName | Dialog::Nickname(_)) => "edit-name",
@@ -317,6 +322,7 @@ impl Desktop {
                 panel(p).child(self.pair_dialog(p, cx, motion_enabled)),
             ),
             Dialog::Connect(pin) => ("connection-sheet", self.connection_dialog(pin, p, cx)),
+            Dialog::Arrangement => ("arrangement-sheet", self.arrangement_sheet(p, cx)),
             _ => return None,
         };
         let body = div()
@@ -483,13 +489,27 @@ impl Desktop {
     }
 
     fn displays(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
-        let mut body = div().flex().flex_col().gap_3().child(self.screen_title(
-            p,
-            cx,
-            "Displays",
-            "Extend or mirror to a trusted device.",
-            true,
-        ));
+        let mut body = div().flex().flex_col().gap_3().child(
+            self.screen_title(p, cx, "Displays", "Choose a display to connect.", false)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_shrink_0()
+                        .gap_1()
+                        .when(cfg!(target_os = "macos") || self.preview.is_some(), |row| {
+                            row.child(button(
+                                "open-arrangement",
+                                "Arrangement",
+                                p,
+                                Button::Quiet,
+                                cx,
+                                |view, _, cx| view.open_arrangement(cx),
+                            ))
+                        })
+                        .child(self.add_button(p, cx, "add-device")),
+                ),
+        );
         #[cfg(target_os = "macos")]
         if let Some(stats) = self.preview.as_ref().and_then(|preview| preview.overlay) {
             return body
@@ -497,11 +517,6 @@ impl Desktop {
                 .child(crate::session::receiver_overlay_preview(stats));
         }
 
-        body = body.child(self.this_computer(p));
-        let active = self
-            .destination
-            .filter(|pin| self.trusted.contains_key(pin))
-            .and_then(|pin| self.peer_session(pin, cx).map(|session| (pin, session)));
         if let Some(session) = self.preview.as_ref().and_then(|preview| preview.session)
             && matches!(
                 session,
@@ -530,105 +545,116 @@ impl Desktop {
             body = body.child(receiver);
         }
 
-        let active_pin = active.as_ref().map(|(pin, _)| *pin);
-        let busy = self.session_busy(cx);
-        let mut rows = self
+        let active = self
+            .destination
+            .filter(|pin| self.trusted.contains_key(pin))
+            .and_then(|pin| self.peer_session(pin, cx).map(|session| (pin, session)));
+        let mut available = self
             .trusted
             .iter()
-            .filter(|(pin, _)| {
-                Some(**pin) != active_pin && self.available.get(*pin).is_some_and(relevant)
-            })
-            .map(|(&pin, device)| {
-                let row = self
-                    .device_row(
-                        &device.name,
-                        known_platform(device).or_else(|| self.available.get(&pin).map(|a| a.os)),
-                        "Local network",
-                        p,
-                    )
-                    .child(status("Available", p.muted))
-                    .when(!busy, |row| {
-                        row.child(
-                            button(
-                                device_id("connect", pin),
-                                "Connect…",
-                                p,
-                                Button::Secondary,
-                                cx,
-                                move |view, _, cx| view.open_connection(pin, cx),
-                            )
-                            .flex_shrink_0(),
-                        )
-                    });
-                div().child(motion::reveal(
-                    row,
-                    device_id("available", pin),
-                    motion_enabled,
-                    motion::DEVICE,
-                ))
-            })
-            .peekable();
-        let any_available = rows.peek().is_some();
-        let section = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(heading(if active.is_some() {
-                "Display connections"
-            } else {
-                "Available displays"
-            }))
-            .when(any_available && busy, |section| {
-                section.child(detail("One display can connect at a time.", p))
-            });
+            .filter(|(pin, _)| self.available.get(*pin).is_some_and(relevant))
+            .collect::<Vec<_>>();
+        available.sort_by(|a, b| a.1.name.cmp(&b.1.name));
+        let selected = self
+            .illustration_peer
+            .filter(|candidate| available.iter().any(|(pin, _)| *pin == candidate))
+            .or_else(|| available.first().map(|(pin, _)| **pin));
+        let active_pin = active.as_ref().map(|(pin, _)| *pin);
+        let featured = active_pin.or(selected);
+        let busy = self.session_busy(cx);
         if let Some((pin, session)) = active {
-            body.child(
-                section.child(design::grouped_surface(
-                    Some(self.active_device_row(pin, session, p, motion_enabled, cx))
-                        .into_iter()
-                        .chain(rows),
-                    p,
-                )),
-            )
-        } else if any_available {
-            body.child(section.child(design::grouped_surface(rows, p)))
+            body = body.child(self.active_display_card(pin, session, p, motion_enabled, cx));
+        } else if let Some(pin) = selected {
+            body = body.child(self.available_display_card(pin, p, busy, cx));
         } else {
-            body.child(section.child(design::grouped_surface(
-                [design::empty(
-                    "devices",
-                    "No displays available",
-                    "Trusted devices appear here when they’re ready.",
+            return body
+                .child(self.this_computer(p))
+                .child(heading("Available displays"))
+                .child(design::grouped_surface(
+                    [design::empty(
+                        "devices",
+                        "No displays available",
+                        "Trusted devices appear here when they’re ready.",
+                        p,
+                    )],
                     p,
-                )],
-                p,
-            )))
+                ));
         }
+
+        if available.iter().any(|(pin, _)| Some(**pin) != featured) {
+            let rows = available
+                .into_iter()
+                .filter(|(pin, _)| Some(**pin) != active_pin)
+                .map(|(&pin, device)| {
+                    let os =
+                        known_platform(device).or_else(|| self.available.get(&pin).map(|a| a.os));
+                    let row = self
+                        .device_row(&device.name, os, "Local network", p)
+                        .child(status(
+                            if featured == Some(pin) {
+                                "Selected"
+                            } else {
+                                "Available"
+                            },
+                            if featured == Some(pin) {
+                                p.accent
+                            } else {
+                                p.muted
+                            },
+                        ))
+                        .when(!busy && featured != Some(pin), |row| {
+                            row.child(button(
+                                device_id("show-display", pin),
+                                "Select",
+                                p,
+                                Button::Quiet,
+                                cx,
+                                move |view, _, cx| {
+                                    if view.session_busy(cx) {
+                                        return;
+                                    }
+                                    if let Some(pin) = view.destination {
+                                        view.dismiss_peer_error(pin, cx);
+                                    }
+                                    view.illustration_peer = Some(pin);
+                                    cx.notify();
+                                },
+                            ))
+                        });
+                    div().child(motion::reveal(
+                        row,
+                        device_id("available", pin),
+                        motion_enabled,
+                        motion::DEVICE,
+                    ))
+                });
+            body = body
+                .child(heading("Available displays"))
+                .when(busy, |body| {
+                    body.child(detail("One display can connect at a time.", p))
+                })
+                .child(design::grouped_surface(rows, p));
+        }
+        body
     }
 
     fn this_computer(&self, p: Palette) -> Div {
-        let glyph = if desktop_os() == OperatingSystem::Mac {
-            "laptop"
+        let computer = if desktop_os() == OperatingSystem::Mac {
+            motion::Computer::Laptop
         } else {
-            "display"
+            motion::Computer::Monitor
         };
         div()
-            .min_h(px(62.))
             .flex()
             .items_center()
-            .gap_3()
+            .gap_5()
+            .px_5()
             .py_2()
-            .child(
-                div()
-                    .w(px(58.))
-                    .h(px(40.))
-                    .flex_shrink_0()
-                    .rounded(px(design::RADIUS))
-                    .bg(p.tint)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon(glyph, p.accent, 31.)),
-            )
+            .rounded(px(design::PANEL_RADIUS))
+            .border_1()
+            .border_color(p.border)
+            .bg(p.surface)
+            .child(motion::computer(p, computer, true, 128.))
             .child(
                 div()
                     .min_w_0()
@@ -739,7 +765,7 @@ impl Desktop {
 
     fn render_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
         let content = match self.dialog {
-            Some(Dialog::Add | Dialog::Connect(_)) => return div(),
+            Some(Dialog::Add | Dialog::Arrangement | Dialog::Connect(_)) => return div(),
             Some(Dialog::Device(pin) | Dialog::Forget(pin)) => {
                 self.device_dialog(pin, p, cx).into_any_element()
             }

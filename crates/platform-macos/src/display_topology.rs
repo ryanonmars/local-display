@@ -1,0 +1,148 @@
+//! Read-only Quartz display geometry in the host's coordinate system.
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Display {
+    pub id: u32,
+    pub name: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+    /// Zero when Quartz has no usable current mode for this display.
+    pub pixel_width: u32,
+    pub pixel_height: u32,
+    pub main: bool,
+    pub mirrors: Option<u32>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NativeDisplay {
+    id: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    mirrors: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    main: bool,
+    built_in: bool,
+}
+
+unsafe extern "C" {
+    fn ld_display_topology(entries: *mut NativeDisplay, capacity: u32) -> u32;
+}
+
+/// Reads online displays without accessing screen content or changing the layout.
+/// Call off the UI thread so a WindowServer query cannot stall the interface.
+pub fn snapshot() -> Option<Vec<Display>> {
+    let mut entries = [NativeDisplay::default(); 64];
+    // SAFETY: The writable buffer holds the stated number of C-layout entries.
+    let count = unsafe { ld_display_topology(entries.as_mut_ptr(), entries.len() as u32) };
+    let entries = entries.get_mut(..count as usize)?;
+    (!entries.is_empty()).then(|| observations(entries))
+}
+
+fn observations(entries: &mut [NativeDisplay]) -> Vec<Display> {
+    entries.sort_unstable_by_key(|entry| (!entry.main, entry.id));
+    entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| Display {
+            id: entry.id,
+            // Quartz provides display geometry and built-in status without
+            // synchronously enumerating NSScreen or using a private naming API.
+            name: if entry.built_in {
+                "Built-in display".into()
+            } else {
+                format!("Display {}", index + 1)
+            },
+            x: entry.x,
+            y: entry.y,
+            width: entry.width,
+            height: entry.height,
+            pixel_width: entry.pixel_width,
+            pixel_height: entry.pixel_height,
+            main: entry.main,
+            mirrors: (entry.mirrors != 0).then_some(entry.mirrors),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_preserves_quartz_origins_and_keeps_pixels_separate() {
+        let mut raw = [
+            NativeDisplay {
+                id: 8,
+                x: -1920.,
+                y: -120.,
+                width: 1920.,
+                height: 1080.,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 2,
+                width: 1800.,
+                height: 1169.,
+                pixel_width: 3600,
+                pixel_height: 2338,
+                main: true,
+                built_in: true,
+                ..Default::default()
+            },
+        ];
+        let displays = observations(&mut raw);
+
+        assert_eq!(displays[0].name, "Built-in display");
+        assert!(displays[0].main);
+        assert_eq!((displays[0].width, displays[0].pixel_width), (1800., 3600));
+        assert_eq!((displays[1].x, displays[1].y), (-1920., -120.));
+        assert_eq!((displays[1].pixel_width, displays[1].pixel_height), (0, 0));
+    }
+
+    #[test]
+    fn hardware_mirror_secondary_keeps_its_source() {
+        let mut raw = [
+            NativeDisplay {
+                id: 2,
+                main: true,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 3,
+                mirrors: 2,
+                ..Default::default()
+            },
+        ];
+        let displays = observations(&mut raw);
+
+        assert_eq!(displays[0].mirrors, None);
+        assert_eq!(displays[1].mirrors, Some(2));
+        assert_ne!(displays[0].name, displays[1].name);
+    }
+
+    #[test]
+    #[ignore = "requires a native macOS desktop"]
+    fn reads_live_quartz_topology_off_the_ui_thread() {
+        let displays = std::thread::spawn(snapshot)
+            .join()
+            .expect("snapshot worker panicked")
+            .expect("Quartz topology unavailable");
+        let main = displays.first().expect("main display missing");
+
+        assert!(main.main);
+        assert_eq!((main.x, main.y), (0., 0.));
+        assert!(displays.iter().all(|d| d.width > 0. && d.height > 0.));
+        assert!(displays.iter().all(|d| d.mirrors.is_none_or(|source| {
+            source != d.id && displays.iter().any(|other| other.id == source)
+        })));
+        for display in displays {
+            println!("{display:?}");
+        }
+    }
+}

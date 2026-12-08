@@ -126,8 +126,8 @@ async fn serve_session(
             _ = connection.closed() => return Ok(false),
             result = timeout(START_TIMEOUT, ready) => result??,
         };
-        match result {
-            Ok(display_id) => tracing::info!(display_id, ?kind, ?mode, "capturing desktop display"),
+        let display_id = match result {
+            Ok(display_id) => display_id,
             Err(error) => {
                 tracing::warn!(%error, "could not start native capture");
                 finish_control(
@@ -139,14 +139,17 @@ async fn serve_session(
                 .await?;
                 return Ok(false);
             }
-        }
+        };
+        tracing::info!(display_id, ?kind, ?mode, "capturing desktop display");
         timeout(
             CONTROL_TIMEOUT,
             write_control(&mut control_out, &Control::Started { mode }),
         )
         .await??;
         let video = media.insert(connection.open_video().await?);
-        if let Some(progress) = progress { progress.send_replace(HostProgress::Active { kind, mode }); }
+        if let Some(progress) = progress {
+            progress.send_replace(HostProgress::Active { kind, mode, display_id });
+        }
         let keyframe = capture.keyframe.clone();
         let controls = async {
             loop {
