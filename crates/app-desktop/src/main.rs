@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop;
 
@@ -5,13 +10,22 @@ mod desktop;
 mod preview;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod session;
+#[cfg(all(windows, not(debug_assertions)))]
+mod windows_startup;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(all(windows, not(debug_assertions)))]
+    let startup = windows_startup::Startup::init(&args);
+    #[cfg(not(all(windows, not(debug_assertions))))]
     desktop::init_tracing();
-    match run() {
+    match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            #[cfg(all(windows, not(debug_assertions)))]
+            startup.report_error(&error.to_string());
+            #[cfg(not(all(windows, not(debug_assertions))))]
             eprintln!("{error}");
             std::process::ExitCode::FAILURE
         }
@@ -25,9 +39,8 @@ fn main() -> std::process::ExitCode {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [command, rest @ ..] = args.as_slice() {
+fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
+    if let [command, rest @ ..] = args {
         if command == "--pair" {
             return display_pairing::run_cli(rest);
         }
@@ -36,5 +49,5 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return result.map_err(|error| error as Box<dyn std::error::Error>);
         }
     }
-    desktop::run()
+    desktop::run(args)
 }
