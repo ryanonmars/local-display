@@ -1,8 +1,8 @@
 use super::{Activity, Report, Sink, SinkReport, run_with};
-use crate::session::{Request, SessionResult};
+use crate::session::{ReceiverProgress, Request, SessionResult};
 use display_platform_windows::receiver::{FrameResult, Receiver};
 use display_transport::{PairedEndpoint, video::VideoFrame};
-use std::{cell::RefCell, net::SocketAddr, time::Duration};
+use std::{net::SocketAddr, time::Duration};
 use tokio::sync::watch;
 
 pub async fn run(
@@ -10,48 +10,32 @@ pub async fn run(
     remote: &[SocketAddr],
     request: Request,
     stop: watch::Receiver<bool>,
-    status: impl FnMut(String),
+    status: impl FnMut(ReceiverProgress),
 ) -> SessionResult {
-    let status = RefCell::new(status);
-    run_with(
-        endpoint,
-        remote,
-        request,
-        stop,
-        |message| status.borrow_mut()(message),
-        |mode| {
-            let receiver = Receiver::new(
-                u32::from(mode.width),
-                u32::from(mode.height),
-                mode.refresh_millihertz / 1000,
-            )?;
-            status.borrow_mut()(format!(
-                "Receiving {} × {} at {} Hz",
-                mode.width,
-                mode.height,
-                mode.refresh_millihertz / 1000,
-            ));
-            Ok(WindowsSink {
-                receiver,
-                status: &status,
-                presented: 0,
-                dropped: 0,
-                render_ns: 0,
-            })
-        },
-    )
+    run_with(endpoint, remote, request, stop, status, |mode| {
+        let receiver = Receiver::new(
+            u32::from(mode.width),
+            u32::from(mode.height),
+            mode.refresh_millihertz / 1000,
+        )?;
+        Ok(WindowsSink {
+            receiver,
+            presented: 0,
+            dropped: 0,
+            render_ns: 0,
+        })
+    })
     .await
 }
 
-struct WindowsSink<'a, F> {
+struct WindowsSink {
     receiver: Receiver,
-    status: &'a RefCell<F>,
     presented: u64,
     dropped: u64,
     render_ns: u64,
 }
 
-impl<F: FnMut(String)> WindowsSink<'_, F> {
+impl WindowsSink {
     fn record(&mut self, result: FrameResult) -> Activity {
         self.presented += u64::from(result.presented);
         self.dropped += u64::from(result.dropped);
@@ -63,7 +47,7 @@ impl<F: FnMut(String)> WindowsSink<'_, F> {
     }
 }
 
-impl<F: FnMut(String)> Sink for WindowsSink<'_, F> {
+impl Sink for WindowsSink {
     const EVENT_INTERVAL: Option<Duration> = Some(Duration::from_millis(8));
 
     fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
@@ -81,14 +65,8 @@ impl<F: FnMut(String)> Sink for WindowsSink<'_, F> {
         Ok(Some(self.record(result)))
     }
 
-    fn report(&mut self, report: &Report) -> SinkReport {
+    fn report(&mut self, _: &Report) -> SinkReport {
         let divisor = self.presented.max(1) as f64 * 1e6;
-        self.status.borrow_mut()(format!(
-            "{:.0} FPS · {:.1} Mbps · {:.0} ms RTT",
-            self.presented as f64 / report.elapsed,
-            report.bitrate_mbps,
-            report.path.rtt.as_secs_f64() * 1000.0,
-        ));
         let present = SinkReport {
             frames: self.presented,
             dropped: self.dropped,

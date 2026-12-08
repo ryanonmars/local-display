@@ -11,7 +11,14 @@ use std::ffi::c_int;
 use std::ptr;
 
 unsafe extern "C" {
+    fn ld_prefers_reduced_motion() -> bool;
     fn display_probe_h264(render: bool, output: *mut CVPixelBufferRef) -> c_int;
+}
+
+/// Read the system accessibility preference on the desktop thread.
+pub fn prefers_reduced_motion() -> bool {
+    // SAFETY: The AppKit query takes no foreign pointers.
+    unsafe { ld_prefers_reduced_motion() }
 }
 
 #[derive(Clone, Copy, Debug)]

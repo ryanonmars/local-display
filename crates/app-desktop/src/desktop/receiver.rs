@@ -4,7 +4,7 @@ use super::{
 };
 #[cfg(windows)]
 use crate::session::run_windows_receiver;
-use crate::session::{Request, parse_address};
+use crate::session::{ReceiverProgress, Request, parse_address};
 use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Div, ElementId, FocusHandle, KeyDownEvent, Render, Window, div, prelude::*};
 #[cfg(windows)]
@@ -14,6 +14,21 @@ use tokio::sync::watch;
 
 const MAX_ADDRESS_LENGTH: usize = 64;
 const MODES: [(u16, u16); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+#[derive(Clone, Debug)]
+pub(super) enum PeerSession {
+    #[cfg(target_os = "macos")]
+    Waiting,
+    Connecting,
+    Connected {
+        kind: SessionKind,
+        mode: DisplayMode,
+        stats: Option<String>,
+    },
+    Interrupted,
+    Disconnecting,
+    Failed(String),
+}
 
 pub(super) struct ReceiverControl {
     address: String,
@@ -31,12 +46,13 @@ pub(super) struct ReceiverControl {
     notice: String,
     theme: display_core::config::Appearance,
     active_mode: Option<Request>,
+    peer_state: Option<PeerSession>,
 }
 
 #[derive(Clone)]
 enum Update {
-    Progress(String),
-    Finished(String),
+    Progress(ReceiverProgress),
+    Finished(Result<(), String>),
 }
 
 impl ReceiverControl {
@@ -57,6 +73,7 @@ impl ReceiverControl {
             notice: String::new(),
             theme: Default::default(),
             active_mode: None,
+            peer_state: None,
         };
         receiver.reload_trust(cx);
         cx.on_app_quit(|view, _| {
@@ -87,6 +104,7 @@ impl ReceiverControl {
             self.target = Some(name.to_owned());
             self.expected_pin = Some(pin);
             self.notice.clear();
+            self.peer_state = None;
             self.manual = false;
             cx.notify();
         }
@@ -148,14 +166,12 @@ impl ReceiverControl {
         let address = match parse_address(OsStr::new(&self.address)) {
             Ok(address) => address,
             Err(_) => {
-                self.notice = "Enter a local IP and port, such as 192.168.1.20:45820.".into();
-                cx.notify();
+                self.fail("Enter a local IP and port, such as 192.168.1.20:45820.", cx);
                 return;
             }
         };
         let Some(label) = self.label.clone() else {
-            self.notice = "Pair with the host before connecting.".into();
-            cx.notify();
+            self.fail("Pair with the host before connecting.", cx);
             return;
         };
         let peer = match display_pairing::load_trusted_peer(&label) {
@@ -167,8 +183,10 @@ impl ReceiverControl {
                 peer
             }
             _ => {
-                self.notice = "This device’s trusted identity changed. Select it again.".into();
-                cx.notify();
+                self.fail(
+                    "This device’s trusted identity changed. Select it again.",
+                    cx,
+                );
                 return;
             }
         };
@@ -187,40 +205,50 @@ impl ReceiverControl {
                 refresh_millihertz: self.fps * 1000,
             },
         };
-        let (sender, mut updates) = watch::channel(Update::Progress("Connecting…".into()));
+        let (sender, mut updates) = watch::channel(Update::Progress(ReceiverProgress::Connecting));
         let stop = match begin(routes, peer, request, sender, cx) {
             Ok(stop) => stop,
             Err(error) => {
-                self.notice = error.to_string();
-                cx.notify();
+                self.fail(error.to_string(), cx);
                 return;
             }
         };
         self.stop = Some(stop);
         self.active_pin = Some(pin);
         self.active_mode = Some(request);
+        self.peer_state = Some(PeerSession::Connecting);
         self.notice = "Connecting…".into();
         cx.spawn(async move |view, cx| {
             loop {
                 let update = match updates.changed().await {
                     Ok(()) => updates.borrow_and_update().clone(),
-                    Err(_) => Update::Finished("The receiver worker stopped.".into()),
+                    Err(_) => Update::Finished(Err("The receiver worker stopped.".into())),
                 };
                 let finished = matches!(update, Update::Finished(_));
                 if view
                     .update(cx, |view, cx| {
                         match update {
-                            Update::Progress(message)
-                                if view.stop.as_ref().is_some_and(|stop| !*stop.borrow()) =>
+                            Update::Progress(progress)
+                                if matches!(progress, ReceiverProgress::Disconnecting)
+                                    || view.stop.as_ref().is_some_and(|stop| !*stop.borrow()) =>
                             {
-                                view.notice = message;
+                                view.peer_state = Some(peer_progress(kind, progress));
+                                view.notice = progress.to_string();
                             }
                             Update::Progress(_) => {}
-                            Update::Finished(message) => {
+                            Update::Finished(result) => {
                                 view.stop = None;
                                 view.active_pin = None;
                                 view.active_mode = None;
-                                view.notice = message;
+                                view.peer_state =
+                                    result.as_ref().err().cloned().map(PeerSession::Failed);
+                                view.notice = result.err().unwrap_or_else(|| {
+                                    if view.target.is_some() {
+                                        String::new()
+                                    } else {
+                                        "Display session ended.".into()
+                                    }
+                                });
                             }
                         }
                         cx.notify();
@@ -235,13 +263,36 @@ impl ReceiverControl {
         .detach();
         cx.notify();
     }
+
+    fn fail(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.notice = message.into();
+        self.peer_state = Some(PeerSession::Failed(self.notice.clone()));
+        cx.notify();
+    }
 }
 
 fn finished(result: crate::session::SessionResult) -> Update {
-    Update::Finished(match result {
-        Ok(()) => "Display session ended.".into(),
-        Err(error) => error.to_string(),
-    })
+    Update::Finished(result.map_err(|error| error.to_string()))
+}
+
+fn peer_progress(kind: SessionKind, progress: ReceiverProgress) -> PeerSession {
+    match progress {
+        ReceiverProgress::Connecting | ReceiverProgress::WaitingForFrame => PeerSession::Connecting,
+        ReceiverProgress::Connected(mode) => PeerSession::Connected {
+            kind,
+            mode,
+            stats: None,
+        },
+        ReceiverProgress::Reconnecting(_) => PeerSession::Interrupted,
+        ReceiverProgress::Disconnecting => PeerSession::Disconnecting,
+        // A measured sample still carries the mode if the watch channel
+        // coalesced the earlier Connected event before the UI could read it.
+        ReceiverProgress::Statistics { mode, .. } => PeerSession::Connected {
+            kind,
+            mode,
+            stats: Some(progress.to_string()),
+        },
+    }
 }
 
 #[cfg(windows)]
@@ -299,6 +350,38 @@ impl ReceiverControl {
 
     pub(super) fn show_session(&self) -> bool {
         self.busy() || !self.notice.is_empty()
+    }
+
+    pub(super) fn peer_session(&self, pin: [u8; 32]) -> Option<PeerSession> {
+        if self.expected_pin != Some(pin) || self.target.is_none() {
+            return None;
+        }
+        if self.stop.as_ref().is_some_and(|stop| *stop.borrow()) {
+            return Some(PeerSession::Disconnecting);
+        }
+        self.peer_state.clone()
+    }
+
+    pub(super) fn stop_peer(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
+        if self.active_pin == Some(pin) {
+            self.stop(cx);
+        }
+    }
+
+    pub(super) fn dismiss_peer_error(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
+        if matches!(self.peer_session(pin), Some(PeerSession::Failed(_))) {
+            self.peer_state = None;
+            self.notice.clear();
+            cx.notify();
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(stop) = &self.stop {
+            stop.send_replace(true);
+            self.notice = "Disconnecting…".into();
+            cx.notify();
+        }
     }
 
     pub(super) fn set_mode(&mut self, mode: DisplayMode) {
@@ -378,15 +461,10 @@ impl Render for ReceiverControl {
                     palette,
                 ));
             }
-            panel = panel.child(button("disconnect", "Disconnect", &palette).on_click(
-                cx.listener(|view, _, _, cx| {
-                    if let Some(stop) = &view.stop {
-                        stop.send_replace(true);
-                        view.notice = "Disconnecting…".into();
-                        cx.notify();
-                    }
-                }),
-            ));
+            panel = panel.child(
+                button("disconnect", "Disconnect", &palette)
+                    .on_click(cx.listener(|view, _, _, cx| view.stop(cx))),
+            );
         } else if self.manual || self.notice.is_empty() {
             let focused = self.focus.is_focused(window);
             let (width, height) = MODES[self.mode];
@@ -532,6 +610,7 @@ impl Render for ReceiverControl {
                     Button::Quiet,
                     cx,
                     |view, _, cx| {
+                        view.peer_state = None;
                         view.notice.clear();
                         cx.notify();
                     },
@@ -547,5 +626,43 @@ impl Render for ReceiverControl {
                     .child(self.notice.clone()),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_preserves_the_negotiated_mode_even_when_events_are_coalesced() {
+        let kind = SessionKind::Mirror;
+        let mode = DisplayMode {
+            width: 1280,
+            height: 720,
+            refresh_millihertz: 60_000,
+        };
+        let report = ReceiverProgress::Statistics {
+            mode,
+            frame_fps: 59.0,
+            bitrate_mbps: 4.2,
+            rtt_ms: 3.0,
+        };
+        assert!(
+            matches!(peer_progress(kind, report), PeerSession::Connected {
+            kind: actual_kind, mode: actual_mode, stats
+        } if actual_kind == kind && actual_mode == mode && stats.as_deref() == Some("59 FPS · 4.2 Mbps · 3 ms RTT"))
+        );
+        assert!(matches!(
+            peer_progress(kind, ReceiverProgress::Reconnecting(1)),
+            PeerSession::Interrupted
+        ));
+        assert!(matches!(
+            peer_progress(kind, ReceiverProgress::WaitingForFrame),
+            PeerSession::Connecting
+        ));
+        assert!(matches!(
+            peer_progress(kind, ReceiverProgress::Connected(mode)),
+            PeerSession::Connected { stats: None, .. }
+        ));
     }
 }

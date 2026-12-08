@@ -4,7 +4,7 @@ use gpui::{
     AppContext, AssetSource, Context, Div, ElementId, FontWeight, Rgba, Stateful, Window,
     WindowAppearance, div, prelude::*, px, rgb, svg,
 };
-use std::{borrow::Cow, rc::Rc, time::Duration};
+use std::{borrow::Cow, rc::Rc};
 
 pub(super) const RADIUS: f32 = 7.;
 pub(super) const PANEL_RADIUS: f32 = 10.;
@@ -14,7 +14,6 @@ pub(super) const WINDOW_HEIGHT: f32 = 540.;
 pub(super) const MIN_WINDOW_WIDTH: f32 = 640.;
 pub(super) const MIN_WINDOW_HEIGHT: f32 = 460.;
 pub(super) const PREVIEW_BAR_HEIGHT: f32 = 36.;
-pub(super) const REVEAL_TIME: Duration = Duration::from_millis(125);
 
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
@@ -283,6 +282,30 @@ pub(super) fn settings_row(name: &'static str, description: Option<&str>, p: Pal
                 .when_some(description.map(str::to_owned), |row, text| {
                     row.child(detail(text, p))
                 }),
+        )
+}
+
+pub(super) fn grouped_surface(rows: impl IntoIterator<Item = Div>, p: Palette) -> Div {
+    let outline = Rgba {
+        a: 0.75,
+        ..p.border
+    };
+    let divider = Rgba {
+        a: 0.60,
+        ..p.border
+    };
+    div()
+        .flex()
+        .flex_col()
+        .px_3()
+        .rounded(px(RADIUS))
+        .border_1()
+        .border_color(outline)
+        .bg(p.surface)
+        .children(
+            rows.into_iter().enumerate().map(|(index, row)| {
+                row.when(index > 0, |row| row.border_t_1().border_color(divider))
+            }),
         )
 }
 

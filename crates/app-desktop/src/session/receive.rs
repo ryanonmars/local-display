@@ -6,7 +6,7 @@ pub(super) mod windows;
 #[cfg(target_os = "macos")]
 pub use macos::*;
 
-use super::{Request, SessionResult, wait_for_stop};
+use super::{ReceiverProgress, Request, SessionResult, wait_for_stop};
 use display_protocol::{Codec, Control, DisplayMode, RejectReason, read_control, write_control};
 use display_transport::{
     PairedEndpoint, PeerConnection,
@@ -57,17 +57,13 @@ async fn run_with<S: Sink>(
     routes: &[SocketAddr],
     request: Request,
     mut stop: watch::Receiver<bool>,
-    mut status: impl FnMut(String),
+    mut status: impl FnMut(ReceiverProgress),
     mut start: impl FnMut(DisplayMode) -> SessionResult<S>,
 ) -> SessionResult {
     let mut retries = 0_u32;
     let mut preferred = 0;
+    status(ReceiverProgress::Connecting);
     loop {
-        status(if retries == 0 {
-            "Connecting…".into()
-        } else {
-            format!("Reconnecting (attempt {retries})…")
-        });
         let connection = tokio::select! {
             biased;
             _ = wait_for_stop(&mut stop) => return Ok(()),
@@ -102,6 +98,7 @@ async fn run_with<S: Sink>(
                 if retries > 5 {
                     return Err(error);
                 }
+                status(ReceiverProgress::Reconnecting(retries));
                 let retry = sleep(Duration::from_millis(300 * (1_u64 << (retries - 1))));
                 tokio::select! {
                     _ = wait_for_stop(&mut stop) => return Ok(()),
@@ -137,7 +134,7 @@ async fn receive_session<S: Sink>(
     connection: &PeerConnection,
     request: Request,
     stop: &mut watch::Receiver<bool>,
-    status: &mut impl FnMut(String),
+    status: &mut impl FnMut(ReceiverProgress),
     start: &mut impl FnMut(DisplayMode) -> SessionResult<S>,
 ) -> SessionResult<End> {
     let (mut control_out, mut control_in, reply) = tokio::select! {
@@ -164,10 +161,13 @@ async fn receive_session<S: Sink>(
     // Accepting the media stream can wait for its first frame on the wire.
     let mut video = tokio::select! {
         biased;
-        _ = wait_for_stop(stop) => return stop_session(&mut control_out, &mut control_in).await,
+        _ = wait_for_stop(stop) => {
+            status(ReceiverProgress::Disconnecting);
+            return stop_session(&mut control_out, &mut control_in).await;
+        }
         result = connection.accept_video() => result?,
     };
-    status("Waiting for the first frame…".into());
+    status(ReceiverProgress::WaitingForFrame);
     let mut sink = match start(mode) {
         Ok(sink) => sink,
         Err(error) => {
@@ -176,6 +176,7 @@ async fn receive_session<S: Sink>(
             return Ok(End::SetupFailed(error));
         }
     };
+    status(ReceiverProgress::Connected(mode));
     let mut started = false;
     let mut metrics = ReceiveMetrics::new(connection);
     let mut tick = tokio::time::interval(Duration::from_secs(5));
@@ -207,6 +208,14 @@ async fn receive_session<S: Sink>(
                         let report = metrics.report(connection);
                         let present = sink.report(&report);
                         report.log(&present);
+                        if started {
+                            status(ReceiverProgress::Statistics {
+                                mode,
+                                frame_fps: present.frames as f64 / report.elapsed,
+                                bitrate_mbps: report.bitrate_mbps,
+                                rtt_ms: report.path.rtt.as_secs_f64() * 1e3,
+                            });
+                        }
                     }
                     _ = async {
                         if let Some(interval) = &mut events {
@@ -238,6 +247,7 @@ async fn receive_session<S: Sink>(
     if stopped_by_peer {
         Ok(End::Stopped)
     } else {
+        status(ReceiverProgress::Disconnecting);
         stop_session(&mut control_out, &mut control_in).await
     }
 }
@@ -392,6 +402,8 @@ mod tests {
         };
         let (stop_tx, stop) = watch::channel(false);
         let decoded = Cell::new(0);
+        let native_sink_started = Cell::new(false);
+        let mut progress = Vec::new();
         let host_task = async {
             let connection = host_endpoint.accept().await.unwrap();
             let (mut out, mut input) = connection.accept_control().await.unwrap();
@@ -432,9 +444,15 @@ mod tests {
             &routes,
             request,
             stop,
-            |_| {},
+            |event| {
+                if matches!(event, ReceiverProgress::Connected(_)) {
+                    assert!(native_sink_started.get());
+                }
+                progress.push(event);
+            },
             |accepted| {
                 assert_eq!(accepted, mode);
+                native_sink_started.set(true);
                 Ok(CountingSink(&decoded))
             },
         );
@@ -451,5 +469,14 @@ mod tests {
         .unwrap();
         result.unwrap();
         assert_eq!(decoded.get(), 1);
+        assert!(matches!(
+            progress.as_slice(),
+            [
+                ReceiverProgress::Connecting,
+                ReceiverProgress::WaitingForFrame,
+                ReceiverProgress::Connected(accepted),
+                ReceiverProgress::Disconnecting,
+            ] if *accepted == mode
+        ));
     }
 }
