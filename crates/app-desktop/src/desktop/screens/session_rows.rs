@@ -119,7 +119,93 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn active_device_row(
+    fn display_card_art(
+        &self,
+        pin: Pin,
+        device: &crate::desktop::PairedDevice,
+        p: Palette,
+        phase: motion::Phase,
+        motion_enabled: bool,
+    ) -> Div {
+        let platform = known_platform(device).or_else(|| self.available.get(&pin).map(|a| a.os));
+        let computer = match platform {
+            Some(OperatingSystem::Mac) => motion::Computer::Laptop,
+            Some(OperatingSystem::Windows) => motion::Computer::Monitor,
+            _ => motion::Computer::Display,
+        };
+        let id = device_id("display-illustration", pin);
+        let id = self.preview.as_ref().map_or_else(
+            || id.clone(),
+            |preview| gpui::SharedString::from(format!("{id}-{}", preview.playback)),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .px_3()
+            .pt_3()
+            .pb_3()
+            .bg(p.elevated)
+            .child(motion::illustrated_link(
+                p,
+                phase,
+                motion_enabled,
+                id,
+                computer,
+                true,
+            ))
+            .child(
+                div()
+                    .w(px(328.))
+                    .flex()
+                    .justify_between()
+                    .child(computer_label(
+                        self.config.device_name(),
+                        "This computer",
+                        p,
+                    ))
+                    .child(computer_label(
+                        &device.name,
+                        platform.map_or("Trusted display", OperatingSystem::label),
+                        p,
+                    )),
+            )
+    }
+
+    pub(super) fn available_display_card(
+        &self,
+        pin: Pin,
+        p: Palette,
+        busy: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let Some(device) = self.trusted.get(&pin) else {
+            return div();
+        };
+        display_card(p)
+            .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false))
+            .child(
+                card_footer(p)
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(status("Available", p.muted))
+                            .child(detail("Local network", p)),
+                    )
+                    .when(!busy, |footer| {
+                        footer.child(button(
+                            device_id("connect", pin),
+                            "Connect…",
+                            p,
+                            Button::Primary,
+                            cx,
+                            move |view, _, cx| view.open_connection(pin, cx),
+                        ))
+                    }),
+            )
+    }
+
+    pub(super) fn active_display_card(
         &self,
         pin: Pin,
         session: PeerSession,
@@ -138,11 +224,15 @@ impl Desktop {
                 "Waiting for receiver",
                 "Select this Mac in Displays on the receiving computer.".into(),
                 p.accent,
-                Phase::Connecting,
+                Phase::Idle,
             ),
             Connecting => (
                 "Connecting",
-                "Preparing the display.".into(),
+                if self.kind == SessionKind::Extend {
+                    "Preparing the extended display.".into()
+                } else {
+                    "Preparing display mirroring.".into()
+                },
                 p.accent,
                 Phase::Connecting,
             ),
@@ -175,12 +265,6 @@ impl Desktop {
                 Phase::Disconnecting,
             ),
             Failed(error) => ("Connection failed", error.clone(), p.error, Phase::Failed),
-        };
-        let link_id = device_id("session-link", pin);
-        let link_id = if let Some(preview) = &self.preview {
-            gpui::SharedString::from(format!("{link_id}-{}", preview.playback))
-        } else {
-            link_id
         };
         let actions = div().flex().items_center().gap_1().flex_shrink_0();
         let actions = match session {
@@ -217,25 +301,24 @@ impl Desktop {
                 move |view, _, cx| view.stop_peer(pin, cx),
             )),
         };
-        div()
-            .flex()
-            .flex_col()
-            .pb_3()
+        display_card(p)
+            .child(self.display_card_art(pin, device, p, phase, motion_enabled))
             .child(
-                self.device_row(&device.name, known_platform(device), "Local network", p)
-                    .child(actions),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(motion::link(p, phase, motion_enabled, link_id))
+                card_footer(p)
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
-                            .child(status(label, color))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(status(label, color))
+                                    .when(matches!(session, Connected { .. }), |row| {
+                                        row.child(detail("Local network", p).truncate())
+                                    }),
+                            )
                             .child(detail(copy, p)),
                     )
                     .when(matches!(session, Connected { .. }), |row| {
@@ -257,7 +340,8 @@ impl Desktop {
                             )
                             .flex_shrink_0(),
                         )
-                    }),
+                    })
+                    .child(actions),
             )
             .when_some(
                 if self.show_statistics {
@@ -274,8 +358,8 @@ impl Desktop {
                     });
                     row.child(motion::reveal(
                         div()
-                            .mt_2()
-                            .pt_2()
+                            .mx_3()
+                            .py_2()
                             .border_t_1()
                             .border_color(p.border)
                             .when(self.preview.is_some(), |panel| {
@@ -289,6 +373,42 @@ impl Desktop {
                 },
             )
     }
+}
+
+fn computer_label(name: &str, platform: &str, p: Palette) -> Div {
+    div()
+        .w(px(124.))
+        .text_center()
+        .child(
+            div()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate()
+                .child(name.to_owned()),
+        )
+        .child(detail(platform.to_owned(), p))
+}
+
+fn display_card(p: Palette) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .overflow_hidden()
+        .rounded(px(design::PANEL_RADIUS))
+        .border_1()
+        .border_color(p.border)
+        .bg(p.surface)
+}
+
+fn card_footer(p: Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .min_h(px(48.))
+        .gap_2()
+        .px_3()
+        .py_2()
+        .border_t_1()
+        .border_color(p.border)
 }
 
 pub(super) fn device_id(prefix: &str, pin: Pin) -> gpui::SharedString {

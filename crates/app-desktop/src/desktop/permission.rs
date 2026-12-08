@@ -33,6 +33,7 @@ impl Preferences {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn had_access(self) -> bool {
         self.had_access
     }

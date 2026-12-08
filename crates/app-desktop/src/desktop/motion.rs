@@ -1,4 +1,8 @@
-use super::design::{self, Palette};
+mod artwork;
+
+use super::design::Palette;
+use artwork::computer_art;
+pub(super) use artwork::{Computer, computer, computer_asset};
 use gpui::{
     Animation, AnyElement, App, Bounds, Div, ElementId, IntoElement, PathBuilder, Pixels, Point,
     Rgba, Task, Window, canvas, div, fill, point, prelude::*, px, size,
@@ -14,7 +18,8 @@ pub(super) const MODAL: Duration = Duration::from_millis(180);
 pub(super) const DEVICE: Duration = Duration::from_millis(180);
 pub(super) const FEEDBACK: Duration = Duration::from_millis(300);
 pub(super) const EXPAND: Duration = Duration::from_millis(180);
-const LINK_CYCLE: Duration = Duration::from_millis(1300);
+const LINK_CYCLE: Duration = Duration::from_millis(1560);
+const LINK_TRAVEL: Duration = Duration::from_millis(1120);
 const LINK_TICK: Duration = Duration::from_millis(42);
 
 pub(super) fn enabled(window: &Window, reduce_motion_override: Option<bool>) -> bool {
@@ -92,6 +97,7 @@ impl RenderOnce for Reveal {
 pub(super) enum Phase {
     Idle,
     Pairing,
+    Paired,
     Connecting,
     Connected,
     Interrupted,
@@ -103,6 +109,7 @@ impl Phase {
     fn animation(self) -> Option<(&'static str, Animation)> {
         match self {
             Self::Pairing => Some(("pairing", Animation::new(LINK_CYCLE).repeat())),
+            Self::Paired => Some(("paired", Animation::new(FEEDBACK).with_easing(ease_out))),
             Self::Connecting => Some(("connecting", Animation::new(LINK_CYCLE).repeat())),
             Self::Connected => Some(("connected", Animation::new(FEEDBACK).with_easing(ease_out))),
             Self::Disconnecting => Some((
@@ -115,19 +122,23 @@ impl Phase {
     }
 }
 
-/// Two devices and a status link. GPUI paints SVG tiles and solid quads into
-/// its regular GPU scene. The pulse changes paint coordinates only.
-pub(super) fn link(
+/// Two devices and their status link. The chassis and wallpapers enter GPUI's
+/// image cache as SVGs. The pulse itself changes only a few painted quads.
+pub(super) fn illustrated_link(
     p: Palette,
     phase: Phase,
     enabled: bool,
     id: impl Into<ElementId>,
+    remote: Computer,
+    wide: bool,
 ) -> AnyElement {
     LinkIllustration {
         p,
         phase,
         enabled,
         id: id.into(),
+        remote,
+        wide,
     }
     .into_any_element()
 }
@@ -138,6 +149,8 @@ struct LinkIllustration {
     phase: Phase,
     enabled: bool,
     id: ElementId,
+    remote: Computer,
+    wide: bool,
 }
 
 impl RenderOnce for LinkIllustration {
@@ -145,7 +158,7 @@ impl RenderOnce for LinkIllustration {
         let progress = self.phase.animation().and_then(|(key, animation)| {
             fraction((self.id, key), self.enabled, animation, window, cx)
         });
-        illustration(self.p, self.phase, progress)
+        illustration(self.p, self.phase, progress, self.remote, self.wide)
     }
 }
 
@@ -178,24 +191,38 @@ fn fraction(
     }
     if animation.oneshot {
         window.request_animation_frame();
-    } else {
-        // The pulse travels only 34 points. Cap its refresh rate independently
-        // of the monitor and cancel the timer when this phase leaves the scene.
-        let mut tick = track.tick.borrow_mut();
-        if tick.as_ref().is_none_or(|(deadline, _)| now >= *deadline) {
-            let view = window.current_view();
-            let task = window.spawn(cx, async move |cx| {
-                cx.background_executor().timer(LINK_TICK).await;
-                let _ = cx.update(|window, cx| {
-                    if window.is_window_active() {
-                        cx.notify(view);
-                    }
-                });
-            });
-            *tick = Some((now + LINK_TICK, task));
-        }
+        return Some((animation.easing)(elapsed));
     }
-    Some((animation.easing)(elapsed.fract()))
+
+    // Present only while the pulse is visible. Once it has faded into the
+    // destination, schedule a single wakeup at the start of the next pass.
+    let (progress, delay) = pulse_sample(elapsed.fract());
+    let mut tick = track.tick.borrow_mut();
+    if tick.as_ref().is_none_or(|(deadline, _)| now >= *deadline) {
+        let view = window.current_view();
+        let task = window.spawn(cx, async move |cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = cx.update(|window, cx| {
+                if window.is_window_active() {
+                    cx.notify(view);
+                }
+            });
+        });
+        *tick = Some((now + delay, task));
+    }
+    Some(progress)
+}
+
+fn pulse_sample(cycle_fraction: f32) -> (f32, Duration) {
+    let elapsed = LINK_CYCLE.mul_f32(cycle_fraction);
+    if elapsed < LINK_TRAVEL {
+        (
+            elapsed.as_secs_f32() / LINK_TRAVEL.as_secs_f32(),
+            LINK_TICK.min(LINK_TRAVEL - elapsed),
+        )
+    } else {
+        (1., LINK_TICK.max(LINK_CYCLE - elapsed))
+    }
 }
 
 struct Track {
@@ -203,46 +230,38 @@ struct Track {
     tick: RefCell<Option<(Instant, Task<()>)>>,
 }
 
-fn illustration(p: Palette, phase: Phase, progress: Option<f32>) -> Div {
+fn illustration(
+    p: Palette,
+    phase: Phase,
+    progress: Option<f32>,
+    remote: Computer,
+    wide: bool,
+) -> Div {
     let fraction = progress.unwrap_or(1.);
     let illumination = match phase {
-        Phase::Connected => fraction,
-        Phase::Disconnecting => 1. - fraction,
+        Phase::Paired | Phase::Connected => fraction,
         _ => 0.,
+    };
+    let (computer_width, link_width, height) = if wide {
+        (124., 80., 92.)
+    } else {
+        (110., 62., 82.)
     };
     div()
         .flex()
         .items_center()
         .flex_shrink_0()
-        .child(tile("laptop", p.elevated, p.secondary, p))
+        .h(px(height))
+        .child(computer(p, Computer::Laptop, true, computer_width))
         .child(
             canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| paint_link(bounds, p, phase, progress, window),
             )
-            .w(px(46.))
-            .h(px(36.)),
+            .w(px(link_width))
+            .h_full(),
         )
-        .child(tile(
-            "display",
-            p.elevated.blend(alpha(p.tint, illumination)),
-            p.secondary.blend(alpha(p.accent, illumination)),
-            p,
-        ))
-}
-
-fn tile(glyph: &'static str, background: Rgba, foreground: Rgba, p: Palette) -> Div {
-    div()
-        .size(px(36.))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(design::RADIUS))
-        .border_1()
-        .border_color(p.border)
-        .bg(background)
-        .child(design::icon(glyph, foreground, 23.))
+        .child(computer_art(remote, p, computer_width, illumination))
 }
 
 fn paint_link(
@@ -252,19 +271,19 @@ fn paint_link(
     progress: Option<f32>,
     window: &mut Window,
 ) {
-    let center = bounds.center();
-    let width = bounds.size.width - px(12.);
+    let center = point(bounds.center().x, bounds.center().y - px(6.));
+    let width = bounds.size.width - px(8.);
     let fraction = progress.unwrap_or(1.);
     let color = match phase {
         Phase::Idle | Phase::Failed | Phase::Interrupted => p.border,
         Phase::Pairing | Phase::Connecting => p.border.blend(alpha(p.accent, 0.44)),
-        Phase::Connected => p.border.blend(alpha(p.accent, fraction * 0.65)),
+        Phase::Paired | Phase::Connected => p.border.blend(alpha(p.accent, fraction * 0.65)),
         Phase::Disconnecting => p.border.blend(alpha(p.accent, (1. - fraction) * 0.65)),
     };
 
     if phase == Phase::Idle {
-        for offset in [-8., 0., 8.] {
-            paint_dot(point(center.x + px(offset), center.y), 2., color, window);
+        for offset in [-13., 0., 13.] {
+            paint_dot(point(center.x + px(offset), center.y), 2.5, color, window);
         }
     } else {
         let track = Bounds::centered_at(center, size(width, px(1.5)));
@@ -276,25 +295,32 @@ fn paint_link(
             if let Some(fraction) = progress {
                 let travel = fraction * 2. - 1.;
                 let x = center.x + width * (travel * 0.5);
-                let intensity = (1. - travel.abs()).sqrt();
-                paint_dot(
-                    point(x, center.y),
-                    8.,
-                    alpha(p.accent, intensity * 0.19),
-                    window,
-                );
-                paint_dot(point(x, center.y), 3., alpha(p.accent, intensity), window);
+                let intensity = 1. - travel.abs().powi(4);
+                if intensity > 0. {
+                    paint_dot(
+                        point(x, center.y),
+                        13.,
+                        alpha(p.accent, intensity * 0.22),
+                        window,
+                    );
+                    paint_dot(point(x, center.y), 4.5, alpha(p.accent, intensity), window);
+                }
             } else {
-                paint_dot(center, 3., p.accent, window);
+                paint_dot(center, 4., p.accent, window);
             }
         }
-        Phase::Connected | Phase::Failed => {
-            let connected = phase == Phase::Connected;
-            let color = alpha(if connected { p.success } else { p.error }, fraction);
-            paint_dot(center, 14., alpha(p.surface, fraction), window);
+        Phase::Paired | Phase::Connected | Phase::Failed => {
+            let ink = match phase {
+                Phase::Paired => p.accent,
+                Phase::Connected => p.success,
+                _ => p.error,
+            };
+            let color = alpha(ink, fraction);
+            paint_dot(center, 21., alpha(p.surface, fraction), window);
+            paint_dot(center, 19., alpha(ink, fraction * 0.11), window);
             let mut mark = PathBuilder::stroke(px(1.45));
             let at = |x, y| point(center.x + px(x), center.y + px(y));
-            if connected {
+            if phase != Phase::Failed {
                 mark.move_to(at(-3.5, 0.));
                 mark.line_to(at(-1., 2.5));
                 mark.line_to(at(3.6, -2.4));
@@ -328,13 +354,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pulse_moves_then_parks_until_the_next_traversal() {
+        let (moving, moving_tick) = pulse_sample(0.30);
+        let (parked, parked_tick) = pulse_sample(0.80);
+        assert!((0. ..1.).contains(&moving));
+        assert_eq!(parked, 1.);
+        assert!(parked_tick > moving_tick);
+        assert_eq!(pulse_sample(0.).0, 0.);
+    }
+
+    #[test]
     fn only_in_progress_link_phases_repeat() {
         assert!(Phase::Idle.animation().is_none());
         assert!(Phase::Interrupted.animation().is_none());
         for phase in [Phase::Pairing, Phase::Connecting] {
             assert!(!phase.animation().unwrap().1.oneshot);
         }
-        for phase in [Phase::Connected, Phase::Disconnecting, Phase::Failed] {
+        for phase in [
+            Phase::Paired,
+            Phase::Connected,
+            Phase::Disconnecting,
+            Phase::Failed,
+        ] {
             assert!(phase.animation().unwrap().1.oneshot);
         }
     }

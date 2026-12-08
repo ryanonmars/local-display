@@ -1,4 +1,7 @@
-use super::{AvailableDevice, Desktop, Dialog, OperatingSystem, Page, PairedDevice, Pin};
+use super::{
+    AvailableDevice, Desktop, Dialog, OperatingSystem, Page, PairedDevice, Pin,
+    arrangement::{Arrangement, PreviewLayout},
+};
 use display_pairing::DevicePlatform;
 use gpui::Context;
 use std::time::Duration;
@@ -35,6 +38,13 @@ pub(super) const SCENARIOS: &[&str] = &[
     "Waiting for confirmation",
     "Pairing expired",
     "Disconnecting",
+    "Arrangement · left",
+    "Arrangement · right",
+    "Arrangement · above",
+    "Arrangement · below",
+    "Multiple host displays",
+    "Different display sizes",
+    "Arrangement · mirror",
 ];
 
 #[derive(Clone, Copy, Default)]
@@ -98,6 +108,7 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     preview.overlay = None;
     preview.session = None;
     view.dialog = None;
+    view.arrangement = Arrangement::default();
     view.pair_candidate = None;
     view.page = Page::Displays;
     view.advanced = false;
@@ -106,10 +117,11 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     view.kind = view.config.default_kind;
     view.mode = view.config.default_mode;
     view.destination = None;
+    view.illustration_peer = None;
     view.notice = None;
     view.trusted.clear();
     view.available.clear();
-    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22 | 27) {
+    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22 | 27..=34) {
         fixture(
             view,
             STUDIO,
@@ -181,11 +193,50 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
             preview.session = Some(Session::Disconnecting);
             view.destination = Some(STUDIO);
         }
+        28..=34 => {
+            let layout = [
+                PreviewLayout::Left,
+                PreviewLayout::Right,
+                PreviewLayout::Above,
+                PreviewLayout::Below,
+                PreviewLayout::Multiple,
+                PreviewLayout::DifferentSizes,
+                PreviewLayout::Mirror,
+            ][index - 28];
+            view.arrangement = Arrangement::preview(layout);
+            if let Some((width, height)) = view.arrangement.preview_remote_resolution() {
+                view.mode.width = width;
+                view.mode.height = height;
+            }
+            view.destination = Some(STUDIO);
+            view.dialog = Some(Dialog::Arrangement);
+            preview.session = Some(if matches!(layout, PreviewLayout::Mirror) {
+                Session::Mirror
+            } else {
+                Session::Extend
+            });
+        }
         _ => {}
     }
 }
 
 impl Desktop {
+    pub(super) fn open_preview_arrangement(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        if preview.index < 28 {
+            let layout = if matches!(preview.session, Some(Session::Mirror)) {
+                PreviewLayout::Mirror
+            } else {
+                PreviewLayout::Right
+            };
+            self.arrangement = Arrangement::preview(layout);
+        }
+        self.dialog = Some(Dialog::Arrangement);
+        cx.notify();
+    }
+
     pub(super) fn run_preview_steps(
         &mut self,
         steps: &[(Duration, Session)],
@@ -227,7 +278,7 @@ impl Desktop {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        if matches!(index, 5..=11 | 25 | 26) {
+        if matches!(index, 5..=11 | 25 | 26 | 28..=34) {
             if self.shown_modal.is_some() {
                 let playback = preview.playback;
                 self.dialog = None;

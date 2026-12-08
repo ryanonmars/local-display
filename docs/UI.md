@@ -12,7 +12,7 @@ The macOS receiver displays the GPU-backed image independently of the control wi
 
 ## Device workflows
 
-- **Displays** shows reachable, compatible devices after exact mutual authentication. Choose **Connect…** to open compact connection setup. Extend and Mirror have separate icons. The receiver selects output resolution and refresh rate. Connection status and controls stay with the selected device. The receiver’s Stats disclosure shows sampled submission rate, bitrate, and QUIC RTT.
+- **Displays** shows reachable, compatible devices after exact mutual authentication. Select a device in the grouped list to feature it in the connection card. The illustrations show connection state, while **Arrangement** shows screen positions. Choose **Connect…** to set the mode, resolution, and refresh rate. The receiver’s **Stats** disclosure shows sampled submission rate, bitrate, and QUIC RTT.
 - **My Devices** includes offline devices. Open device details from the row to assign a local nickname or forget the trust relationship on this installation.
 - **Add Device** opens a temporary pairing sheet. Open it on both computers and approve the eight-digit match on both screens. Paired and available devices appear automatically.
 - **Settings** uses grouped preference rows for the device name, appearance, and display defaults. On macOS, **Privacy & security** shows Screen Recording status. The separate **Diagnostics** view contains the local Mac test, manual connection, and build information.
@@ -20,6 +20,10 @@ The macOS receiver displays the GPU-backed image independently of the control wi
 Upgrade both computers to use automatic availability. The redesigned app reads existing trust records, so previously paired devices keep their local trust. A peer running the earlier build needs to upgrade before it can answer the availability check.
 
 See the [discovery lifecycle](ARCHITECTURE.md#device-availability-and-trusted-devices) and [trust model](SECURITY.md#device-identity-and-trust).
+
+## Display arrangement
+
+Choose **Arrangement** in Displays on macOS. The sheet reads Quartz’s global display bounds on a background worker while open. The rectangles use logical desktop coordinates and the selected display’s inspector reports backing-pixel resolution when available. The active Local Display extension is identified by the exact display ID being captured. macOS displays without an available model name use a built-in or numbered label. A Local Display mirror session uses the source display’s existing position. The production sheet is read-only while the intermittent virtual display activation and cleanup behavior is under investigation. [Quartz display bounds](https://developer.apple.com/documentation/coregraphics/cgdisplaybounds%28_%3A%29) · [Prior macOS activation evidence](testing/test-results.md#mac-restart-during-follow-up-mode-checks)
 
 ## Design preview
 
@@ -29,12 +33,12 @@ Launch a separate preview instance of the built macOS bundle.
 open -n -a "$PWD/target/dev/Local Display.app" --args --design-preview
 ```
 
-From a development checkout, use `cargo run --locked -p display-desktop -- --design-preview`. Choose one of the 28 scenarios in the toolbar below the workspace, or use the arrow buttons to step through them. Use the appearance button to switch between System, Light, and Dark. The window adds 36 points for the toolbar to preserve the production viewport. Command–0 on macOS or Ctrl–0 on Windows toggles between the default and minimum layout sizes. Command–Shift–P on macOS or Ctrl–Shift–P on Windows shows or hides the toolbar. Replay or Command–R (Ctrl–R on Windows) runs the selected transition again. The Motion control toggles reduced motion for the preview. Scenarios include device availability, pairing, connection and permission states, device details, revocation, and receiver controls and statistics.
+From a development checkout, use `cargo run --locked -p display-desktop -- --design-preview`. Choose one of the 35 scenarios in the toolbar or step through with the arrow buttons. The window adds 36 points for the toolbar to preserve the production viewport. Command–0 on macOS or Ctrl–0 on Windows toggles between default and minimum sizes. Command–Shift–P or Ctrl–Shift–P shows or hides the toolbar. **Replay** or Command–R (Ctrl–R on Windows) replays the selected transition. The appearance and motion controls let you compare light, dark, and reduced motion. Arrangement fixtures include four relative positions, multiple host screens, mixed sizes, and mirroring. Drag the remote display to a host edge or focus it and use the arrow keys. Replay resets the arrangement fixture.
 
 The preview creates only in-memory fixtures and renders them through the application views. Preview interactions update those fixtures for the life of the process. It uses no live networking, virtual displays, permission requests, trust storage or user preference writes. Preview statistics are simulated. Use the [compatibility matrix](COMPATIBILITY.md) for native and physical verification.
 
 ## Motion
 
-GPUI 0.2.2 renders the connection illustration with cached vector icons and small GPU-painted paths and quads. The 1.3-second pulse runs during pairing confirmation and connection establishment while the control window is active. The pulse requests at most one frame every 42 ms. Successful connections settle after a 300 ms confirmation. An interrupted connection remains static until the session reports a new state. Navigation, sheets, and disclosures use short opacity reveals. Hover and pressed feedback use GPUI’s immediate styles.
+GPUI 0.2.2 caches the original laptop, monitor, and generic display artwork from embedded SVG assets. A GPU-painted copper pulse moves between the illustrations during pairing confirmation and connection establishment while the control window is active. It requests frames at 42 ms intervals while visible and rests for 440 ms between passes. Pairing confirmation and live sessions use distinct success indicators. Successful connections settle after a 300 ms confirmation, and interruption returns the link to a static state. Navigation, sheets, and disclosures use short opacity reveals.
 
 The production UI follows AppKit’s Reduce Motion preference on macOS and queries client-area animations on Windows. Reduced Motion keeps the same states and actions with stationary illustrations. Preview settings affect only the preview process. [GPUI animation API](https://docs.rs/gpui/0.2.2/gpui/struct.Animation.html) · [AppKit Reduce Motion](https://developer.apple.com/documentation/appkit/nsworkspace/accessibilitydisplayshouldreducemotion) · [Windows client-area animations](https://learn.microsoft.com/en-us/windows/win32/winauto/client-area-animation)

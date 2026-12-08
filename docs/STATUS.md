@@ -8,6 +8,8 @@ The compatibility matrix and test log distinguish redesigned UI checks from the 
 
 Displays and My Devices now share the grouped Settings surfaces. Pairing and connection setup open as sheets. Session status sits on the device row, with optional receiver statistics. Design Preview includes 28 states with replay and a reduced-motion comparison. [Motion and preview controls](UI.md#design-preview) · [macOS verification](testing/test-results.md#desktop-motion-and-connection-states)
 
+Displays and pairing now use larger computer illustrations. macOS has a read-only arrangement sheet, and Design Preview adds seven draggable or mirrored layouts. The signed app and native 720p/60 regressions confirmed read-only geometry and display removal. [Arrangement](UI.md#display-arrangement) · [Release motion measurements](testing/test-results.md#illustrated-displays-and-arrangement)
+
 ## First physical Mac-to-Windows session
 
 Automatic Wi-Fi discovery and eight-digit interactive pairing worked on the Apple Silicon Mac and Windows 11 PC. The 720p/60 extended desktop was visually confirmed and ran for ten minutes without disconnecting. Windows reported hardware decode and Direct3D presentation at 1080p/60 and 1440p/60 as well. The user described the experience as noticeably glitchy, with visible frame drops and inconsistent responsiveness. [Physical test results](testing/test-results.md#physical-mac-to-windows-wi-fi)
