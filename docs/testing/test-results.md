@@ -1,5 +1,24 @@
 # Test results
 
+## Preview.3 connection and pipeline diagnostics
+
+The locked macOS workspace build, strict Clippy, workspace tests and six opt-in native tests passed. The native tests covered hardware VideoToolbox and Metal, positioning an AppKit window on a virtual display, display recreation across available modes, and cleanup after SIGKILL. The final signed bundle passed three repeated 720p lifecycle cycles and restored the baseline display topology every time. In those cycles, 96 frame IDs matched across capture and encode, QUIC write, and receiver handling. A short idle sample of the production window showed 1.2–1.8% CPU and 56 MB of process memory in macOS top. The Windows x64 release cross-built with the locked dependencies and the documented GPUI shader build patch. Cross-target strict Clippy passed. The PE has the AMD64 machine type, Windows GUI subsystem, and an embedded GPUI manifest. The executable imports the Windows UCRT, Media Foundation, Direct3D, DXGI, DirectWrite, the system D3D compiler and ICU. This pass had no physical Windows runtime.
+
+The same Apple M3 Pro Mac hosted and received a real AppKit window over authenticated loopback at three modes. The window was placed on the independent virtual display. Static text, scrolling, motion and video ran for 20 seconds each at 720p and 1080p, and 24 seconds each at 1440p. Quartz verified each independent display and its disappearance after the process stopped. During video playback, complete five-second report windows produced these means. The last-column latency describes the one-process capture-to-scene sample at each report, before physical presentation.
+
+| Build and mode | Capture FPS | Encode FPS | Decode FPS | Scene FPS | Video Mbps | Encode ms | Decode ms | Capture-to-scene ms p50 / p95 / max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Preview.2, 1440p/60 | 56.8 | 56.8 | 56.8 | 55.8 | 38.7 | 22.6 | 2.6 | One sample, 29.7 |
+| Preview.3, 720p/60 | 56.8 | 56.8 | 56.8 | 56.8 | 6.3 | 7.2 | 1.8 | 15.1 / 18.7 / 18.7 |
+| Preview.3, 1080p/60 | 55.7 | 55.7 | 55.7 | 54.9 | 25.0 | 13.9 | 2.2 | 22.9 / 25.1 / 25.1 |
+| Preview.3, 1440p/60 | 55.2 | 55.2 | 55.2 | 54.2 | 44.7 | 24.3 | 3.4 | 38.5 / 40.9 / 40.9 |
+
+The new playback samples logged 0, 10 and 19 scene drops respectively. Mean process CPU was 30.6%, 37.7% and 53.6% of one core. Mean RSS was 89.7, 108.2 and 117.7 MiB. The shorter 1440p preview.2 playback run reported 35.8% CPU and 116.1 MiB RSS. It supplied one full five-second frame window. These separate runs at different observed bitrates do not isolate an instrumentation cost. The 1440p preview.3 receiver measured 3.3 ms mean loopback RTT during playback. No GPU utilization or full display latency was measured.
+
+The historical Windows decoder turnaround (~333 ms at 1440p) covered enqueue to collected output, including H.264 preparation, pending input, Media Foundation calls and wait for decoder output. An asynchronous transform signals readiness. The synchronous fallback can block on the receiver worker that also reads media and services D3D. ScreenCaptureKit draws the cursor into the captured video, so cursor delay shares every media stage. The workload needed to locate the current Windows delay has to run on that GPU. [Microsoft asynchronous MFT contract](https://learn.microsoft.com/en-us/windows/win32/medfound/asynchronous-mfts) · [Microsoft basic MFT processing model](https://learn.microsoft.com/en-us/windows/win32/medfound/basic-mft-processing-model) · [Apple ScreenCaptureKit](https://developer.apple.com/videos/play/wwdc2022/10155/)
+
+Changes avoid a full H.264 framing copy, avoid redundant busy-present blits, suspend synchronous output checks after MF_E_TRANSFORM_NEED_MORE_INPUT until new input, and bound outstanding decoder work to 64 submissions with a fresh authenticated session and keyframe on recovery. The cap is an overload safeguard rather than a latency target. The sender retains its bounded frame queue and dependent-frame recovery. Per-frame tracing correlates IDs across endpoints while elapsed time stays local to the operating system that recorded it. Private data and desktop content stay out of exported reports. Physical Windows before-and-after comparisons, animation cost during a real two-computer connection, path capacity, adaptive bitrate and full motion-to-photon measurements remain open. [Windows Wi-Fi retest](windows-receiver.md)
+
 Entries record the state of the project at the time of each test. See the [compatibility matrix](../COMPATIBILITY.md) for current verification status.
 
 First development session, 2026-12-06 local time. Apple M3 Pro, macOS 27.0 (26A428), Xcode 27.2 (27B52), Rust 1.100.1. Run commands from the repository root.
