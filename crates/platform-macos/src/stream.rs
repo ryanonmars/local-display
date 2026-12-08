@@ -31,6 +31,7 @@ pub struct CaptureMetrics {
     pub encoder_dropped: u64,
     pub queue_dropped: u64,
     pub queue_depth: u64,
+    pub encoder_pending: u64,
 }
 
 #[derive(Debug)]
@@ -88,6 +89,7 @@ impl fmt::Display for StreamError {
 impl std::error::Error for StreamError {}
 
 unsafe extern "C" {
+    fn ld_process_usage(cpu_ns: *mut u64, resident_bytes: *mut u64) -> u32;
     fn ld_capture_access_available() -> bool;
     fn ld_request_capture_access() -> bool;
     fn ld_main_display_id() -> u32;
@@ -139,6 +141,18 @@ pub fn main_display_id() -> u32 {
 pub fn monotonic_ns() -> u64 {
     // SAFETY: Parameterless CoreMedia host clock read.
     unsafe { ld_media_monotonic_ns() }
+}
+
+/// Return total CPU time and current resident memory of the application process.
+pub fn process_usage() -> (Option<u64>, Option<u64>) {
+    let mut cpu_ns = 0;
+    let mut resident_bytes = 0;
+    // SAFETY: Both outputs are valid writable values for the entire native call.
+    let available = unsafe { ld_process_usage(&mut cpu_ns, &mut resident_bytes) };
+    (
+        (available & 1 != 0).then_some(cpu_ns),
+        (available & 2 != 0).then_some(resident_bytes),
+    )
 }
 
 pub struct Capture(NonNull<c_void>);

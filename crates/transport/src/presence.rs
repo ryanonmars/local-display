@@ -1,6 +1,7 @@
 //! A reachability exchange separate from streaming and first-time pairing.
 
 use super::{Identity, TLS_NAME, TransportError, TrustedPeer, fingerprint, is_local_route};
+use display_protocol::{DisplayMode, SessionKind};
 use quinn::{Connection, Endpoint, Incoming, TransportConfig, VarInt};
 use rustls::{RootCertStore, pki_types::CertificateDer, server::WebPkiClientVerifier};
 use std::{collections::BTreeMap, future::Future, io, net::SocketAddr, sync::Arc, time::Duration};
@@ -9,7 +10,75 @@ use tokio::time::timeout;
 const ALPN: &[u8] = b"local-display-presence/1";
 const REQUEST: &[u8; 4] = b"LDP?";
 const DEADLINE: Duration = Duration::from_secs(2);
+const OFFER_PREFIX: &[u8; 4] = b"LDO?";
+const OFFER_BYTES: usize = 13;
+pub const OFFER_TIMEOUT: Duration = Duration::from_secs(25);
 type Pins = BTreeMap<[u8; 32], TrustedPeer>;
+
+/// An invitation from a mutually authenticated host. The source is the address
+/// of the QUIC peer, and never taken from an advertised or user-supplied field.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DisplayOffer {
+    pub pin: [u8; 32],
+    pub source: SocketAddr,
+    pub kind: SessionKind,
+    pub mode: DisplayMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum OfferReply {
+    Accepted = 1,
+    Declined = 2,
+    Busy = 3,
+    Unsupported = 4,
+    Expired = 5,
+}
+
+impl OfferReply {
+    fn decode(bytes: &[u8]) -> Result<Self, TransportError> {
+        match bytes {
+            [1] => Ok(Self::Accepted),
+            [2] => Ok(Self::Declined),
+            [3] => Ok(Self::Busy),
+            [4] => Ok(Self::Unsupported),
+            [5] => Ok(Self::Expired),
+            _ => Err(TransportError::PresenceProtocol),
+        }
+    }
+}
+
+fn encode_offer(kind: SessionKind, mode: DisplayMode) -> Result<[u8; OFFER_BYTES], TransportError> {
+    mode.validate().map_err(protocol_error)?;
+    let mut message = [0; OFFER_BYTES];
+    message[..4].copy_from_slice(OFFER_PREFIX);
+    message[4] = match kind {
+        SessionKind::Extend => 1,
+        SessionKind::Mirror => 2,
+    };
+    message[5..7].copy_from_slice(&mode.width.to_be_bytes());
+    message[7..9].copy_from_slice(&mode.height.to_be_bytes());
+    message[9..].copy_from_slice(&mode.refresh_millihertz.to_be_bytes());
+    Ok(message)
+}
+
+fn decode_offer(message: &[u8]) -> Result<(SessionKind, DisplayMode), TransportError> {
+    let [b'L', b'D', b'O', b'?', kind, w0, w1, h0, h1, f0, f1, f2, f3] = *message else {
+        return Err(TransportError::PresenceProtocol);
+    };
+    let kind = match kind {
+        1 => SessionKind::Extend,
+        2 => SessionKind::Mirror,
+        _ => return Err(TransportError::PresenceProtocol),
+    };
+    let mode = DisplayMode {
+        width: u16::from_be_bytes([w0, w1]),
+        height: u16::from_be_bytes([h0, h1]),
+        refresh_millihertz: u32::from_be_bytes([f0, f1, f2, f3]),
+    };
+    mode.validate().map_err(protocol_error)?;
+    Ok((kind, mode))
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum MachinePlatform {
@@ -162,6 +231,31 @@ impl PresenceEndpoint {
         address: SocketAddr,
         peer: &TrustedPeer,
     ) -> impl Future<Output = Result<Availability, TransportError>> + use<> {
+        let exchange = self.exchange(address, peer, REQUEST.to_vec(), 4, DEADLINE);
+        async move { Availability::decode(&exchange.await?) }
+    }
+
+    pub fn offer(
+        &self,
+        address: SocketAddr,
+        peer: &TrustedPeer,
+        kind: SessionKind,
+        mode: DisplayMode,
+    ) -> impl Future<Output = Result<OfferReply, TransportError>> + use<> {
+        let exchange = encode_offer(kind, mode).map(|message| {
+            self.exchange(address, peer, message.to_vec(), 1, OFFER_TIMEOUT + DEADLINE)
+        });
+        async move { OfferReply::decode(&exchange?.await?) }
+    }
+
+    fn exchange(
+        &self,
+        address: SocketAddr,
+        peer: &TrustedPeer,
+        message: Vec<u8>,
+        max_reply_bytes: usize,
+        reply_deadline: Duration,
+    ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + use<> {
         let endpoint = self.endpoint.clone();
         let identity = self.identity.clone();
         let transport = self.transport.clone();
@@ -184,20 +278,23 @@ impl PresenceEndpoint {
                 .map_err(|_| TransportError::Config)?;
             let mut client = quinn::ClientConfig::new(Arc::new(crypto));
             client.transport_config(transport);
-            timeout(DEADLINE, async {
-                let connection = endpoint.connect_with(client, address, TLS_NAME)?.await?;
-                if exact_certificate(&connection) != Some(expected) {
-                    return Err(TransportError::PeerIdentity);
-                }
-                let (mut send, mut receive) = connection.open_bi().await?;
-                send.write_all(REQUEST).await.map_err(protocol_error)?;
+            let connection =
+                timeout(DEADLINE, endpoint.connect_with(client, address, TLS_NAME)?).await??;
+            if exact_certificate(&connection) != Some(expected) {
+                return Err(TransportError::PeerIdentity);
+            }
+            let mut receive = timeout(DEADLINE, async {
+                let (mut send, receive) = connection.open_bi().await?;
+                send.write_all(&message).await.map_err(protocol_error)?;
                 send.finish().map_err(protocol_error)?;
-                let reply = receive.read_to_end(4).await.map_err(protocol_error)?;
-                let availability = Availability::decode(&reply)?;
-                connection.close(VarInt::from_u32(0), b"done");
-                Ok(availability)
+                Ok::<_, TransportError>(receive)
             })
-            .await?
+            .await??;
+            let reply = timeout(reply_deadline, receive.read_to_end(max_reply_bytes))
+                .await?
+                .map_err(protocol_error)?;
+            connection.close(VarInt::from_u32(0), b"done");
+            Ok(reply)
         }
     }
 }
@@ -210,27 +307,57 @@ pub struct PresenceRequest {
 
 impl PresenceRequest {
     pub async fn reply(self) -> Result<(), TransportError> {
-        timeout(DEADLINE, async {
+        self.reply_with_offers(|_| async { OfferReply::Unsupported })
+            .await
+    }
+
+    pub async fn reply_with_offers<Fut: Future<Output = OfferReply>>(
+        self,
+        decide: impl FnOnce(DisplayOffer) -> Fut,
+    ) -> Result<(), TransportError> {
+        let availability = self.availability;
+        let (connection, mut send, request, pin) = timeout(DEADLINE, async {
             let connection = self.incoming.await?;
             let certificate = exact_certificate(&connection).ok_or(TransportError::PeerIdentity)?;
+            let pin = fingerprint(certificate.as_ref());
             if !self
                 .pins
-                .get(&fingerprint(certificate.as_ref()))
+                .get(&pin)
                 .is_some_and(|peer| peer.0 == certificate)
             {
                 return Err(TransportError::PeerIdentity);
             }
-            let (mut send, mut receive) = connection.accept_bi().await?;
+            let (send, mut receive) = connection.accept_bi().await?;
             let request = receive
-                .read_to_end(REQUEST.len())
+                .read_to_end(OFFER_BYTES)
                 .await
                 .map_err(protocol_error)?;
-            if request.as_slice() != REQUEST {
-                return Err(TransportError::PresenceProtocol);
-            }
-            send.write_all(&self.availability.encode())
-                .await
-                .map_err(protocol_error)?;
+            Ok((connection, send, request, pin))
+        })
+        .await??;
+        let response = if request.as_slice() == REQUEST {
+            availability.encode().to_vec()
+        } else {
+            let (kind, mode) = decode_offer(&request)?;
+            let result = if availability.can_receive {
+                let source = connection.remote_address();
+                if !is_local_route(source.ip()) {
+                    return Err(TransportError::NonLocalAddress);
+                }
+                tokio::select! {
+                    biased;
+                    _ = connection.closed() => return Ok(()),
+                    answer = timeout(OFFER_TIMEOUT, decide(DisplayOffer { pin, source, kind, mode })) => {
+                        answer.unwrap_or(OfferReply::Expired)
+                    }
+                }
+            } else {
+                OfferReply::Unsupported
+            };
+            vec![result as u8]
+        };
+        timeout(DEADLINE, async {
+            send.write_all(&response).await.map_err(protocol_error)?;
             send.finish().map_err(protocol_error)?;
             // Keep the connection alive until QUIC acknowledges the response or its
             // deadline expires. The receiver closes it as soon as the reply arrives.
@@ -269,6 +396,11 @@ mod tests {
         protocol_version: 1,
         can_host: false,
         can_receive: true,
+    };
+    const MODE: DisplayMode = DisplayMode {
+        width: 2560,
+        height: 1440,
+        refresh_millihertz: 60_000,
     };
 
     fn pin(identity: &Identity) -> TrustedPeer {
@@ -331,5 +463,93 @@ mod tests {
             exchange(&server, &probe, &known_pin).await.unwrap(),
             WINDOWS
         );
+    }
+
+    #[tokio::test]
+    async fn only_a_pinned_host_can_offer_the_exact_mode_and_receive_the_decision() {
+        let host = Identity::generate().unwrap();
+        let unauthorized = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let receiver_pin = pin(&receiver);
+        let mut server = local_endpoint(&receiver, WINDOWS);
+        server.set_trusted(vec![pin(&host)]).unwrap();
+        let receiver_address = server.local_addr().unwrap();
+        let untrusted = local_endpoint(&unauthorized, MAC);
+        let (server_result, client_result) = tokio::join!(
+            async {
+                server
+                    .next_request()
+                    .await
+                    .unwrap()
+                    .reply_with_offers(|_| async {
+                        panic!("an untrusted certificate surfaced a display request")
+                    })
+                    .await
+            },
+            untrusted.offer(receiver_address, &receiver_pin, SessionKind::Extend, MODE),
+        );
+        assert!(server_result.is_err());
+        assert!(client_result.is_err());
+
+        let client = local_endpoint(&host, MAC);
+        for decision in [OfferReply::Accepted, OfferReply::Declined, OfferReply::Busy] {
+            let (server_result, client_result) = tokio::join!(
+                async {
+                    server
+                        .next_request()
+                        .await
+                        .unwrap()
+                        .reply_with_offers(|offer| {
+                            assert_eq!(offer.pin, pin(&host).fingerprint());
+                            assert_eq!(offer.source, client.local_addr().unwrap());
+                            assert_eq!(offer.kind, SessionKind::Extend);
+                            assert_eq!(offer.mode, MODE);
+                            std::future::ready(decision)
+                        })
+                        .await
+                },
+                client.offer(receiver_address, &receiver_pin, SessionKind::Extend, MODE),
+            );
+            server_result.unwrap();
+            assert_eq!(client_result.unwrap(), decision);
+        }
+    }
+
+    #[tokio::test]
+    async fn closing_the_request_cancels_pending_consent() {
+        let host = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let receiver_pin = pin(&receiver);
+        let client = local_endpoint(&host, MAC);
+        let mut server = local_endpoint(&receiver, WINDOWS);
+        server.set_trusted(vec![pin(&host)]).unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let ((), server) = tokio::join!(
+            async {
+                tokio::select! {
+                    waiting = waiting => waiting.unwrap(),
+                    _ = client.offer(server.local_addr().unwrap(), &receiver_pin, SessionKind::Mirror, MODE) => {
+                        panic!("received an answer before consent")
+                    }
+                }
+            },
+            async {
+                timeout(
+                    Duration::from_secs(3),
+                    server
+                        .next_request()
+                        .await
+                        .unwrap()
+                        .reply_with_offers(|_| async {
+                            entered.send(()).unwrap();
+                            std::future::pending().await
+                        }),
+                )
+                .await
+            }
+        );
+        server
+            .expect("cancelling the client must release pending consent")
+            .unwrap();
     }
 }

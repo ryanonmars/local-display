@@ -1,5 +1,12 @@
-use super::{ReceiverError, decoder::Frame};
-use std::mem::ManuallyDrop;
+use super::{
+    ReceiverError,
+    decoder::Frame,
+    diagnostics::{PresentationReport, Timing, TimingSummary},
+};
+use std::{
+    mem::ManuallyDrop,
+    time::{Duration, Instant},
+};
 use windows::{
     Win32::{
         Foundation::{DXGI_STATUS_OCCLUDED, HMODULE, HWND, LUID, RECT},
@@ -15,6 +22,7 @@ use windows::{
 pub(super) struct Renderer {
     pub device: ID3D11Device,
     pub adapter: LUID,
+    pub adapter_name: String,
     video_device: ID3D11VideoDevice,
     video_context: ID3D11VideoContext1,
     swap_chain: IDXGISwapChain1,
@@ -22,6 +30,33 @@ pub(super) struct Renderer {
     processor: Option<Processor>,
     source: (u32, u32),
     fps: u32,
+    drawn_sequence: Option<u64>,
+    blit_call: Timing,
+    present_call: Timing,
+    busy: u64,
+    occluded: u64,
+    last_display_sample: Option<Instant>,
+    display_counts: DisplayCounts,
+}
+
+#[derive(Default)]
+struct DisplayCounts {
+    last: Option<u32>,
+    updates: Option<u64>,
+    gaps: u64,
+}
+
+impl DisplayCounts {
+    fn note(&mut self, count: u32) {
+        if let Some(previous) = self.last.replace(count) {
+            let delta = count.wrapping_sub(previous);
+            // An implausibly large delta indicates a reset. Start a new sequence.
+            if delta <= 1000 {
+                *self.updates.get_or_insert(0) += u64::from(delta != 0);
+                self.gaps += u64::from(delta.saturating_sub(1));
+            }
+        }
+    }
 }
 
 struct Processor {
@@ -61,7 +96,14 @@ impl Renderer {
             let dxgi: IDXGIDevice1 = device.cast()?;
             dxgi.SetMaximumFrameLatency(1)?;
             let adapter = dxgi.GetAdapter()?;
-            let luid = adapter.GetDesc()?.AdapterLuid;
+            let adapter_desc = adapter.GetDesc()?;
+            let adapter_name = String::from_utf16_lossy(
+                adapter_desc
+                    .Description
+                    .split(|&unit| unit == 0)
+                    .next()
+                    .unwrap_or_default(),
+            );
             let factory: IDXGIFactory2 = adapter.GetParent()?;
             let description = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0,
@@ -84,7 +126,8 @@ impl Renderer {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             Ok(Self {
                 device,
-                adapter: luid,
+                adapter: adapter_desc.AdapterLuid,
+                adapter_name,
                 video_device,
                 video_context,
                 swap_chain,
@@ -92,6 +135,13 @@ impl Renderer {
                 processor: None,
                 source,
                 fps,
+                drawn_sequence: None,
+                blit_call: Timing::default(),
+                present_call: Timing::default(),
+                busy: 0,
+                occluded: 0,
+                last_display_sample: None,
+                display_counts: DisplayCounts::default(),
             })
         }
     }
@@ -101,10 +151,9 @@ impl Renderer {
     }
 
     pub fn present(&mut self, frame: &Frame, size: (u32, u32)) -> Result<bool, ReceiverError> {
-        // SAFETY: Resources belong to this D3D device. No back-buffer COM references are
-        // held between calls, so ResizeBuffers may replace the swap-chain buffers.
-        unsafe {
-            if self.needs_resize(size) {
+        if self.needs_resize(size) {
+            // SAFETY: No back-buffer COM references are held between calls.
+            unsafe {
                 self.swap_chain.ResizeBuffers(
                     0,
                     size.0,
@@ -112,9 +161,41 @@ impl Renderer {
                     DXGI_FORMAT_UNKNOWN,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
-                self.size = size;
-                self.processor = None;
             }
+            self.size = size;
+            self.processor = None;
+            self.drawn_sequence = None;
+            self.display_counts.last = None;
+        }
+        if self.drawn_sequence != Some(frame.sequence) {
+            let start = Instant::now();
+            self.blit(frame)?;
+            self.blit_call.note(start.elapsed());
+            self.drawn_sequence = Some(frame.sequence);
+        }
+        let start = Instant::now();
+        // SAFETY: The flip-model swap chain belongs to this window and current thread.
+        let result = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
+        self.present_call.note(start.elapsed());
+        if result == DXGI_ERROR_WAS_STILL_DRAWING {
+            // Nothing flipped. The back buffer already contains this frame if no newer
+            // decode replaces it before retry. Reissuing the BLT would do duplicate GPU work.
+            self.busy += 1;
+            return Ok(false);
+        }
+        self.drawn_sequence = None;
+        if result == DXGI_STATUS_OCCLUDED {
+            self.occluded += 1;
+            self.display_counts.last = None;
+            return Ok(false);
+        }
+        result.ok()?;
+        Ok(true)
+    }
+
+    fn blit(&mut self, frame: &Frame) -> Result<(), ReceiverError> {
+        // SAFETY: Resources belong to this D3D device and COM references live through the BLT.
+        unsafe {
             let mut description = D3D11_TEXTURE2D_DESC::default();
             frame.texture.GetDesc(&mut description);
             if !matches!(
@@ -183,12 +264,41 @@ impl Renderer {
             );
             ManuallyDrop::drop(&mut stream.pInputSurface);
             blit?;
-            let result = self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT);
-            if result == DXGI_ERROR_WAS_STILL_DRAWING || result == DXGI_STATUS_OCCLUDED {
-                return Ok(false);
-            }
-            result.ok()?;
-            Ok(true)
+            Ok(())
+        }
+    }
+
+    pub fn sample_display(&mut self) {
+        let now = Instant::now();
+        if self
+            .last_display_sample
+            .is_some_and(|last| now - last < Duration::from_millis(8))
+        {
+            return;
+        }
+        self.last_display_sample = Some(now);
+        let mut stats = DXGI_FRAME_STATISTICS::default();
+        // SAFETY: The swap chain writes into an initialized DXGI_FRAME_STATISTICS.
+        let result = unsafe { self.swap_chain.GetFrameStatistics(&mut stats) };
+        if result.is_ok() && stats.SyncQPCTime > 0 {
+            self.display_counts.note(stats.PresentCount);
+        } else {
+            self.display_counts.last = None;
+        }
+    }
+
+    pub fn take_diagnostics(
+        &mut self,
+        decode_to_present_submit: Option<TimingSummary>,
+    ) -> PresentationReport {
+        PresentationReport {
+            gpu_blt_call: self.blit_call.finish(),
+            present_call: self.present_call.finish(),
+            decode_to_present_submit,
+            busy: std::mem::take(&mut self.busy),
+            occluded: std::mem::take(&mut self.occluded),
+            observed_updates: self.display_counts.updates.take(),
+            presentation_id_gaps: std::mem::take(&mut self.display_counts.gaps),
         }
     }
 
@@ -262,4 +372,23 @@ fn letterboxed(source: (u32, u32), window: (u32, u32)) -> RECT {
     let w = (out_height * width / height).clamp(1, out_width) as u32;
     let h = (out_width * height / width).clamp(1, out_height) as u32;
     rectangle((window.0 - w) / 2, (window.1 - h) / 2, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DisplayCounts;
+
+    #[test]
+    fn counts_observations_without_assuming_every_intermediate_frame_was_displayed() {
+        let mut counts = DisplayCounts::default();
+        counts.note(u32::MAX);
+        assert_eq!(counts.updates, None);
+        counts.note(0);
+        counts.note(0);
+        counts.note(4);
+        assert_eq!(counts.updates, Some(2));
+        assert_eq!(counts.gaps, 3);
+        counts.note(1);
+        assert_eq!(counts.updates, Some(2));
+    }
 }

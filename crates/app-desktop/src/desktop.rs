@@ -11,17 +11,19 @@ mod presence;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod receiver;
 mod screens;
+mod statistics;
 
 use design::Palette;
 use display_core::config::Config;
 use display_discovery::{NearbyDevice, OperatingSystem};
 use display_pairing::{DevicePlatform, PairedDevice};
 use display_protocol::{DisplayMode, SessionKind};
+use display_transport::presence::{DisplayOffer, OfferReply};
 use gpui::{
     App, AppContext, Application, Bounds, Context, FocusHandle, KeyBinding, TitlebarOptions,
     Window, WindowBounds, WindowOptions, actions, px, size,
 };
-use presence::{AvailableDevice, PairingDiscovery, Presence};
+use presence::{AvailableDevice, IncomingOffer, PairingDiscovery, Presence};
 use raw_window_handle::HasWindowHandle;
 use std::{
     cell::Cell,
@@ -61,6 +63,7 @@ enum Dialog {
     Device(Pin),
     Forget(Pin),
     Connect(Pin),
+    IncomingDisplay,
     DeviceName,
     Nickname(Pin),
 }
@@ -77,6 +80,8 @@ struct Desktop {
     arrangement_task: Option<gpui::Task<()>>,
     kind: SessionKind,
     receive_session: bool,
+    incoming: Option<(DisplayOffer, tokio::sync::oneshot::Sender<OfferReply>)>,
+    incoming_generation: u64,
     mode: DisplayMode,
     focus: FocusHandle,
     modal_focus: FocusHandle,
@@ -89,6 +94,8 @@ struct Desktop {
     notice: Option<(String, bool)>,
     advanced: bool,
     show_statistics: bool,
+    show_stat_details: bool,
+    latest_report: Option<String>,
     live: Option<Live>,
     preview: Option<design_preview::Preview>,
     trusted: BTreeMap<Pin, PairedDevice>,
@@ -141,6 +148,8 @@ impl Desktop {
             arrangement_task: None,
             kind: config.default_kind,
             receive_session: cfg!(windows),
+            incoming: None,
+            incoming_generation: 0,
             mode: config.default_mode,
             config,
             focus,
@@ -154,6 +163,8 @@ impl Desktop {
             notice: None,
             advanced: false,
             show_statistics: false,
+            show_stat_details: false,
+            latest_report: None,
             live: None,
             preview: preview.then(design_preview::Preview::default),
             trusted: BTreeMap::new(),
@@ -173,7 +184,11 @@ impl Desktop {
             }
             #[cfg(target_os = "macos")]
             if let Some(hosting) = this.hosting() {
-                cx.observe(&hosting, |_, _, cx| cx.notify()).detach();
+                cx.observe(&hosting, |view, _, cx| {
+                    view.record_latest_report(cx);
+                    cx.notify();
+                })
+                .detach();
             }
             #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
             if let Some(receiver) = this.receiver() {
@@ -181,7 +196,11 @@ impl Desktop {
                     view.set_theme(this.config.appearance, cx);
                     view.set_mode(this.config.default_mode);
                 });
-                cx.observe(&receiver, |_, _, cx| cx.notify()).detach();
+                cx.observe(&receiver, |view, _, cx| {
+                    view.record_latest_report(cx);
+                    cx.notify();
+                })
+                .detach();
             }
             this.reload_trust(cx);
             this.start_presence(cx);
@@ -192,7 +211,7 @@ impl Desktop {
     fn start_presence(&mut self, cx: &mut Context<Self>) {
         let Some(live) = &mut self.live else { return };
         match Presence::start(desktop_os()) {
-            Ok(presence) => {
+            Ok((presence, mut offers)) => {
                 let mut updates = presence.snapshots();
                 live.presence = Some(presence);
                 cx.spawn(async move |view, cx| {
@@ -210,9 +229,115 @@ impl Desktop {
                     }
                 })
                 .detach();
+                cx.spawn(async move |view, cx| {
+                    while let Some(offer) = offers.recv().await {
+                        if view
+                            .update(cx, |view, cx| view.receive_offer(offer, cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .detach();
             }
             Err(error) => tracing::warn!(%error, "could not start local device discovery"),
         }
+    }
+
+    fn receive_offer(&mut self, incoming: IncomingOffer, cx: &mut Context<Self>) {
+        let IncomingOffer {
+            offer,
+            answer,
+            closed,
+        } = incoming;
+        if self.session_busy(cx) || self.dialog.is_some() {
+            let _ = answer.send(OfferReply::Busy);
+            return;
+        }
+        if !self.trusted.contains_key(&offer.pin)
+            || self.receiver().is_none()
+            || !display_core::config::DISPLAY_RESOLUTIONS
+                .contains(&(offer.mode.width, offer.mode.height))
+            || !display_core::config::DISPLAY_REFRESH_RATES.contains(&offer.mode.refresh_millihertz)
+        {
+            let _ = answer.send(OfferReply::Unsupported);
+            return;
+        }
+        self.incoming_generation = self.incoming_generation.wrapping_add(1);
+        self.incoming = Some((offer, answer));
+        if self.config.auto_accept_trusted_displays {
+            self.answer_offer(true, cx);
+            return;
+        }
+
+        self.dialog = Some(Dialog::IncomingDisplay);
+        let generation = self.incoming_generation;
+        cx.spawn(async move |view, cx| {
+            let _ = closed.await;
+            let _ = view.update(cx, |view, cx| {
+                if view.incoming_generation == generation && view.incoming.take().is_some() {
+                    view.dialog = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn answer_offer(&mut self, accept: bool, cx: &mut Context<Self>) {
+        let Some((offer, answer)) = self.incoming.take() else {
+            return;
+        };
+        self.dialog = None;
+        if !accept || answer.is_closed() {
+            let _ = answer.send(OfferReply::Declined);
+            cx.notify();
+            return;
+        }
+        if self.session_busy(cx) {
+            let _ = answer.send(OfferReply::Busy);
+            cx.notify();
+            return;
+        }
+        let Some((device, receiver)) = self.trusted.get(&offer.pin).zip(self.receiver()) else {
+            let _ = answer.send(OfferReply::Unsupported);
+            cx.notify();
+            return;
+        };
+        // The media client verifies the current trust record again before opening the window.
+        let address = std::net::SocketAddr::new(offer.source.ip(), crate::session::DISPLAY_PORT);
+        let started = receiver.update(cx, |view, cx| {
+            view.set_target(vec![address], offer.pin, &device.label, &device.name, cx);
+            view.set_mode(offer.mode);
+            view.connect(offer.kind, cx);
+            view.busy()
+        });
+        if !started {
+            let _ = answer.send(OfferReply::Unsupported);
+            cx.notify();
+            return;
+        }
+        if answer.send(OfferReply::Accepted).is_err() {
+            receiver.update(cx, |view, cx| view.stop_peer(offer.pin, cx));
+        }
+        self.receive_session = true;
+        self.kind = offer.kind;
+        self.mode = offer.mode;
+        self.destination = Some(offer.pin);
+        self.show_statistics = false;
+        self.show_stat_details = false;
+        self.notice = None;
+        if self.page == Page::Arrangement {
+            self.arrangement.cancel_interaction();
+            #[cfg(target_os = "macos")]
+            {
+                self.arrangement_task = None;
+            }
+        }
+        self.page = Page::Displays;
+        cx.notify();
     }
 
     fn reload_trust(&mut self, cx: &mut Context<Self>) {
@@ -225,6 +350,13 @@ impl Desktop {
                 self.trusted.clear();
                 tracing::warn!(%error, "could not read trusted devices");
             }
+        }
+        if self
+            .incoming
+            .as_ref()
+            .is_some_and(|(offer, _)| !self.trusted.contains_key(&offer.pin))
+        {
+            self.answer_offer(false, cx);
         }
         let platform_updates = self
             .available
@@ -388,6 +520,9 @@ impl Desktop {
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::IncomingDisplay) {
+            self.answer_offer(false, cx);
+        }
         if self.dialog == Some(Dialog::Add)
             && let Some(live) = &mut self.live
         {
@@ -522,6 +657,7 @@ impl Desktop {
             self.dismiss_peer_error(previous, cx);
         }
         self.show_statistics = false;
+        self.show_stat_details = false;
         if let Some(preview) = &mut self.preview {
             preview.session = Some(design_preview::Session::Connecting);
             self.destination = Some(pin);
@@ -533,20 +669,21 @@ impl Desktop {
             };
             self.run_preview_steps(&[(Duration::from_millis(1400), terminal)], cx);
             cx.notify();
+            #[cfg(target_os = "macos")]
             return;
         }
-        let Some((trusted, available)) = self.trusted.get(&pin).zip(self.available.get(&pin))
-        else {
-            self.notice = Some((
-                "This device is offline. It will reappear when it is available.".into(),
-                true,
-            ));
-            self.dialog = None;
-            cx.notify();
-            return;
-        };
         #[cfg(target_os = "macos")]
-        if !self.receive_session {
+        {
+            let Some((trusted, available)) = self.trusted.get(&pin).zip(self.available.get(&pin))
+            else {
+                self.notice = Some((
+                    "This device is offline. It will reappear when it is available.".into(),
+                    true,
+                ));
+                self.dialog = None;
+                cx.notify();
+                return;
+            };
             if !available.can_receive {
                 return;
             }
@@ -554,34 +691,22 @@ impl Desktop {
                 return;
             };
             hosting.update(cx, |host, cx| {
-                host.set_receiver(pin, &trusted.label, &trusted.name, cx);
+                host.set_receiver(
+                    hosting::RemoteReceiver {
+                        pin,
+                        label: trusted.label.clone(),
+                        name: trusted.name.clone(),
+                        addresses: available.addresses.clone(),
+                        mode: self.mode,
+                    },
+                    cx,
+                );
                 host.choose(self.kind, cx);
             });
             self.dialog = None;
             self.destination = Some(pin);
             cx.notify();
-            return;
         }
-        if available.can_host
-            && let Some(receiver) = self.receiver().filter(|view| !view.read(cx).busy())
-        {
-            receiver.update(cx, |view, cx| {
-                view.set_target(
-                    available.addresses.clone(),
-                    pin,
-                    &trusted.label,
-                    &trusted.name,
-                    cx,
-                );
-                view.set_mode(self.mode);
-                view.connect(self.kind, cx);
-            });
-        } else {
-            return;
-        }
-        self.dialog = None;
-        self.destination = Some(pin);
-        cx.notify();
     }
 
     fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -747,11 +872,27 @@ pub(crate) fn device_name() -> String {
 }
 
 pub(crate) fn tracing_filter() -> EnvFilter {
-    EnvFilter::try_from_default_env().unwrap_or_else(|_| "warn,display_desktop=info".into())
+    EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        "warn,display_desktop=info,display_platform_windows::receiver=info".into()
+    })
 }
 
 #[cfg(not(all(windows, not(debug_assertions))))]
-pub fn init_tracing() {
+pub fn init_tracing(normal_launch: bool) {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+    if normal_launch {
+        match crate::local_diagnostics::open_log() {
+            Ok((_, file)) => {
+                tracing_subscriber::fmt()
+                    .with_env_filter(tracing_filter())
+                    .with_ansi(false)
+                    .with_writer(file.and(std::io::stderr))
+                    .init();
+                return;
+            }
+            Err(error) => eprintln!("Could not open the Local Display log: {error}"),
+        }
+    }
     tracing_subscriber::fmt()
         .with_env_filter(tracing_filter())
         .with_writer(std::io::stderr)

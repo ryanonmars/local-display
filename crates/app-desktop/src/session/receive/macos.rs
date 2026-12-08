@@ -1,7 +1,9 @@
 use super::{Activity, Report, Sink, SinkReport, run_with};
+use crate::session::statistics::ProcessUsage;
 use crate::session::{ReceiverProgress, Request, SessionResult};
 use core_video::pixel_buffer::CVPixelBuffer;
 use display_platform_macos::stream::{Decoder, monotonic_ns};
+use display_protocol::Presentation;
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{
     net::SocketAddr,
@@ -94,8 +96,9 @@ pub async fn run_with_status(
             | ReceiverProgress::Reconnecting(_)
             | ReceiverProgress::WaitingForFrame => {
                 paint.stats.send_replace(None);
+                let message = progress.to_string();
                 status(progress);
-                state.send_replace(ViewState::Message(progress.to_string()));
+                state.send_replace(ViewState::Message(message));
             }
             ReceiverProgress::Connected(_)
             | ReceiverProgress::Disconnecting
@@ -117,6 +120,7 @@ struct MacSink {
     sequence: u64,
     last_painted: u64,
     last_dropped: u64,
+    process: ProcessUsage,
 }
 
 impl MacSink {
@@ -131,6 +135,7 @@ impl MacSink {
             last_dropped: paint.paint_dropped.load(Ordering::Relaxed),
             paint,
             same_clock,
+            process: ProcessUsage::begin(),
         })
     }
 }
@@ -150,22 +155,31 @@ impl Sink for MacSink {
         Ok(Activity {
             decoded: 1,
             decode_ns: decoded.decode_ns,
+            decode_samples: 1,
         })
     }
 
     fn report(&mut self, metrics: &Report) -> SinkReport {
         let painted = self.paint.painted.load(Ordering::Relaxed);
         let dropped = self.paint.paint_dropped.load(Ordering::Relaxed);
+        let frames = painted.saturating_sub(self.last_painted);
+        let (cpu_one_core_millipercent, resident_bytes) = self.process.sample(metrics.elapsed);
         let report = SinkReport {
-            frames: painted.saturating_sub(self.last_painted),
+            frames,
+            observed_dxgi_updates: None,
             dropped: dropped.saturating_sub(self.last_dropped),
-            decode_to_scene_ms: Some(
-                self.paint.decode_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6,
-            ),
+            decode_to_scene_ms: (frames > 0)
+                .then(|| self.paint.decode_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6),
             render_ms: None,
-            loopback_capture_to_scene_ms: self
-                .same_clock
+            loopback_capture_to_scene_ms: (self.same_clock && frames > 0)
                 .then(|| self.paint.capture_to_scene_ns.load(Ordering::Relaxed) as f64 / 1e6),
+            decoder_input: None,
+            decoder_queue_high_water: None,
+            presentation: Presentation::SceneSubmitted,
+            // VideoToolbox verifies the hardware path before yielding a frame.
+            hardware_decoder: (self.sequence != self.started_at).then_some(true),
+            cpu_one_core_millipercent,
+            resident_bytes,
         };
         self.last_painted = painted;
         self.last_dropped = dropped;
@@ -174,7 +188,7 @@ impl Sink for MacSink {
                 scene_fps: report.frames as f64 / metrics.elapsed,
                 bitrate_mbps: metrics.bitrate_mbps,
                 rtt_ms: metrics.path.rtt.as_secs_f64() * 1e3,
-                decode_ms: (metrics.decode_fps > 0.).then_some(metrics.decode_ms),
+                decode_ms: metrics.decode_ms,
                 scene_ms: report.decode_to_scene_ms.filter(|_| report.frames > 0),
                 dropped: report.dropped,
             }));

@@ -28,6 +28,13 @@ fn mode_label(kind: SessionKind) -> &'static str {
     }
 }
 
+fn host_action(kind: SessionKind) -> &'static str {
+    match kind {
+        SessionKind::Extend => "Extend my desktop",
+        SessionKind::Mirror => "Mirror my desktop",
+    }
+}
+
 fn refresh(mode: DisplayMode) -> String {
     format!("{} Hz", mode.refresh_millihertz / 1000)
 }
@@ -41,14 +48,19 @@ impl Render for Desktop {
                 .as_ref()
                 .and_then(|preview| preview.reduce_motion),
         );
-        let modal = self
-            .dialog
-            .filter(|dialog| matches!(dialog, Dialog::Add | Dialog::Connect(_)));
+        let modal = self.dialog.filter(|dialog| {
+            matches!(
+                dialog,
+                Dialog::Add | Dialog::Connect(_) | Dialog::IncomingDisplay
+            )
+        });
         self.sync_modal_focus(modal, window, cx);
         let page_dialog = self.dialog.filter(|_| modal.is_none());
         let arrangement = self.page == Page::Arrangement && page_dialog.is_none();
         let workspace_id = match page_dialog {
-            Some(Dialog::Add | Dialog::Connect(_)) => unreachable!("sheets render over the page"),
+            Some(Dialog::Add | Dialog::Connect(_) | Dialog::IncomingDisplay) => {
+                unreachable!("sheets render over the page")
+            }
             Some(Dialog::Device(_)) => "device",
             Some(Dialog::Forget(_)) => "forget",
             Some(Dialog::DeviceName | Dialog::Nickname(_)) => "edit-name",
@@ -325,6 +337,10 @@ impl Desktop {
                 panel(p).child(self.pair_dialog(p, cx, motion_enabled)),
             ),
             Dialog::Connect(pin) => ("connection-sheet", self.connection_dialog(pin, p, cx)),
+            Dialog::IncomingDisplay => (
+                "incoming-display-sheet",
+                self.incoming_display_dialog(p, cx),
+            ),
             _ => return None,
         };
         let body = div()
@@ -487,11 +503,21 @@ impl Desktop {
     }
 
     fn displays(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
+        let receiver_only = cfg!(windows) && self.preview.is_none();
+        let available_heading = if receiver_only {
+            "Available hosts"
+        } else {
+            "Available displays"
+        };
         let mut body = div().flex().flex_col().gap_3().child(self.screen_title(
             p,
             cx,
             "Displays",
-            "Choose a display to connect.",
+            if receiver_only {
+                "Use this computer as a display. Start sharing from your Mac."
+            } else {
+                "Extend or mirror your desktop to a trusted display."
+            },
             true,
         ));
         #[cfg(target_os = "macos")]
@@ -553,11 +579,15 @@ impl Desktop {
         } else {
             return body
                 .child(self.this_computer(p))
-                .child(heading("Available displays"))
+                .child(heading(available_heading))
                 .child(design::grouped_surface(
                     [design::empty(
                         "devices",
-                        "No displays available",
+                        if receiver_only {
+                            "No hosts available"
+                        } else {
+                            "No displays available"
+                        },
                         "Trusted devices appear here when they’re ready.",
                         p,
                     )],
@@ -613,7 +643,7 @@ impl Desktop {
                     ))
                 });
             body = body
-                .child(heading("Available displays"))
+                .child(heading(available_heading))
                 .when(busy, |body| {
                     body.child(detail("One display can connect at a time.", p))
                 })
@@ -749,7 +779,7 @@ impl Desktop {
 
     fn render_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
         let content = match self.dialog {
-            Some(Dialog::Add | Dialog::Connect(_)) => return div(),
+            Some(Dialog::Add | Dialog::Connect(_) | Dialog::IncomingDisplay) => return div(),
             Some(Dialog::Device(pin) | Dialog::Forget(pin)) => {
                 self.device_dialog(pin, p, cx).into_any_element()
             }
@@ -859,80 +889,38 @@ impl Desktop {
                 .child(detail("This device is no longer trusted.", p))
                 .child(div().flex().justify_end().child(cancel));
         };
-        let available = self.available.get(&pin).filter(|peer| relevant(peer));
-        let choose_mode = self.receive_session || self.preview.is_some();
-        let supported = available.is_some_and(|peer| {
-            if self.receive_session {
-                peer.can_host
-            } else {
-                peer.can_receive
-            }
-        });
+        let available = self.available.get(&pin);
         let busy = self.session_busy(cx);
-        let both_roles = cfg!(target_os = "macos")
-            && available.is_some_and(|peer| {
-                peer.can_receive && peer.can_host && peer.os == OperatingSystem::Mac
-            });
-        let role = |i: usize, label, receive| {
-            on_activate(
-                design::segment(("desktop-role", i), p, self.receive_session == receive)
-                    .child(label),
-                cx,
-                move |view, _, cx| {
-                    view.receive_session = receive;
-                    cx.notify();
-                },
-            )
-        };
-        let direction = both_roles.then(|| {
-            design::settings_row("Direction", None, p).child(
-                design::segments(p)
-                    .child(role(0, "Share this Mac", false))
-                    .child(role(1, "Receive", true)),
-            )
-        });
-        let mode =
-            design::settings_row("Mode", None, p).child(self.mode_control(p, cx, self.kind, false));
-        let receiver_settings = choose_mode.then(|| {
-            [
-                design::settings_row("Resolution", None, p)
-                    .child(self.resolution_control(p, cx, self.mode, false)),
-                design::settings_row("Refresh rate", None, p)
-                    .child(self.refresh_control(p, cx, self.mode, false)),
-            ]
-        });
         let copy = match self.kind {
-            SessionKind::Extend => "Use the receiving screen for extra workspace.",
-            SessionKind::Mirror => "Show a copy of the host’s main display.",
+            SessionKind::Extend => "Move apps and windows onto the other computer’s display.",
+            SessionKind::Mirror => "Show a copy of your main display on the other computer.",
         };
         let availability = if available.is_none() {
             Some("This device is offline.")
-        } else if !supported {
-            Some("This device doesn’t support the selected direction.")
+        } else if !available.is_some_and(|peer| peer.can_receive) {
+            Some("This device can’t act as a display.")
         } else if busy {
-            Some("Disconnect the current display before connecting another.")
+            Some("Disconnect the current display before sharing again.")
         } else {
             None
         };
 
         panel(p)
             .gap_2()
-            .child(title("Connect to display"))
-            .child(self.device_row(&device.name, known_platform(device), "Local network", p))
+            .child(title(host_action(self.kind)))
+            .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false, Some(true)))
             .child(design::grouped_surface(
-                direction
-                    .into_iter()
-                    .chain([mode])
-                    .chain(receiver_settings.into_iter().flatten()),
+                [
+                    design::settings_row("Mode", None, p)
+                        .child(self.mode_control(p, cx, self.kind, false)),
+                    design::settings_row("Resolution", None, p)
+                        .child(self.resolution_control(p, cx, self.mode, false)),
+                    design::settings_row("Refresh rate", None, p)
+                        .child(self.refresh_control(p, cx, self.mode, false)),
+                ],
                 p,
             ))
             .child(detail(copy, p))
-            .when(!choose_mode, |form| {
-                form.child(detail(
-                    "Set the resolution and refresh rate on the receiving computer.",
-                    p,
-                ))
-            })
             .when_some(availability, |form, message| {
                 form.child(detail(message, p).text_color(p.warning))
             })
@@ -947,17 +935,73 @@ impl Desktop {
                     .when(availability.is_none(), |row| {
                         row.child(button(
                             "start-connection",
-                            if choose_mode {
-                                "Connect"
-                            } else {
-                                "Start sharing"
-                            },
+                            host_action(self.kind),
                             p,
                             Button::Primary,
                             cx,
                             move |view, _, cx| view.connect(pin, cx),
                         ))
                     }),
+            )
+    }
+
+    fn incoming_display_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
+        let Some((offer, _)) = &self.incoming else {
+            return div();
+        };
+        let Some(device) = self.trusted.get(&offer.pin) else {
+            return div();
+        };
+        panel(p)
+            .gap_2()
+            .child(title("Use this computer as a display?"))
+            .child(self.display_card_art(
+                offer.pin,
+                device,
+                p,
+                motion::Phase::Idle,
+                false,
+                Some(false),
+            ))
+            .child(detail(
+                format!(
+                    "{} · {} × {} · {}",
+                    match offer.kind {
+                        SessionKind::Extend => "Extend the host’s desktop",
+                        SessionKind::Mirror => "Mirror the host’s desktop",
+                    },
+                    offer.mode.width,
+                    offer.mode.height,
+                    refresh(offer.mode),
+                ),
+                p,
+            ))
+            .child(detail(
+                "This computer will show the host’s desktop in a receiver window.",
+                p,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(button(
+                        "decline-display",
+                        "Decline",
+                        p,
+                        Button::Quiet,
+                        cx,
+                        |view, _, cx| view.answer_offer(false, cx),
+                    ))
+                    .child(button(
+                        "accept-display",
+                        "Accept",
+                        p,
+                        Button::Primary,
+                        cx,
+                        |view, _, cx| view.answer_offer(true, cx),
+                    )),
             )
     }
 

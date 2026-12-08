@@ -1,12 +1,11 @@
 //! Background discovery services. Only an authenticated presence reply can
 //! publish a device to the normal application.
 
-use crate::session::DISPLAY_PORT;
 use display_discovery::{Advertisement, NearbyBrowser, NearbyDevice, OperatingSystem};
 use display_protocol::VERSION;
 use display_transport::{
     Identity, TrustedPeer, fingerprint, is_local_route,
-    presence::{Availability, MachinePlatform, PresenceEndpoint},
+    presence::{Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -17,7 +16,7 @@ use std::{
 };
 use tokio::{
     runtime::Builder,
-    sync::{oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinSet,
     time::{sleep, sleep_until},
 };
@@ -31,6 +30,12 @@ const REMOVED_GRACE: Duration = Duration::from_secs(6);
 const TRUST_REFRESH: Duration = Duration::from_secs(60);
 const MAX_PROBES: usize = 4;
 const MAX_REQUESTS: usize = 8;
+
+pub(super) struct IncomingOffer {
+    pub offer: DisplayOffer,
+    pub answer: oneshot::Sender<OfferReply>,
+    pub closed: oneshot::Receiver<()>,
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct AvailableDevice {
@@ -46,19 +51,20 @@ pub(super) struct Presence {
 }
 
 impl Presence {
-    pub fn start(os: OperatingSystem) -> Result<Self> {
+    pub fn start(os: OperatingSystem) -> Result<(Self, mpsc::Receiver<IncomingOffer>)> {
         let (refresh, changes) = watch::channel(());
         let (available, devices) = watch::channel(Devices::new());
+        let (offers, incoming) = mpsc::channel(1);
         thread::Builder::new()
             .name("local-display-presence".into())
             .spawn(move || {
                 let runtime = Builder::new_current_thread().enable_all().build();
                 match runtime {
-                    Ok(runtime) => runtime.block_on(supervise(os, changes, available)),
+                    Ok(runtime) => runtime.block_on(supervise(os, changes, available, offers)),
                     Err(error) => tracing::warn!(%error, "could not initialize presence runtime"),
                 }
             })?;
-        Ok(Self { refresh, devices })
+        Ok((Self { refresh, devices }, incoming))
     }
 
     pub fn snapshots(&self) -> watch::Receiver<Devices> {
@@ -121,6 +127,7 @@ async fn supervise(
     os: OperatingSystem,
     mut changes: watch::Receiver<()>,
     publish: watch::Sender<Devices>,
+    offers: mpsc::Sender<IncomingOffer>,
 ) {
     let mut delay = Duration::from_secs(3);
     let mut identity = None;
@@ -131,7 +138,7 @@ async fn supervise(
             .map_or_else(display_pairing::load_identity, Ok);
         let result = match stored {
             Ok(stored) => {
-                let result = run(&stored, os, &mut changes, &publish).await;
+                let result = run(&stored, os, &mut changes, &publish, &offers).await;
                 identity = Some(stored);
                 result
             }
@@ -162,6 +169,7 @@ async fn run(
     os: OperatingSystem,
     changes: &mut watch::Receiver<()>,
     publish: &watch::Sender<Devices>,
+    offers: &mpsc::Sender<IncomingOffer>,
 ) -> Result {
     let ours = fingerprint(identity.certificate_der());
     let local = Availability {
@@ -217,7 +225,17 @@ async fn run(
             }
             incoming = endpoint.next_request(), if requests.len() < MAX_REQUESTS => {
                 let Some(incoming) = incoming else { return Ok(()) };
-                requests.spawn(async move { let _ = incoming.reply().await; });
+                let offers = offers.clone();
+                requests.spawn(async move {
+                    let _ = incoming.reply_with_offers(|offer| async move {
+                        let (answer, decision) = oneshot::channel();
+                        let (_session, closed) = oneshot::channel();
+                        if offers.try_send(IncomingOffer { offer, answer, closed }).is_err() {
+                            return OfferReply::Busy;
+                        }
+                        decision.await.unwrap_or(OfferReply::Busy)
+                    }).await;
+                });
                 false
             }
             _ = sleep_until(wake.into()) => Instant::now() >= refresh_at,
@@ -305,7 +323,7 @@ mod tests {
                 os: OperatingSystem::Windows,
                 can_host: false,
                 can_receive: true,
-                addresses: vec![([192, 168, 12, 5], DISPLAY_PORT).into()],
+                addresses: vec![route],
             }
         );
     }
@@ -353,6 +371,26 @@ mod tests {
         reachable.reconcile(&trusted, &[hint(pin, new)], now);
         reachable.set_result(pin, old, Some(REPLY), now);
         assert!(reachable.devices(now).is_empty());
+    }
+
+    #[test]
+    fn a_restarted_peer_with_the_same_ip_gets_its_new_presence_port_verified() {
+        let peer = peer();
+        let pin = peer.fingerprint();
+        let trusted = BTreeMap::from([(pin, peer)]);
+        let old = ([192, 168, 12, 5], 9876).into();
+        let new = ([192, 168, 12, 5], 9877).into();
+        let now = Instant::now();
+        let mut reachable = Reachability::default();
+        reachable.reconcile(&trusted, &[hint(pin, old)], now);
+        assert_eq!(reachable.next_probe(now), Some((pin, old)));
+        reachable.set_result(pin, old, Some(REPLY), now);
+        reachable.reconcile(&trusted, &[hint(pin, new)], now);
+
+        let recheck = now + Duration::from_secs(2);
+        assert_eq!(reachable.next_probe(recheck), Some((pin, new)));
+        reachable.set_result(pin, new, Some(REPLY), recheck);
+        assert_eq!(reachable.devices(recheck)[&pin].addresses, [new]);
     }
 }
 
@@ -449,7 +487,7 @@ impl Reachability {
                     && !device
                         .addresses
                         .iter()
-                        .any(|verified| candidates.iter().any(|route| route.ip() == verified.ip()))
+                        .any(|verified| candidates.contains(verified))
                 {
                     *expires = (*expires).min(now + REMOVED_GRACE);
                     // Reauthenticate quickly if a recently verified device moves
@@ -497,7 +535,7 @@ impl Reachability {
                     os,
                     can_host: response.can_host,
                     can_receive: response.can_receive,
-                    addresses: vec![SocketAddr::new(route.ip(), DISPLAY_PORT)],
+                    addresses: vec![route],
                 },
                 now + LEASE,
             ));

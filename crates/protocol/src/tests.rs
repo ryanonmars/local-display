@@ -99,3 +99,61 @@ async fn rejects_spurious_fields_on_empty_control_messages() {
         ));
     }
 }
+
+#[tokio::test]
+async fn session_statistics_round_trip_nullable_measurements_and_presentation_kind() {
+    let path = PathStatistics {
+        rtt_us: 8100,
+        lost_packets: 3,
+        ..PathStatistics::default()
+    };
+    let host = Control::HostStatistics {
+        statistics: HostStatistics {
+            capture_millifps: Some(59_950),
+            transmitted_millifps: 57_800,
+            encode_us: Some(4900),
+            path,
+            ..HostStatistics::default()
+        },
+    };
+    let receiver = Control::ReceiverStatistics {
+        statistics: ReceiverStatistics {
+            elapsed_secs: 5,
+            presentation: Presentation::DxgiAccepted,
+            observed_dxgi_millifps: None,
+            presented_millifps: 26_100,
+            received_millifps: 28_300,
+            decoder_input_millifps: Some(28_300),
+            decoded_millifps: 27_700,
+            decode_us: Some(323_100),
+            render_submit_us: None,
+            decode_to_scene_us: None,
+            decoder_queue_high_water: None,
+            dropped: 8,
+            video_bps: 12_100_000,
+            rtt_us: path.rtt_us,
+            hardware_decoder: Some(true),
+            cpu_one_core_millipercent: None,
+            resident_bytes: None,
+            path,
+        },
+    };
+    let mut wire = Vec::new();
+    write_control(&mut wire, &host).await.unwrap();
+    write_control(&mut wire, &receiver).await.unwrap();
+    let mut stream = Cursor::new(wire);
+    assert_eq!(read_control(&mut stream).await.unwrap(), host);
+    assert_eq!(read_control(&mut stream).await.unwrap(), receiver);
+
+    let mut raw = serde_json::to_value(Outgoing {
+        version: VERSION,
+        message: &host,
+    })
+    .unwrap();
+    raw["message"]["statistics"]["unknown"] = serde_json::json!(0);
+    let wire = framed(&serde_json::to_vec(&raw).unwrap());
+    assert!(matches!(
+        read_control(&mut Cursor::new(wire)).await,
+        Err(ProtocolError::Json(_))
+    ));
+}

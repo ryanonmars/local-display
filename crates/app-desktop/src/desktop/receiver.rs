@@ -5,11 +5,11 @@ use super::{
 #[cfg(windows)]
 use crate::session::run_windows_receiver;
 use crate::session::{ReceiverProgress, Request, parse_address};
-use display_protocol::{DisplayMode, SessionKind};
+use display_protocol::{DisplayMode, SessionKind, SessionStatistics};
 use gpui::{Context, Div, ElementId, FocusHandle, KeyDownEvent, Render, Window, div, prelude::*};
 #[cfg(windows)]
 use std::thread;
-use std::{ffi::OsStr, net::SocketAddr};
+use std::{ffi::OsStr, net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
 
 const MAX_ADDRESS_LENGTH: usize = 64;
@@ -23,7 +23,8 @@ pub(super) enum PeerSession {
     Connected {
         kind: SessionKind,
         mode: DisplayMode,
-        stats: Option<String>,
+        statistics: Option<Arc<SessionStatistics>>,
+        local_is_host: bool,
     },
     Interrupted,
     Disconnecting,
@@ -232,7 +233,7 @@ impl ReceiverControl {
                                 if matches!(progress, ReceiverProgress::Disconnecting)
                                     || view.stop.as_ref().is_some_and(|stop| !*stop.borrow()) =>
                             {
-                                view.peer_state = Some(peer_progress(kind, progress));
+                                view.peer_state = Some(peer_progress(kind, progress.clone()));
                                 view.notice = progress.to_string();
                             }
                             Update::Progress(_) => {}
@@ -281,16 +282,18 @@ fn peer_progress(kind: SessionKind, progress: ReceiverProgress) -> PeerSession {
         ReceiverProgress::Connected(mode) => PeerSession::Connected {
             kind,
             mode,
-            stats: None,
+            statistics: None,
+            local_is_host: false,
         },
         ReceiverProgress::Reconnecting(_) => PeerSession::Interrupted,
         ReceiverProgress::Disconnecting => PeerSession::Disconnecting,
         // A measured sample still carries the mode if the watch channel
         // coalesced the earlier Connected event before the UI could read it.
-        ReceiverProgress::Statistics { mode, .. } => PeerSession::Connected {
+        ReceiverProgress::Statistics { mode, statistics } => PeerSession::Connected {
             kind,
             mode,
-            stats: Some(progress.to_string()),
+            statistics: Some(statistics),
+            local_is_host: false,
         },
     }
 }
@@ -641,16 +644,21 @@ mod tests {
             height: 720,
             refresh_millihertz: 60_000,
         };
+        let statistics = SessionStatistics {
+            host: Some(display_protocol::HostStatistics {
+                transmitted_millifps: 59_000,
+                ..Default::default()
+            }),
+            receiver: None,
+        };
         let report = ReceiverProgress::Statistics {
             mode,
-            frame_fps: 59.0,
-            bitrate_mbps: 4.2,
-            rtt_ms: 3.0,
+            statistics: Arc::new(statistics),
         };
         assert!(
             matches!(peer_progress(kind, report), PeerSession::Connected {
-            kind: actual_kind, mode: actual_mode, stats
-        } if actual_kind == kind && actual_mode == mode && stats.as_deref() == Some("59 FPS · 4.2 Mbps · 3 ms RTT"))
+            kind: actual_kind, mode: actual_mode, statistics: Some(actual_statistics), local_is_host: false
+        } if actual_kind == kind && actual_mode == mode && *actual_statistics == statistics)
         );
         assert!(matches!(
             peer_progress(kind, ReceiverProgress::Reconnecting(1)),
@@ -662,7 +670,11 @@ mod tests {
         ));
         assert!(matches!(
             peer_progress(kind, ReceiverProgress::Connected(mode)),
-            PeerSession::Connected { stats: None, .. }
+            PeerSession::Connected {
+                statistics: None,
+                local_is_host: false,
+                ..
+            }
         ));
     }
 }

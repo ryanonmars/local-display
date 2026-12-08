@@ -1,6 +1,7 @@
 use super::{Activity, Report, Sink, SinkReport, run_with};
 use crate::session::{ReceiverProgress, Request, SessionResult};
 use display_platform_windows::receiver::{FrameResult, Receiver};
+use display_protocol::Presentation;
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{net::SocketAddr, time::Duration};
 use tokio::sync::watch;
@@ -18,11 +19,19 @@ pub async fn run(
             u32::from(mode.height),
             mode.refresh_millihertz / 1000,
         )?;
+        tracing::info!(
+            gpu = receiver.gpu_name(),
+            decoder = receiver.decoder_name(),
+            asynchronous = receiver.decoder_is_asynchronous(),
+            low_latency_attribute_set = receiver.decoder_low_latency_requested(),
+            "Windows hardware receiver initialized"
+        );
         Ok(WindowsSink {
             receiver,
             presented: 0,
             dropped: 0,
             render_ns: 0,
+            hardware_decoder: None,
         })
     })
     .await
@@ -33,16 +42,33 @@ struct WindowsSink {
     presented: u64,
     dropped: u64,
     render_ns: u64,
+    hardware_decoder: Option<bool>,
 }
 
 impl WindowsSink {
     fn record(&mut self, result: FrameResult) -> Activity {
+        if result.decoded != 0 {
+            // The native receiver only produces frames through a hardware MFT or DXVA.
+            self.hardware_decoder = Some(true);
+        }
         self.presented += u64::from(result.presented);
         self.dropped += u64::from(result.dropped);
         self.render_ns += result.render_ns;
+        if let Some(trace) = result.presentation {
+            tracing::trace!(
+                frame_id = trace.captured_ns,
+                decoder_elapsed_us = trace
+                    .decode_elapsed
+                    .map(|elapsed| elapsed.as_micros() as u64),
+                decode_to_submit_us = trace.decode_to_submit.as_micros() as u64,
+                render_calls_us = result.render_ns / 1000,
+                "Windows frame accepted by DXGI"
+            );
+        }
         Activity {
             decoded: result.decoded,
             decode_ns: result.decode_ns,
+            decode_samples: result.decode_samples,
         }
     }
 }
@@ -50,10 +76,12 @@ impl WindowsSink {
 impl Sink for WindowsSink {
     const EVENT_INTERVAL: Option<Duration> = Some(Duration::from_millis(8));
 
-    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
-        let result = self
-            .receiver
-            .decode_and_present(&frame.bytes, frame.keyframe)?;
+    fn decode(&mut self, mut frame: VideoFrame) -> SessionResult<Activity> {
+        let result = self.receiver.decode_and_present(
+            &mut frame.bytes,
+            frame.keyframe,
+            frame.captured_ns,
+        )?;
         Ok(self.record(result))
     }
 
@@ -66,13 +94,45 @@ impl Sink for WindowsSink {
     }
 
     fn report(&mut self, _: &Report) -> SinkReport {
-        let divisor = self.presented.max(1) as f64 * 1e6;
+        let (decoder, output, process) = self.receiver.take_diagnostics();
+        tracing::info!(
+            submitted = decoder.submitted,
+            pending_peak = decoder.pending_high_water,
+            in_flight_peak = decoder.inflight_high_water,
+            unmatched_frames = decoder.unmatched,
+            prepare_ms = ?decoder.preparation,
+            pending_ms = ?decoder.pending_wait,
+            process_input_ms = ?decoder.process_input,
+            input_accept_to_output_ms = ?decoder.decoder_wait,
+            process_output_ms = ?decoder.process_output,
+            "Windows decoder stage distributions"
+        );
+        tracing::info!(
+            blit_call_ms = ?output.gpu_blt_call,
+            present_call_ms = ?output.present_call,
+            decoded_to_dxgi_submit_ms = ?output.decode_to_present_submit,
+            busy_retries = output.busy,
+            occluded_retries = output.occluded,
+            observed_dxgi_display_updates = output.observed_updates,
+            dxgi_display_update_id_gaps = output.presentation_id_gaps,
+            cpu_one_core_millipercent = process.cpu_one_core_millipercent,
+            resident_bytes = process.resident_bytes,
+            "Windows presentation stage distributions"
+        );
         let present = SinkReport {
             frames: self.presented,
+            observed_dxgi_updates: output.observed_updates,
             dropped: self.dropped,
             decode_to_scene_ms: None,
-            render_ms: Some(self.render_ns as f64 / divisor),
+            render_ms: (self.presented != 0)
+                .then(|| self.render_ns as f64 / (self.presented as f64 * 1e6)),
             loopback_capture_to_scene_ms: None,
+            decoder_input: Some(decoder.submitted),
+            decoder_queue_high_water: Some(decoder.queue_high_water),
+            presentation: Presentation::DxgiAccepted,
+            hardware_decoder: self.hardware_decoder,
+            cpu_one_core_millipercent: process.cpu_one_core_millipercent,
+            resident_bytes: process.resident_bytes,
         };
         self.presented = 0;
         self.dropped = 0;

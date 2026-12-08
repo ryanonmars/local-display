@@ -3,6 +3,7 @@ mod host;
 #[cfg(target_os = "macos")]
 mod lifecycle_check;
 mod receive;
+mod statistics;
 #[cfg(target_os = "macos")]
 mod window;
 #[cfg(target_os = "macos")]
@@ -10,7 +11,7 @@ pub(crate) use window::receiver_overlay_preview;
 
 #[cfg(target_os = "macos")]
 use display_platform_macos::stream::capture_access_available;
-use display_protocol::{DisplayMode, SessionKind};
+use display_protocol::{DisplayMode, SessionKind, SessionStatistics};
 #[cfg(target_os = "macos")]
 use display_transport::{Identity, fingerprint};
 use display_transport::{PairedEndpoint, TrustedPeer, is_local_route};
@@ -24,7 +25,6 @@ use tokio::{runtime::Builder, sync::watch};
 
 #[cfg(target_os = "macos")]
 use self::receive::{PaintMetrics, ViewSender};
-#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 pub(crate) type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -45,7 +45,7 @@ pub(crate) struct Request {
     pub mode: DisplayMode,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum ReceiverProgress {
     Connecting,
     Reconnecting(u32),
@@ -54,15 +54,13 @@ pub(crate) enum ReceiverProgress {
     Disconnecting,
     Statistics {
         mode: DisplayMode,
-        frame_fps: f64,
-        bitrate_mbps: f64,
-        rtt_ms: f64,
+        statistics: Arc<SessionStatistics>,
     },
 }
 
 impl fmt::Display for ReceiverProgress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
+        match self {
             Self::Connecting => f.write_str("Connecting…"),
             Self::Reconnecting(attempt) => write!(f, "Reconnecting (attempt {attempt})…"),
             Self::WaitingForFrame => f.write_str("Waiting for the first frame…"),
@@ -74,17 +72,11 @@ impl fmt::Display for ReceiverProgress {
                 mode.height,
                 mode.refresh_millihertz / 1000
             ),
-            Self::Statistics {
-                frame_fps,
-                bitrate_mbps,
-                rtt_ms,
-                ..
-            } => {
-                write!(
-                    f,
-                    "{frame_fps:.0} FPS · {bitrate_mbps:.1} Mbps · {rtt_ms:.0} ms RTT"
-                )
-            }
+            Self::Statistics { statistics, .. } => f.write_str(
+                &statistics
+                    .summary()
+                    .unwrap_or_else(|| "Statistics not yet available".into()),
+            ),
         }
     }
 }
@@ -152,6 +144,7 @@ pub(crate) enum HostProgress {
         kind: SessionKind,
         mode: DisplayMode,
         display_id: u32,
+        statistics: Arc<SessionStatistics>,
     },
     Interrupted,
 }
@@ -177,7 +170,8 @@ pub(crate) fn open_local_host(
 pub(crate) fn open_paired_host(
     label: &str,
     expected: [u8; 32],
-    kind: SessionKind,
+    addresses: &[SocketAddr],
+    request: Request,
     progress: watch::Sender<HostProgress>,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
     if !capture_access_available() {
@@ -190,16 +184,48 @@ pub(crate) fn open_paired_host(
             "This device’s trusted identity changed. Select it again before sharing.".into(),
         );
     }
-    let (stop, cancel) = watch::channel(false);
+    let route = *addresses
+        .first()
+        .ok_or("This display is no longer available.")?;
+    let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("local-display-mac-host".into())
         .spawn(move || {
             let result = runtime().map_err(Into::into).and_then(|runtime| {
                 runtime.block_on(async move {
+                    use display_transport::presence::{Availability, MachinePlatform, OfferReply, PresenceEndpoint};
+
                     let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
                     let endpoint = PairedEndpoint::bind(address, &identity, &trusted)?;
-                    host::serve_with_progress(endpoint, cancel, kind, false, Some(&progress)).await
+                    let presence = PresenceEndpoint::bind(
+                        (Ipv4Addr::UNSPECIFIED, 0).into(),
+                        &identity,
+                        Availability {
+                            platform: MachinePlatform::Mac,
+                            protocol_version: display_protocol::VERSION,
+                            can_host: true,
+                            can_receive: true,
+                        },
+                    )?;
+                    let reply = tokio::select! {
+                        _ = wait_for_stop(&mut cancel) => return Ok(()),
+                        reply = presence.offer(route, &trusted, request.kind, request.mode) => reply
+                            .map_err(|error| {
+                                tracing::info!(%error, "display request could not be delivered");
+                                "Could not reach the display receiver. Make sure both computers are running this version of Local Display."
+                            })?,
+                    };
+                    match reply {
+                        OfferReply::Accepted => {
+                            progress.send_replace(HostProgress::Starting);
+                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, &progress).await
+                        }
+                        OfferReply::Declined => Err("The other computer declined this display request.".into()),
+                        OfferReply::Busy => Err("The other computer is busy. Finish its current activity and try again.".into()),
+                        OfferReply::Unsupported => Err("The other computer could not open a display window with these settings.".into()),
+                        OfferReply::Expired => Err("The display request expired before it was accepted.".into()),
+                    }
                 })
             });
             let _ = finished.send(result);

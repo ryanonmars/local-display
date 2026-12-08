@@ -1,10 +1,4 @@
-use directories::ProjectDirs;
-use std::{
-    ffi::OsString,
-    fs::{self, File, OpenOptions},
-    io,
-    path::{Path, PathBuf},
-};
+use std::{ffi::OsString, io, path::PathBuf};
 use tracing_subscriber::fmt::writer::MakeWriterExt;
 use windows_sys::Win32::{
     Foundation::{HANDLE, INVALID_HANDLE_VALUE},
@@ -15,8 +9,6 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW},
 };
 
-const LOG_ROTATION_BYTES: u64 = 5 * 1024 * 1024;
-
 #[derive(Clone)]
 pub(crate) struct Startup {
     log_path: Option<PathBuf>,
@@ -25,14 +17,15 @@ pub(crate) struct Startup {
 
 impl Startup {
     pub(crate) fn init(args: &[OsString]) -> Self {
-        let gui = args.is_empty() || matches!(args, [flag] if flag == "--design-preview");
+        let preview = matches!(args, [flag] if flag == "--design-preview");
+        let gui = args.is_empty() || preview;
         if !gui {
             attach_parent_console();
         }
         // SAFETY: Reading a standard handle does not transfer ownership.
         let show_errors = gui || !valid_handle(unsafe { GetStdHandle(STD_ERROR_HANDLE) });
-        let log_path = match open_log() {
-            Ok((path, file)) => {
+        let log_path = match (!preview).then(crate::local_diagnostics::open_log) {
+            Some(Ok((path, file))) => {
                 tracing_subscriber::fmt()
                     .with_env_filter(crate::desktop::tracing_filter())
                     .with_ansi(false)
@@ -40,8 +33,10 @@ impl Startup {
                     .init();
                 Some(path)
             }
-            Err(error) => {
-                eprintln!("Could not open the Local Display log: {error}");
+            log => {
+                if let Some(Err(error)) = log {
+                    eprintln!("Could not open the Local Display log: {error}");
+                }
                 tracing_subscriber::fmt()
                     .with_env_filter(crate::desktop::tracing_filter())
                     .with_writer(io::stderr)
@@ -95,23 +90,6 @@ impl Startup {
                 MB_ICONERROR,
             )
         };
-    }
-}
-
-fn open_log() -> io::Result<(PathBuf, File)> {
-    let dirs = ProjectDirs::from("local", "", "Local Display").ok_or(io::ErrorKind::NotFound)?;
-    let directory = dirs.data_local_dir().join("logs");
-    fs::create_dir_all(&directory)?;
-    let path = directory.join("local-display.log");
-    rotate_log(&path);
-    let file = OpenOptions::new().create(true).append(true).open(&path)?;
-    Ok((path, file))
-}
-
-fn rotate_log(path: &Path) {
-    if fs::metadata(path).is_ok_and(|metadata| metadata.len() >= LOG_ROTATION_BYTES) {
-        // Keep logging even if another instance has the current log open.
-        let _ = fs::rename(path, path.with_extension("previous.log"));
     }
 }
 
