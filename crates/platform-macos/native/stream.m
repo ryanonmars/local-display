@@ -21,6 +21,7 @@ typedef struct {
     uint32_t fps;
     uint32_t bitrate;
     bool exclude_own_application;
+    bool shorter_capture_interval;
 } LDCaptureConfig;
 
 typedef struct {
@@ -32,6 +33,11 @@ typedef struct {
     uint64_t queue_dropped;
     uint64_t queue_depth;
     uint64_t encoder_pending;
+    uint64_t idle_samples;
+    uint64_t other_samples;
+    uint64_t complete_gap_ns;
+    uint64_t complete_gap_count;
+    uint64_t complete_gaps_over_24_ms;
 } LDCaptureMetrics;
 
 unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
@@ -184,6 +190,7 @@ API_AVAILABLE(macos(12.3))
     NSMutableArray<LDEncodedBuffer *> *_frames;
     VTCompressionSessionRef _encoder;
     LDCaptureMetrics _metrics;
+    uint64_t _previousCompletePtsNs;
     LDPendingFrame _pending[MaxEncoderFrames];
     uintptr_t _nextToken;
     uintptr_t _lastOutputToken;
@@ -312,7 +319,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     settings.width = config.width;
     settings.height = config.height;
     settings.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    settings.minimumFrameInterval = CMTimeMake(1, (int32_t)config.fps);
+    settings.minimumFrameInterval = config.shorter_capture_interval
+        ? CMTimeMake(9, (int32_t)config.fps * 10)
+        : CMTimeMake(1, (int32_t)config.fps);
     settings.queueDepth = 3;
     settings.showsCursor = YES;
     settings.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
@@ -440,7 +449,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (type != SCStreamOutputTypeScreen || !CMSampleBufferDataIsReady(sample)) {
+    if (type != SCStreamOutputTypeScreen) {
         return;
     }
 
@@ -449,12 +458,23 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         NSDictionary *metadata = attachments != NULL && CFArrayGetCount(attachments) > 0
             ? (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0) : nil;
         NSNumber *status = metadata[SCStreamFrameInfoStatus];
-        if (status == nil || status.integerValue != SCFrameStatusComplete) {
+        if (status == nil || status.integerValue != SCFrameStatusComplete ||
+            !CMSampleBufferDataIsReady(sample)) {
+            [_lock lock];
+            if (status != nil && status.integerValue == SCFrameStatusIdle) {
+                _metrics.idle_samples++;
+            } else {
+                _metrics.other_samples++;
+            }
+            [_lock unlock];
             return;
         }
         CVImageBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
         CMTime pts = CMSampleBufferGetPresentationTimeStamp(sample);
         if (pixels == NULL || !CMTIME_IS_NUMERIC(pts)) {
+            [_lock lock];
+            _metrics.other_samples++;
+            [_lock unlock];
             return;
         }
 
@@ -462,6 +482,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         NSNumber *displayTime = metadata[SCStreamFrameInfoDisplayTime];
         uint64_t displayNs = displayTime == nil ? 0 : time_ns(
             CMClockMakeHostTimeFromSystemUnits(displayTime.unsignedLongLongValue));
+        uint64_t ptsNs = time_ns(pts);
 
         [_lock lock];
         if (_stopping || _failed) {
@@ -469,6 +490,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             return;
         }
         _metrics.captured++;
+        uint64_t frameGapNs = elapsed_ns(_previousCompletePtsNs, ptsNs);
+        _previousCompletePtsNs = ptsNs;
+        if (frameGapNs != 0) {
+            _metrics.complete_gap_ns += frameGapNs;
+            _metrics.complete_gap_count++;
+            _metrics.complete_gaps_over_24_ms += frameGapNs > 24 * NSEC_PER_MSEC;
+        }
         LDPendingFrame *slot = NULL;
         for (size_t i = 0; i < MaxEncoderFrames; i++) {
             if (_pending[i].token == 0) {

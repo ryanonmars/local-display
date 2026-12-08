@@ -4,7 +4,7 @@ use super::statistics::{
 };
 use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
-    stream::{Capture, CaptureConfig, main_display_id},
+    stream::{Capture, CaptureConfig, main_display_id, monotonic_ns},
     virtual_display::{VirtualDisplay, VirtualDisplayError},
 };
 use display_protocol::{
@@ -226,14 +226,22 @@ async fn serve_session(
         let reports = &capture.reports;
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
+                let ticks = monotonic_ns();
+                let capture_age_ns = (frame.captured_ns != 0)
+                    .then(|| ticks.checked_sub(frame.captured_ns))
+                    .flatten();
                 let start = Instant::now();
                 timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
                 let elapsed = start.elapsed();
-                sent.set(sent.get().record(frame.bytes.len(), elapsed));
+                sent.set(
+                    sent.get()
+                        .record(frame.bytes.len(), elapsed, capture_age_ns),
+                );
                 tracing::trace!(
                     frame_id = frame.captured_ns,
                     media_bytes = frame.bytes.len(),
                     quic_write_us = elapsed.as_micros() as u64,
+                    capture_to_write_start_us = capture_age_ns.map(|age| age / 1000),
                     "host wrote media frame"
                 );
             }
@@ -244,6 +252,7 @@ async fn serve_session(
             let mut last_sample = started;
             let mut previous_path = connection.path_metrics();
             let mut process = ProcessUsage::begin();
+            let mut last_receiver_elapsed = None;
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + REPORT_INTERVAL,
                 REPORT_INTERVAL,
@@ -269,6 +278,13 @@ async fn serve_session(
                 tracing::info!(
                     transmitted_fps = f64::from(host.transmitted_millifps) / 1e3,
                     quic_write_us = host.send_write_us,
+                    capture_to_write_start_us =
+                        average_us(sent.capture_age_at_start_ns, sent.capture_age_samples),
+                    capture_to_write_finish_us =
+                        average_us(sent.capture_age_at_finish_ns, sent.capture_age_samples),
+                    capture_to_write_finish_max_us =
+                        (sent.capture_age_samples != 0).then_some(sent.capture_age_max_ns / 1000),
+                    capture_to_write_finish_over_50_ms = sent.capture_age_over_50_ms,
                     video_mbps = host.video_bps as f64 / 1e6,
                     cpu_one_core_millipercent = host.cpu_one_core_millipercent,
                     resident_bytes = host.resident_bytes,
@@ -279,6 +295,12 @@ async fn serve_session(
                     congestion_window_bytes = path.congestion_window_bytes,
                     "host network"
                 );
+                if let Some(remote) = latest_receiver.get()
+                    && Some(remote.elapsed_secs) != last_receiver_elapsed
+                {
+                    last_receiver_elapsed = Some(remote.elapsed_secs);
+                    tracing::info!(?remote, "remote receiver statistics");
+                }
                 if let Some(progress) = progress {
                     let statistics = SessionStatistics {
                         host: Some(host),
@@ -328,15 +350,28 @@ struct CompletedWrites {
     frames: u64,
     bytes: u64,
     write_ns: u64,
+    capture_age_samples: u64,
+    capture_age_at_start_ns: u64,
+    capture_age_at_finish_ns: u64,
+    capture_age_max_ns: u64,
+    capture_age_over_50_ms: u64,
 }
 
 impl CompletedWrites {
-    fn record(self, bytes: usize, elapsed: Duration) -> Self {
-        Self {
-            frames: self.frames + 1,
-            bytes: self.bytes + bytes as u64,
-            write_ns: self.write_ns + elapsed.as_nanos() as u64,
+    fn record(mut self, bytes: usize, elapsed: Duration, capture_age_ns: Option<u64>) -> Self {
+        self.frames += 1;
+        self.bytes += bytes as u64;
+        let elapsed_ns = elapsed.as_nanos() as u64;
+        self.write_ns += elapsed_ns;
+        if let Some(age) = capture_age_ns {
+            let finish_age = age + elapsed_ns;
+            self.capture_age_samples += 1;
+            self.capture_age_at_start_ns += age;
+            self.capture_age_at_finish_ns += finish_age;
+            self.capture_age_max_ns = self.capture_age_max_ns.max(finish_age);
+            self.capture_age_over_50_ms += u64::from(finish_age > 50_000_000);
         }
+        self
     }
 }
 
@@ -413,6 +448,10 @@ impl CaptureWorker {
                 let display_id = display
                     .as_ref()
                     .map_or_else(main_display_id, VirtualDisplay::id);
+                // Isolate a possible alias between a strict interval and the
+                // compositor's refresh. Keep the encoder and virtual display modes fixed.
+                let shorter_capture_interval = kind == SessionKind::Extend
+                    && std::env::var("LOCAL_DISPLAY_CAPTURE_INTERVAL").as_deref() == Ok("90");
                 let config = CaptureConfig {
                     display_id,
                     width,
@@ -421,6 +460,7 @@ impl CaptureWorker {
                     bitrate: (u64::from(width) * u64::from(height) * u64::from(fps) / 10)
                         .clamp(2_000_000, 48_000_000) as u32,
                     exclude_own_application: local && kind == SessionKind::Mirror,
+                    shorter_capture_interval,
                 };
                 let capture = match Capture::start(config) {
                     Ok(capture) => capture,
@@ -430,6 +470,10 @@ impl CaptureWorker {
                     }
                 };
                 if ready_tx.send(Ok(display_id)).is_ok() {
+                    tracing::info!(
+                        interval_percent = if shorter_capture_interval { 90 } else { 100 },
+                        "ScreenCaptureKit interval setting"
+                    );
                     send_frames(
                         &capture,
                         &frames_tx,
@@ -562,6 +606,14 @@ fn send_frames(
                 milli_rate(metrics.encoded.saturating_sub(previous.encoded), elapsed);
             let capture_delivery_us = average_us(delivery_ns, delivery_samples);
             let encode_us = average_us(encode_ns, encode_samples);
+            let complete_gap_us = average_us(
+                metrics
+                    .complete_gap_ns
+                    .saturating_sub(previous.complete_gap_ns),
+                metrics
+                    .complete_gap_count
+                    .saturating_sub(previous.complete_gap_count),
+            );
             let send_queue_depth = (output.max_capacity() - output.capacity()) as u32;
             reports.send_replace(HostStatistics {
                 capture_millifps: Some(capture_fps),
@@ -583,6 +635,18 @@ fn send_frames(
                 encode_fps = f64::from(encoder_output_fps) / 1e3,
                 capture_delivery_us,
                 encode_us,
+                sc_idle_fps = f64::from(milli_rate(
+                    metrics.idle_samples.saturating_sub(previous.idle_samples),
+                    elapsed
+                )) / 1e3,
+                sc_other_fps = f64::from(milli_rate(
+                    metrics.other_samples.saturating_sub(previous.other_samples),
+                    elapsed
+                )) / 1e3,
+                sc_complete_pts_gap_us = complete_gap_us,
+                sc_complete_pts_gaps_over_24_ms = metrics
+                    .complete_gaps_over_24_ms
+                    .saturating_sub(previous.complete_gaps_over_24_ms),
                 capture_dropped = metrics.capture_dropped,
                 encoder_dropped = metrics.encoder_dropped,
                 encoder_queue_depth = metrics.encoder_pending,
@@ -599,5 +663,24 @@ fn send_frames(
             encode_ns = 0;
             encode_samples = 0;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_age_uses_only_available_capture_times_and_includes_write_wait() {
+        let writes = CompletedWrites::default()
+            .record(8, Duration::from_millis(2), Some(20_000_000))
+            .record(16, Duration::from_millis(90), None)
+            .record(32, Duration::from_millis(25), Some(30_000_000));
+        assert_eq!((writes.frames, writes.bytes), (3, 56));
+        assert_eq!(writes.capture_age_samples, 2);
+        assert_eq!(writes.capture_age_at_start_ns, 50_000_000);
+        assert_eq!(writes.capture_age_at_finish_ns, 77_000_000);
+        assert_eq!(writes.capture_age_max_ns, 55_000_000);
+        assert_eq!(writes.capture_age_over_50_ms, 1);
     }
 }

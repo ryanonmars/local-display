@@ -24,6 +24,7 @@ pub async fn run(
             decoder = receiver.decoder_name(),
             asynchronous = receiver.decoder_is_asynchronous(),
             low_latency_attribute_set = receiver.decoder_low_latency_requested(),
+            codec_low_latency = ?receiver.codec_low_latency(),
             "Windows hardware receiver initialized"
         );
         Ok(WindowsSink {
@@ -32,6 +33,7 @@ pub async fn run(
             dropped: 0,
             render_ns: 0,
             hardware_decoder: None,
+            batches: OutputBatches::default(),
         })
     })
     .await
@@ -43,10 +45,29 @@ struct WindowsSink {
     dropped: u64,
     render_ns: u64,
     hardware_decoder: Option<bool>,
+    batches: OutputBatches,
+}
+
+#[derive(Default)]
+struct OutputBatches {
+    keyframe_inputs: u32,
+    bursts: u32,
+    keyframe_call_bursts: u32,
+    peak: u32,
+}
+
+impl OutputBatches {
+    fn note(&mut self, decoded: u32, keyframe_input: bool) {
+        self.keyframe_inputs += u32::from(keyframe_input);
+        self.bursts += u32::from(decoded > 1);
+        self.keyframe_call_bursts += u32::from(decoded > 1 && keyframe_input);
+        self.peak = self.peak.max(decoded);
+    }
 }
 
 impl WindowsSink {
-    fn record(&mut self, result: FrameResult) -> Activity {
+    fn record(&mut self, result: FrameResult, keyframe_input: bool) -> Activity {
+        self.batches.note(result.decoded, keyframe_input);
         if result.decoded != 0 {
             // The native receiver only produces frames through a hardware MFT or DXVA.
             self.hardware_decoder = Some(true);
@@ -82,7 +103,7 @@ impl Sink for WindowsSink {
             frame.keyframe,
             frame.captured_ns,
         )?;
-        Ok(self.record(result))
+        Ok(self.record(result, frame.keyframe))
     }
 
     fn poll(&mut self) -> SessionResult<Option<Activity>> {
@@ -90,16 +111,21 @@ impl Sink for WindowsSink {
             return Ok(None);
         }
         let result = self.receiver.poll_frames()?;
-        Ok(Some(self.record(result)))
+        Ok(Some(self.record(result, false)))
     }
 
     fn report(&mut self, _: &Report) -> SinkReport {
         let (decoder, output, process) = self.receiver.take_diagnostics();
+        let batches = std::mem::take(&mut self.batches);
         tracing::info!(
             submitted = decoder.submitted,
             pending_peak = decoder.pending_high_water,
             in_flight_peak = decoder.inflight_high_water,
             unmatched_frames = decoder.unmatched,
+            keyframe_inputs = batches.keyframe_inputs,
+            multi_output_polls = batches.bursts,
+            multi_output_on_keyframe_call = batches.keyframe_call_bursts,
+            max_outputs_per_poll = batches.peak,
             prepare_ms = ?decoder.preparation,
             pending_ms = ?decoder.pending_wait,
             process_input_ms = ?decoder.process_input,

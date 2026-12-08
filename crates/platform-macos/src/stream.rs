@@ -19,6 +19,7 @@ pub struct CaptureConfig {
     pub fps: u32,
     pub bitrate: u32,
     pub exclude_own_application: bool,
+    pub shorter_capture_interval: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -32,6 +33,11 @@ pub struct CaptureMetrics {
     pub queue_dropped: u64,
     pub queue_depth: u64,
     pub encoder_pending: u64,
+    pub idle_samples: u64,
+    pub other_samples: u64,
+    pub complete_gap_ns: u64,
+    pub complete_gap_count: u64,
+    pub complete_gaps_over_24_ms: u64,
 }
 
 #[derive(Debug)]

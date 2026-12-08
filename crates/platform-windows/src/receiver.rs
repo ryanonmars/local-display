@@ -3,11 +3,13 @@
 //! Construct, poll and drop the receiver on the same dedicated OS thread. Poll window
 //! messages and decoder output while waiting for packets. Window closure is a local stop.
 
+pub mod benchmark;
 mod decoder;
 mod diagnostics;
 mod renderer;
 mod window;
 
+pub use decoder::{CodecLowLatency, CodecLowLatencyValue};
 use decoder::{Decoder, Frame, MediaRuntime};
 pub use diagnostics::{DecoderReport, PresentationReport, ProcessReport, TimingSummary};
 use diagnostics::{ProcessUsage, Timing};
@@ -105,11 +107,29 @@ pub struct Receiver {
     refresh_pending: bool,
     decode_to_present: Timing,
     process_usage: ProcessUsage,
+    detailed_timing: bool,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
 impl Receiver {
     pub fn new(width: u32, height: u32, fps: u32) -> Result<Self, ReceiverError> {
+        let enabled = |key| std::env::var_os(key).as_deref() == Some(std::ffi::OsStr::new("1"));
+        Self::with_options(
+            width,
+            height,
+            fps,
+            !enabled("LOCAL_DISPLAY_WINDOWS_BASIC_TIMING"),
+            enabled("LOCAL_DISPLAY_WINDOWS_CODEC_LOW_LATENCY"),
+        )
+    }
+
+    fn with_options(
+        width: u32,
+        height: u32,
+        fps: u32,
+        detailed: bool,
+        codec_low_latency: bool,
+    ) -> Result<Self, ReceiverError> {
         if !(2..=4096).contains(&width)
             || !(2..=4096).contains(&height)
             || !width.is_multiple_of(2)
@@ -124,9 +144,16 @@ impl Receiver {
             .client_size()?
             .ok_or(ReceiverError::GraphicsUnavailable)?;
         let renderer = Renderer::new(window.hwnd(), size, (width, height), fps)?;
-        let decoder = Decoder::new(&renderer.device, renderer.adapter, width, height, fps)?;
+        let decoder = Decoder::new(
+            &renderer.device,
+            renderer.adapter,
+            width,
+            height,
+            fps,
+            codec_low_latency,
+        )?;
         window.show();
-        Ok(Self {
+        let mut receiver = Self {
             last_frame: None,
             decoder,
             renderer,
@@ -138,8 +165,17 @@ impl Receiver {
             refresh_pending: false,
             decode_to_present: Timing::default(),
             process_usage: ProcessUsage::new(),
+            detailed_timing: true,
             _thread_bound: PhantomData,
-        })
+        };
+        receiver.set_detailed_timing(detailed);
+        Ok(receiver)
+    }
+
+    fn set_detailed_timing(&mut self, enabled: bool) {
+        self.detailed_timing = enabled;
+        self.decoder.set_detailed_timing(enabled);
+        self.renderer.set_detailed_timing(enabled);
     }
 
     /// Dispatch native messages and return false after the receiver window closes.
@@ -190,7 +226,9 @@ impl Receiver {
                     self.frame_render_elapsed += render_start.elapsed();
                     if presented {
                         let decode_to_submit = frame.decoded_at.elapsed();
-                        self.decode_to_present.note(decode_to_submit);
+                        if self.detailed_timing {
+                            self.decode_to_present.note(decode_to_submit);
+                        }
                         self.frame_pending = false;
                         result.presented = 1;
                         result.render_ns = self.frame_render_elapsed.as_nanos() as u64;
@@ -218,6 +256,10 @@ impl Receiver {
 
     pub fn decoder_is_asynchronous(&self) -> bool {
         self.decoder.is_asynchronous()
+    }
+
+    pub fn codec_low_latency(&self) -> Option<CodecLowLatency> {
+        self.decoder.codec_low_latency
     }
 
     pub fn decoder_low_latency_requested(&self) -> bool {

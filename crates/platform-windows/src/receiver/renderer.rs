@@ -31,6 +31,7 @@ pub(super) struct Renderer {
     source: (u32, u32),
     fps: u32,
     drawn_sequence: Option<u64>,
+    detailed_timing: bool,
     blit_call: Timing,
     present_call: Timing,
     busy: u64,
@@ -64,6 +65,56 @@ struct Processor {
     video: ID3D11VideoProcessor,
 }
 
+pub(super) struct Surface<'a> {
+    pub texture: &'a ID3D11Texture2D,
+    pub subresource: u32,
+    pub color_space: DXGI_COLOR_SPACE_TYPE,
+}
+
+pub(super) fn create_video_device() -> Result<(ID3D11Device, ID3D11DeviceContext), ReceiverError> {
+    // SAFETY: Output storage stays live through the call. Protect the immediate context
+    // before Media Foundation can issue D3D11 operations on the same device.
+    unsafe {
+        let mut device = None;
+        let mut context = None;
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )?;
+        let device = device.ok_or(ReceiverError::GraphicsUnavailable)?;
+        let context = context.ok_or(ReceiverError::GraphicsUnavailable)?;
+        let multi: ID3D11Multithread = context.cast()?;
+        let _ = multi.SetMultithreadProtected(true);
+        Ok((device, context))
+    }
+}
+
+pub(super) fn video_adapter(
+    device: &ID3D11Device,
+) -> Result<(IDXGIAdapter, LUID, String), ReceiverError> {
+    let dxgi: IDXGIDevice1 = device.cast()?;
+    // SAFETY: The device owns the adapter; GetAdapter and GetDesc return owned values.
+    unsafe {
+        let adapter = dxgi.GetAdapter()?;
+        let description = adapter.GetDesc()?;
+        let name = String::from_utf16_lossy(
+            description
+                .Description
+                .split(|&unit| unit == 0)
+                .next()
+                .unwrap_or_default(),
+        );
+        Ok((adapter, description.AdapterLuid, name))
+    }
+}
+
 impl Renderer {
     pub fn new(
         hwnd: HWND,
@@ -71,39 +122,14 @@ impl Renderer {
         source: (u32, u32),
         fps: u32,
     ) -> Result<Self, ReceiverError> {
-        // SAFETY: The window belongs to the current thread. All output pointers are initialized
-        // and the D3D context is protected before the hardware MFT starts using the same device.
+        let (device, context) = create_video_device()?;
+        let (adapter, luid, adapter_name) = video_adapter(&device)?;
+        let video_context = context.cast()?;
+        let video_device = device.cast()?;
+        // SAFETY: The swap chain belongs to the current thread's window and uses this device.
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                Some(&[D3D_FEATURE_LEVEL_11_0]),
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-            let device = device.ok_or(ReceiverError::GraphicsUnavailable)?;
-            let context = context.ok_or(ReceiverError::GraphicsUnavailable)?;
-            let multi: ID3D11Multithread = context.cast()?;
-            let _ = multi.SetMultithreadProtected(true);
-            let video_context = context.cast()?;
-            let video_device = device.cast()?;
             let dxgi: IDXGIDevice1 = device.cast()?;
             dxgi.SetMaximumFrameLatency(1)?;
-            let adapter = dxgi.GetAdapter()?;
-            let adapter_desc = adapter.GetDesc()?;
-            let adapter_name = String::from_utf16_lossy(
-                adapter_desc
-                    .Description
-                    .split(|&unit| unit == 0)
-                    .next()
-                    .unwrap_or_default(),
-            );
             let factory: IDXGIFactory2 = adapter.GetParent()?;
             let description = DXGI_SWAP_CHAIN_DESC1 {
                 Width: size.0,
@@ -126,7 +152,7 @@ impl Renderer {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             Ok(Self {
                 device,
-                adapter: adapter_desc.AdapterLuid,
+                adapter: luid,
                 adapter_name,
                 video_device,
                 video_context,
@@ -136,6 +162,7 @@ impl Renderer {
                 source,
                 fps,
                 drawn_sequence: None,
+                detailed_timing: true,
                 blit_call: Timing::default(),
                 present_call: Timing::default(),
                 busy: 0,
@@ -150,7 +177,28 @@ impl Renderer {
         self.size != size
     }
 
+    pub fn set_detailed_timing(&mut self, enabled: bool) {
+        self.detailed_timing = enabled;
+    }
+
     pub fn present(&mut self, frame: &Frame, size: (u32, u32)) -> Result<bool, ReceiverError> {
+        self.present_surface(
+            Surface {
+                texture: &frame.texture,
+                subresource: frame.subresource,
+                color_space: frame.color_space,
+            },
+            frame.sequence,
+            size,
+        )
+    }
+
+    pub fn present_surface(
+        &mut self,
+        surface: Surface<'_>,
+        sequence: u64,
+        size: (u32, u32),
+    ) -> Result<bool, ReceiverError> {
         if self.needs_resize(size) {
             // SAFETY: No back-buffer COM references are held between calls.
             unsafe {
@@ -167,16 +215,20 @@ impl Renderer {
             self.drawn_sequence = None;
             self.display_counts.last = None;
         }
-        if self.drawn_sequence != Some(frame.sequence) {
-            let start = Instant::now();
-            self.blit(frame)?;
-            self.blit_call.note(start.elapsed());
-            self.drawn_sequence = Some(frame.sequence);
+        if self.drawn_sequence != Some(sequence) {
+            let start = self.detailed_timing.then(Instant::now);
+            self.blit(surface)?;
+            if let Some(start) = start {
+                self.blit_call.note(start.elapsed());
+            }
+            self.drawn_sequence = Some(sequence);
         }
-        let start = Instant::now();
+        let start = self.detailed_timing.then(Instant::now);
         // SAFETY: The flip-model swap chain belongs to this window and current thread.
         let result = unsafe { self.swap_chain.Present(0, DXGI_PRESENT_DO_NOT_WAIT) };
-        self.present_call.note(start.elapsed());
+        if let Some(start) = start {
+            self.present_call.note(start.elapsed());
+        }
         if result == DXGI_ERROR_WAS_STILL_DRAWING {
             // Nothing flipped. The back buffer already contains this frame if no newer
             // decode replaces it before retry. Reissuing the BLT would do duplicate GPU work.
@@ -193,18 +245,18 @@ impl Renderer {
         Ok(true)
     }
 
-    fn blit(&mut self, frame: &Frame) -> Result<(), ReceiverError> {
+    fn blit(&mut self, surface: Surface<'_>) -> Result<(), ReceiverError> {
         // SAFETY: Resources belong to this D3D device and COM references live through the BLT.
         unsafe {
             let mut description = D3D11_TEXTURE2D_DESC::default();
-            frame.texture.GetDesc(&mut description);
+            surface.texture.GetDesc(&mut description);
             if !matches!(
                 description.Format,
                 DXGI_FORMAT_NV12 | DXGI_FORMAT_420_OPAQUE
             ) || description.Width < self.source.0
                 || description.Height < self.source.1
                 || description.MipLevels != 1
-                || frame.subresource >= description.ArraySize
+                || surface.subresource >= description.ArraySize
             {
                 return Err(ReceiverError::UnexpectedSurface);
             }
@@ -218,13 +270,13 @@ impl Renderer {
                 Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
                     Texture2D: D3D11_TEX2D_VPIV {
                         MipSlice: 0,
-                        ArraySlice: frame.subresource,
+                        ArraySlice: surface.subresource,
                     },
                 },
             };
             let mut input = None;
             self.video_device.CreateVideoProcessorInputView(
-                &frame.texture,
+                surface.texture,
                 &processor.enumerator,
                 &input_desc,
                 Some(&mut input),
@@ -247,7 +299,7 @@ impl Renderer {
             self.video_context.VideoProcessorSetStreamColorSpace1(
                 &processor.video,
                 0,
-                frame.color_space,
+                surface.color_space,
             );
             let mut stream = D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -269,6 +321,9 @@ impl Renderer {
     }
 
     pub fn sample_display(&mut self) {
+        if !self.detailed_timing {
+            return;
+        }
         let now = Instant::now();
         if self
             .last_display_sample
