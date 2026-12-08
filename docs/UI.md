@@ -1,6 +1,6 @@
 # Desktop interface
 
-Local Display uses GPUI for its control window and keeps the platform's native window chrome. The sidebar leads to **Displays**, **My Devices**, and **Settings**. The interface uses warm neutral surfaces, a copper accent for actions and selection, and text with a dot for device status.
+Local Display uses GPUI for its control window and keeps the platform's native window chrome. The sidebar leads to **Displays**, **Arrangement**, **My Devices**, and **Settings**. The interface uses warm neutral surfaces, a copper accent for actions and selection, and text with a dot for device status.
 
 ## Design system
 
@@ -23,7 +23,9 @@ See the [discovery lifecycle](ARCHITECTURE.md#device-availability-and-trusted-de
 
 ## Display arrangement
 
-Choose **Arrangement** in Displays on macOS. The sheet reads Quartz’s global display bounds on a background worker while open. The rectangles use logical desktop coordinates and the selected display’s inspector reports backing-pixel resolution when available. The active Local Display extension is identified by the exact display ID being captured. macOS displays without an available model name use a built-in or numbered label. A Local Display mirror session uses the source display’s existing position. The production sheet is read-only while the intermittent virtual display activation and cleanup behavior is under investigation. [Quartz display bounds](https://developer.apple.com/documentation/coregraphics/cgdisplaybounds%28_%3A%29) · [Prior macOS activation evidence](testing/test-results.md#mac-restart-during-follow-up-mode-checks)
+Open **Arrangement** from the sidebar at any time or choose **Arrange Displays** from an active connection card. On macOS, a background worker reads Quartz display bounds while the page is visible, including physical displays when no session is running. The canvas represents logical desktop coordinates. Select a display to see its role, backing-pixel resolution, and nominal refresh rate when Quartz reports it. The active Local Display extension is identified by the exact display ID being captured. Coincident system mirrors share a rectangle with separately selectable display details. A Local Display mirror session uses the source display’s existing position. Displays without an available model name use a built-in or numbered label.
+
+Production arrangement is read-only while intermittent macOS virtual display activation and cleanup remain under investigation. **Display Settings…** opens the native macOS Displays pane. The Windows production page currently has no native geometry source. [Quartz display bounds](https://developer.apple.com/documentation/coregraphics/cgdisplaybounds%28_%3A%29) · [macOS Displays settings](https://support.apple.com/en-gb/guide/mac-help/-mh40768/mac) · [Prior macOS activation evidence](testing/test-results.md#mac-restart-during-follow-up-mode-checks)
 
 ## Design preview
 
@@ -33,7 +35,9 @@ Launch a separate preview instance of the built macOS bundle.
 open -n -a "$PWD/target/dev/Local Display.app" --args --design-preview
 ```
 
-From a development checkout, use `cargo run --locked -p display-desktop -- --design-preview`. Choose one of the 35 scenarios in the toolbar or step through with the arrow buttons. The window adds 36 points for the toolbar to preserve the production viewport. Command–0 on macOS or Ctrl–0 on Windows toggles between default and minimum sizes. Command–Shift–P or Ctrl–Shift–P shows or hides the toolbar. **Replay** or Command–R (Ctrl–R on Windows) replays the selected transition. The appearance and motion controls let you compare light, dark, and reduced motion. Arrangement fixtures include four relative positions, multiple host screens, mixed sizes, and mirroring. Drag the remote display to a host edge or focus it and use the arrow keys. Replay resets the arrangement fixture.
+From a development checkout, use `cargo run --locked -p display-desktop -- --design-preview`. Choose one of the 40 scenarios in the toolbar or step through with the arrow buttons. The window adds 36 points for the toolbar to preserve the production viewport. Command–0 on macOS or Ctrl–0 on Windows toggles between default and minimum sizes. Command–Shift–P or Ctrl–Shift–P shows or hides the toolbar. **Replay** or Command–R (Ctrl–R on Windows) replays the selected transition. The appearance and motion controls let you compare light, dark, and reduced motion.
+
+Arrangement fixtures include each side, partial offsets, multiple host and remote displays, portrait and HiDPI displays, mirroring, and a single host display. Drag a display to snap along another display’s edge. The copper guide shows the shared edge, and the canvas fits the finished layout after release. Focus a rectangle and use the arrow keys to dock it or Shift with an arrow key to nudge it. Escape cancels an in-progress drag. Reduced Motion applies the finished layout immediately. Replay restores the fixture.
 
 The preview creates only in-memory fixtures and renders them through the application views. Preview interactions update those fixtures for the life of the process. It uses no live networking, virtual displays, permission requests, trust storage or user preference writes. Preview statistics are simulated. Use the [compatibility matrix](COMPATIBILITY.md) for native and physical verification.
 

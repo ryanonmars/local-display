@@ -50,6 +50,7 @@ type Pin = [u8; 32];
 enum Page {
     #[default]
     Displays,
+    Arrangement,
     Devices,
     Settings,
 }
@@ -57,7 +58,6 @@ enum Page {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Dialog {
     Add,
-    Arrangement,
     Device(Pin),
     Forget(Pin),
     Connect(Pin),
@@ -388,10 +388,6 @@ impl Desktop {
     }
 
     fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
-        if self.dialog == Some(Dialog::Arrangement) {
-            self.arrangement_task = None;
-        }
         if self.dialog == Some(Dialog::Add)
             && let Some(live) = &mut self.live
         {
@@ -410,19 +406,38 @@ impl Desktop {
         cx.notify();
     }
 
-    fn open_arrangement(&mut self, cx: &mut Context<Self>) {
-        if self.preview.is_some() {
-            self.open_preview_arrangement(cx);
-        } else {
-            #[cfg(target_os = "macos")]
-            self.open_native_arrangement(cx);
+    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        let previous = self.page;
+        self.close_dialog(window, cx);
+        self.page = page;
+        self.advanced = false;
+        self.notice = None;
+        if page != Page::Settings
+            && let Some(receiver) = self.receiver()
+        {
+            receiver.update(cx, |control, cx| control.hide_manual(cx));
         }
+        if previous == Page::Arrangement && page != Page::Arrangement {
+            self.arrangement.cancel_interaction();
+            #[cfg(target_os = "macos")]
+            {
+                self.arrangement_task = None;
+            }
+        }
+        if page == Page::Arrangement && previous != Page::Arrangement {
+            if self.preview.is_some() {
+                self.prepare_preview_arrangement();
+            } else {
+                #[cfg(target_os = "macos")]
+                self.read_native_arrangement(cx);
+            }
+        }
+        cx.notify();
     }
 
     #[cfg(target_os = "macos")]
-    fn open_native_arrangement(&mut self, cx: &mut Context<Self>) {
-        self.dialog = Some(Dialog::Arrangement);
-        self.arrangement = arrangement::Arrangement::loading();
+    fn read_native_arrangement(&mut self, cx: &mut Context<Self>) {
+        self.arrangement.mark_pending();
         self.arrangement_task = Some(cx.spawn(async move |view, cx| {
             let background = cx.background_executor().clone();
             loop {
@@ -431,7 +446,7 @@ impl Desktop {
                     .await;
                 if !view
                     .update(cx, |view, cx| {
-                        if view.dialog != Some(Dialog::Arrangement) {
+                        if view.page != Page::Arrangement {
                             return false;
                         }
                         view.update_arrangement(snapshot.unwrap_or_default(), cx);
@@ -484,6 +499,7 @@ impl Desktop {
                     height: display.height,
                     pixel_width,
                     pixel_height,
+                    refresh_millihertz: display.refresh_millihertz,
                     main: display.main,
                     remote,
                     mirrors: display.mirrors,

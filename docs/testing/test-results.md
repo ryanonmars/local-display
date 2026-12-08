@@ -226,3 +226,13 @@ Foreground process measurements used `top` at one-second intervals on the M3 Pro
 The new pulse rests between passes. The debug median was 19.0%, down from roughly 22% in the previous short sample, with overlapping ranges. Footprint covers the whole process, including temporary GPUI allocations. Longer runs and the animation’s cost during physical streaming remain unmeasured.
 
 Formatting, strict Clippy, locked macOS debug and release builds, and 62 automated tests passed. Eight native tests are opt-in. Strict Windows x64 LLVM/MinGW Clippy and cross-link passed. Physical Windows rendering and cross-device regression testing remain pending.
+
+## Dedicated Arrangement page
+
+December 7, 2026. In the signed Apple Silicon build, the arrangement sidebar page showed the Mac’s built-in main display without a receiver session. The inspector reported 3024 × 1964 backing pixels and a nominal 120 Hz. The native Displays pane opened directly and reported the corresponding 1512 × 982 logical desktop mode. Dragging the real display in the app left it in place.
+
+In the signed Design Preview at 800 × 540 and 640 × 460 logical points, checked the active connection shortcut, selection, dragging with partial offsets, keyboard docking and nudging, canvas scaling, and normal and reduced motion. Inspected light and dark themes and the four edge, multiple-monitor, portrait, HiDPI, no-remote, streaming mirror, and mirrored host fixtures. Regression tests cover guide coordinates, cancellation, shared-edge requirements, overlap rejection, and connectivity across multiple displays. Preview mirror and multi-monitor scenarios use fixture data.
+
+The signed `--verify-receiver-lifecycle 3` run captured and painted real 720p/60 display content in all three macOS loopback sessions. Quartz reported one independent 1280 × 720 rectangle at (−1280, 0) per session. All three display leases were released, and the probe confirmed that each display disappeared after receiver close. Physical multi-monitor and Windows runtime verification remain pending.
+
+Formatting, strict Clippy, the locked macOS build, and 71 automated tests passed, with eight native tests opt-in. The Windows x64 LLVM/MinGW build and strict Clippy passed. Existing Cargo future-compatibility notices remain.

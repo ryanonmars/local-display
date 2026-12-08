@@ -11,6 +11,8 @@ pub struct Display {
     /// Zero when Quartz has no usable current mode for this display.
     pub pixel_width: u32,
     pub pixel_height: u32,
+    /// The current mode's nominal rate, when Quartz reports a fixed value.
+    pub refresh_millihertz: Option<u32>,
     pub main: bool,
     pub mirrors: Option<u32>,
 }
@@ -22,6 +24,7 @@ struct NativeDisplay {
     pixel_width: u32,
     pixel_height: u32,
     mirrors: u32,
+    refresh_hz: f64,
     x: f32,
     y: f32,
     width: f32,
@@ -32,6 +35,13 @@ struct NativeDisplay {
 
 unsafe extern "C" {
     fn ld_display_topology(entries: *mut NativeDisplay, capacity: u32) -> u32;
+    fn ld_open_display_settings() -> bool;
+}
+
+/// Opens the Displays pane in the native macOS settings app.
+pub fn open_display_settings() -> bool {
+    // SAFETY: The native function takes no pointers and just dispatches a URL.
+    unsafe { ld_open_display_settings() }
 }
 
 /// Reads online displays without accessing screen content or changing the layout.
@@ -64,15 +74,64 @@ fn observations(entries: &mut [NativeDisplay]) -> Vec<Display> {
             height: entry.height,
             pixel_width: entry.pixel_width,
             pixel_height: entry.pixel_height,
+            refresh_millihertz: nominal_refresh_millihertz(entry.refresh_hz),
             main: entry.main,
             mirrors: (entry.mirrors != 0).then_some(entry.mirrors),
         })
         .collect()
 }
 
+fn nominal_refresh_millihertz(hertz: f64) -> Option<u32> {
+    let millihertz = (hertz * 1000.).round();
+    (1. ..=f64::from(u32::MAX))
+        .contains(&millihertz)
+        .then_some(millihertz as u32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_refresh_only_for_usable_nominal_modes() {
+        let mut raw = [
+            NativeDisplay {
+                id: 1,
+                refresh_hz: 59.94,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 2,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 3,
+                refresh_hz: -1.,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 4,
+                refresh_hz: f64::NAN,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 5,
+                refresh_hz: f64::INFINITY,
+                ..Default::default()
+            },
+            NativeDisplay {
+                id: 6,
+                refresh_hz: f64::from(u32::MAX),
+                ..Default::default()
+            },
+        ];
+        let rates = observations(&mut raw)
+            .into_iter()
+            .map(|display| display.refresh_millihertz)
+            .collect::<Vec<_>>();
+
+        assert_eq!(rates, [Some(59_940), None, None, None, None, None]);
+    }
 
     #[test]
     fn layout_preserves_quartz_origins_and_keeps_pixels_separate() {

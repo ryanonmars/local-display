@@ -409,6 +409,9 @@ impl AssetSource for Assets {
             "display" => {
                 r#"<rect x="3" y="4" width="18" height="13" rx="2"/><path d="M12 17v3m-4 0h8"/>"#
             }
+            "arrangement" => {
+                r#"<rect x="2.5" y="8" width="9" height="11.5" rx="1.35"/><rect x="13.5" y="4.5" width="8" height="8.5" rx="1.35"/><path d="M5 10.8h4"/>"#
+            }
             "laptop" => r#"<path d="M5 16V6a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v10m-16 0h18l1 3H2z"/>"#,
             "extend" => {
                 r#"<rect x="2" y="5" width="11" height="10" rx="1.5"/><path d="M8 15v4m-2 0h4m6-12h4a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-4m2 0v2m-2 0h4"/>"#

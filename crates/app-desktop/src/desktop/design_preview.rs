@@ -45,7 +45,28 @@ pub(super) const SCENARIOS: &[&str] = &[
     "Multiple host displays",
     "Different display sizes",
     "Arrangement · mirror",
+    "Arrangement · no remote",
+    "Partially offset displays",
+    "HiDPI arrangement",
+    "Multiple remote displays",
+    "Mirrored host displays",
 ];
+
+const ARRANGEMENTS: [PreviewLayout; 12] = [
+    PreviewLayout::Left,
+    PreviewLayout::Right,
+    PreviewLayout::Above,
+    PreviewLayout::Below,
+    PreviewLayout::Multiple,
+    PreviewLayout::DifferentSizes,
+    PreviewLayout::Mirror,
+    PreviewLayout::Offline,
+    PreviewLayout::Offset,
+    PreviewLayout::HiDpi,
+    PreviewLayout::TwoRemotes,
+    PreviewLayout::SystemMirror,
+];
+const FIRST_ARRANGEMENT: usize = 28;
 
 #[derive(Clone, Copy, Default)]
 pub(super) enum Pair {
@@ -121,7 +142,7 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     view.notice = None;
     view.trusted.clear();
     view.available.clear();
-    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22 | 27..=34) {
+    if matches!(index, 1 | 3 | 4 | 11..=16 | 21 | 22 | 27..=34 | 36..=38) {
         fixture(
             view,
             STUDIO,
@@ -193,48 +214,54 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
             preview.session = Some(Session::Disconnecting);
             view.destination = Some(STUDIO);
         }
-        28..=34 => {
-            let layout = [
-                PreviewLayout::Left,
-                PreviewLayout::Right,
-                PreviewLayout::Above,
-                PreviewLayout::Below,
-                PreviewLayout::Multiple,
-                PreviewLayout::DifferentSizes,
-                PreviewLayout::Mirror,
-            ][index - 28];
+        index
+            if let Some(&layout) = index
+                .checked_sub(FIRST_ARRANGEMENT)
+                .and_then(|n| ARRANGEMENTS.get(n)) =>
+        {
             view.arrangement = Arrangement::preview(layout);
             if let Some((width, height)) = view.arrangement.preview_remote_resolution() {
                 view.mode.width = width;
                 view.mode.height = height;
             }
-            view.destination = Some(STUDIO);
-            view.dialog = Some(Dialog::Arrangement);
-            preview.session = Some(if matches!(layout, PreviewLayout::Mirror) {
-                Session::Mirror
-            } else {
-                Session::Extend
-            });
+            view.page = Page::Arrangement;
+            if !matches!(layout, PreviewLayout::Offline | PreviewLayout::SystemMirror) {
+                view.destination = Some(STUDIO);
+                preview.session = Some(if layout == PreviewLayout::Mirror {
+                    Session::Mirror
+                } else {
+                    Session::Extend
+                });
+            }
         }
         _ => {}
     }
 }
 
 impl Desktop {
-    pub(super) fn open_preview_arrangement(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn prepare_preview_arrangement(&mut self) {
         let Some(preview) = &self.preview else {
             return;
         };
-        if preview.index < 28 {
-            let layout = if matches!(preview.session, Some(Session::Mirror)) {
-                PreviewLayout::Mirror
-            } else {
-                PreviewLayout::Right
-            };
-            self.arrangement = Arrangement::preview(layout);
-        }
-        self.dialog = Some(Dialog::Arrangement);
-        cx.notify();
+        let fixture = preview
+            .index
+            .checked_sub(FIRST_ARRANGEMENT)
+            .and_then(|n| ARRANGEMENTS.get(n))
+            .copied();
+        let layout = match preview.session {
+            Some(Session::Extend) => fixture.unwrap_or(PreviewLayout::Right),
+            Some(Session::Mirror) => PreviewLayout::Mirror,
+            _ if fixture == Some(PreviewLayout::SystemMirror) => PreviewLayout::SystemMirror,
+            _ => PreviewLayout::Offline,
+        };
+        let session = fixture.is_none().then(|| {
+            let name = self
+                .destination
+                .and_then(|pin| self.trusted.get(&pin))
+                .map_or("Remote display", |device| device.name.as_str());
+            (name, self.mode)
+        });
+        self.arrangement.ensure_preview(layout, session);
     }
 
     pub(super) fn run_preview_steps(
@@ -260,6 +287,9 @@ impl Desktop {
                         return false;
                     };
                     preview.session = Some(state);
+                    if view.page == Page::Arrangement {
+                        view.prepare_preview_arrangement();
+                    }
                     cx.notify();
                     true
                 }) else {
@@ -278,7 +308,7 @@ impl Desktop {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        if matches!(index, 5..=11 | 25 | 26 | 28..=34) {
+        if matches!(index, 5..=11 | 25 | 26) {
             if self.shown_modal.is_some() {
                 let playback = preview.playback;
                 self.dialog = None;

@@ -1,3 +1,4 @@
+#import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #include <math.h>
 #include <stdbool.h>
@@ -8,6 +9,7 @@ typedef struct {
     uint32_t pixel_width;
     uint32_t pixel_height;
     uint32_t mirrors;
+    double refresh_hz;
     float x;
     float y;
     float width;
@@ -69,9 +71,24 @@ uint32_t ld_display_topology(DisplayTopologyEntry *entries, uint32_t capacity) {
                 entry.pixel_width = (uint32_t)width;
                 entry.pixel_height = (uint32_t)height;
             }
+            entry.refresh_hz = CGDisplayModeGetRefreshRate(mode);
             CGDisplayModeRelease(mode);
         }
         entries[index] = entry;
     }
     return main == CGMainDisplayID() ? count : 0;
+}
+
+bool ld_open_display_settings(void) {
+    @autoreleasepool {
+        NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+        if (@available(macOS 13, *)) {
+            NSURL *url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.Displays-Settings.extension"];
+            if ([workspace openURL:url]) {
+                return true;
+            }
+        }
+        NSURL *legacy = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.displays"];
+        return [workspace openURL:legacy];
+    }
 }
