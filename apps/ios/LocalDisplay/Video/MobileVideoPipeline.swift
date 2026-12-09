@@ -1,0 +1,376 @@
+import CoreMedia
+import CoreVideo
+import Foundation
+import IOSurface
+import Metal
+import OSLog
+import VideoToolbox
+
+struct MobileVideoStatistics: Sendable {
+    var submitted: UInt64 = 0
+    var decoded: UInt64 = 0
+    var decodeNanoseconds: UInt64 = 0
+    var input: UInt64 = 0
+    var dropped: UInt64 = 0
+    var hardwareDecoder: Bool?
+}
+
+private let videoLogger = Logger(subsystem: "LocalDisplay", category: "Video")
+
+// One decoder per stream. The Rust worker supplies validated AVCC slices.
+final class MobileVideoPipeline: @unchecked Sendable {
+    private let decoderLock = NSLock()
+    private var decoder: MobileH264Decoder?
+    let display = MobileVideoDisplay()
+    let device = MTLCreateSystemDefaultDevice()
+
+    func start(width: Int, height: Int) -> Bool {
+        decoderLock.withLock {
+            decoder = nil
+            display.finish()
+            guard (320...4096).contains(width), (200...4096).contains(height),
+                  width.isMultiple(of: 2), height.isMultiple(of: 2),
+                  width * height <= 4096 * 2160, device != nil
+            else {
+                return false
+            }
+            decoder = MobileH264Decoder(width: width, height: height)
+            display.start()
+            return true
+        }
+    }
+
+    func decode(video: UnsafeRawBufferPointer, sps: UnsafeRawBufferPointer,
+                pps: UnsafeRawBufferPointer, frameID: UInt64) -> Bool {
+        // Tokio owns the worker thread, so it has no run-loop autorelease pool.
+        autoreleasepool {
+            decoderLock.withLock {
+                guard let decoder else { return false }
+                do {
+                    let started = DispatchTime.now().uptimeNanoseconds
+                    switch try decoder.decode(video: video, sps: sps, pps: pps, frameID: frameID) {
+                    case .waitingForParameterSets:
+                        return true
+                    case .dropped:
+                        display.recordDecoderDrop()
+                    case .frame(let buffer, let hardware):
+                        display.publish(
+                            Picture(buffer: buffer, id: frameID),
+                            decodeNanoseconds: DispatchTime.now().uptimeNanoseconds - started,
+                            hardware: hardware
+                        )
+                    }
+                    return true
+                } catch {
+                    videoLogger.error("VideoToolbox receiver failed: \(String(describing: error), privacy: .public)")
+                    return false
+                }
+            }
+        }
+    }
+
+    func statistics() -> MobileVideoStatistics {
+        display.statistics()
+    }
+
+    func finish() {
+        decoderLock.withLock {
+            decoder = nil
+            display.finish()
+        }
+    }
+}
+
+private final class MobileH264Decoder {
+    enum Output {
+        case waitingForParameterSets
+        case dropped
+        case frame(CVPixelBuffer, hardware: Bool?)
+    }
+
+    enum Failure: Error {
+        case missingParameterSet
+        case unexpectedDimensions(CMVideoDimensions)
+        case emptySample
+        case native(OSStatus)
+        case hardwareUnavailable
+        case incompatiblePixelBuffer
+    }
+
+    // VideoToolbox's synchronous call joins the callback before returning, so
+    // the decoder thread never accesses these fields while the callback writes.
+    private final class SynchronousOutput: @unchecked Sendable {
+        var status: OSStatus = noErr
+        var buffer: CVPixelBuffer?
+    }
+
+    private let width: Int
+    private let height: Int
+    private var session: VTDecompressionSession?
+    private var format: CMVideoFormatDescription?
+    private var hardware: Bool?
+    private var checkedHardware = false
+
+    init(width: Int, height: Int) {
+        self.width = width
+        self.height = height
+    }
+
+    deinit {
+        invalidate()
+    }
+
+    private func invalidate() {
+        if let session {
+            VTDecompressionSessionInvalidate(session)
+        }
+        session = nil
+        format = nil
+        hardware = nil
+        checkedHardware = false
+    }
+
+    private func configure(sps: UnsafeRawBufferPointer, pps: UnsafeRawBufferPointer) throws {
+        guard let spsAddress = sps.bindMemory(to: UInt8.self).baseAddress,
+              let ppsAddress = pps.bindMemory(to: UInt8.self).baseAddress,
+              !sps.isEmpty, !pps.isEmpty
+        else {
+            throw Failure.missingParameterSet
+        }
+
+        var description: CMVideoFormatDescription?
+        try check(CMVideoFormatDescriptionCreateFromH264ParameterSets(
+            allocator: kCFAllocatorDefault, parameterSetCount: 2,
+            parameterSetPointers: [spsAddress, ppsAddress],
+            parameterSetSizes: [sps.count, pps.count], nalUnitHeaderLength: 4,
+            formatDescriptionOut: &description
+        ))
+        guard let description else { throw Failure.missingParameterSet }
+        let dimensions = CMVideoFormatDescriptionGetDimensions(description)
+        guard dimensions.width == width, dimensions.height == height else {
+            throw Failure.unexpectedDimensions(dimensions)
+        }
+        if let format, CMFormatDescriptionEqual(format, otherFormatDescription: description) {
+            return
+        }
+
+        invalidate()
+        #if targetEnvironment(simulator)
+        let specification: CFDictionary? = nil
+        #else
+        let specification = [
+            kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String: true
+        ] as CFDictionary
+        #endif
+        let pixelAttributes: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        try check(VTDecompressionSessionCreate(
+            allocator: kCFAllocatorDefault, formatDescription: description,
+            decoderSpecification: specification, imageBufferAttributes: pixelAttributes as CFDictionary,
+            outputCallback: nil, decompressionSessionOut: &session
+        ))
+        guard let session else { throw Failure.hardwareUnavailable }
+        // VideoToolbox defaults to real-time. Keep the hint explicit where supported.
+        VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        format = description
+    }
+
+    func decode(video: UnsafeRawBufferPointer, sps: UnsafeRawBufferPointer,
+                pps: UnsafeRawBufferPointer, frameID: UInt64) throws -> Output {
+        if !sps.isEmpty || !pps.isEmpty {
+            try configure(sps: sps, pps: pps)
+        }
+        guard let session, let format else { return .waitingForParameterSets }
+        guard let memory = video.baseAddress, !video.isEmpty else { throw Failure.emptySample }
+
+        // With both asynchronous and temporal processing flags clear, VideoToolbox
+        // completes decoding and returns from the callback before this call returns.
+        // CoreMedia borrows Rust's compressed payload only for that synchronous call.
+        var block: CMBlockBuffer?
+        try check(CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: UnsafeMutableRawPointer(mutating: memory),
+            blockLength: video.count, blockAllocator: kCFAllocatorNull, customBlockSource: nil,
+            offsetToData: 0, dataLength: video.count, flags: 0, blockBufferOut: &block
+        ))
+        var sample: CMSampleBuffer?
+        var timing = CMSampleTimingInfo(
+            duration: .invalid, presentationTimeStamp: CMTime(value: Int64(clamping: frameID), timescale: 60),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = video.count
+        try check(CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: format,
+            sampleCount: 1, sampleTimingEntryCount: 1, sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample
+        ))
+        guard let sample else { throw Failure.emptySample }
+
+        let result = SynchronousOutput()
+        try check(VTDecompressionSessionDecodeFrame(
+            session, sampleBuffer: sample, flags: [], infoFlagsOut: nil,
+            outputHandler: { status, flags, pixelBuffer, _, _ in
+                result.status = status
+                if !flags.contains(.frameDropped) { result.buffer = pixelBuffer }
+            }
+        ))
+        try check(result.status)
+        guard let output = result.buffer else { return .dropped }
+
+        if !checkedHardware {
+            checkedHardware = true
+            var value: Unmanaged<CFTypeRef>?
+            if VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                     allocator: nil, valueOut: &value) == noErr {
+                hardware = value?.takeRetainedValue() as? Bool
+            }
+            #if !targetEnvironment(simulator)
+            guard hardware == true else { throw Failure.hardwareUnavailable }
+            #endif
+        }
+
+        let pixelFormat = CVPixelBufferGetPixelFormatType(output)
+        guard CVPixelBufferGetIOSurface(output) != nil,
+              pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange ||
+              pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        else {
+            throw Failure.incompatiblePixelBuffer
+        }
+        return .frame(output, hardware: hardware)
+    }
+
+    private func check(_ status: OSStatus) throws {
+        if status != noErr { throw Failure.native(status) }
+    }
+}
+
+// The decoder publishes retained, immutable IOSurface-backed buffers. Neither
+// the mailbox nor the renderer writes to the buffer's storage.
+struct Picture: @unchecked Sendable {
+    let buffer: CVPixelBuffer
+    let id: UInt64
+}
+
+// No queue of encoded or decoded frames. Decoder input is synchronous and
+// the GPU can work on one picture while the mailbox retains the newest one.
+final class MobileVideoDisplay: @unchecked Sendable {
+    struct Drawing: Sendable {
+        let picture: Picture
+        let isNew: Bool
+        fileprivate let generation: UInt64
+    }
+
+    private let lock = NSLock()
+    private var counters = MobileVideoStatistics()
+    private var latest: Picture?
+    private var pending = false
+    private var generation: UInt64 = 0
+    private var active = false
+    private var inFlight = false
+    private var scheduled = false
+    private var surface: UUID?
+    private var wake: (@Sendable () -> Void)?
+
+    func start() {
+        lock.withLock {
+            generation &+= 1
+            counters = MobileVideoStatistics()
+            latest = nil
+            pending = false
+            active = true
+        }
+    }
+
+    func finish() {
+        lock.withLock {
+            active = false
+            latest = nil
+            pending = false
+        }
+    }
+
+    func attach(_ token: UUID, wake: @escaping @Sendable () -> Void) {
+        let notify = lock.withLock {
+            surface = token
+            scheduled = false
+            self.wake = wake
+            return schedule()
+        }
+        notify?()
+    }
+
+    func detach(_ token: UUID) {
+        lock.withLock {
+            guard surface == token else { return }
+            surface = nil
+            wake = nil
+            scheduled = false
+        }
+    }
+
+    func publish(_ picture: Picture, decodeNanoseconds: UInt64, hardware: Bool?) {
+        let notify = lock.withLock {
+            counters.input += 1
+            counters.decoded += 1
+            counters.decodeNanoseconds += decodeNanoseconds
+            counters.hardwareDecoder = hardware
+            if pending {
+                counters.dropped += 1
+            }
+            latest = picture
+            pending = true
+            return schedule()
+        }
+        notify?()
+    }
+
+    func recordDecoderDrop() {
+        lock.withLock {
+            counters.input += 1
+            counters.dropped += 1
+        }
+    }
+
+    func statistics() -> MobileVideoStatistics {
+        lock.withLock { counters }
+    }
+
+    func take(_ token: UUID, repaint: Bool) -> Drawing? {
+        lock.withLock {
+            guard surface == token else { return nil }
+            scheduled = false
+            guard active, !inFlight, let picture = latest, pending || repaint else { return nil }
+            let drawing = Drawing(picture: picture, isNew: pending, generation: generation)
+            pending = false
+            inFlight = true
+            return drawing
+        }
+    }
+
+    func submit(_ drawing: Drawing) {
+        lock.withLock {
+            if drawing.generation == generation, drawing.isNew {
+                counters.submitted += 1
+            }
+        }
+    }
+
+    func complete(_ drawing: Drawing, dropped: Bool) {
+        let notify = lock.withLock {
+            if drawing.generation == generation, drawing.isNew, dropped {
+                counters.dropped += 1
+            }
+            inFlight = false
+            return schedule()
+        }
+        notify?()
+    }
+
+    private func schedule() -> (@Sendable () -> Void)? {
+        guard active, pending, !inFlight, !scheduled, let wake else { return nil }
+        scheduled = true
+        return wake
+    }
+}

@@ -13,6 +13,12 @@ use security_framework_sys::{
 };
 use zeroize::Zeroizing;
 
+#[cfg(target_os = "ios")]
+#[link(name = "Security", kind = "framework")]
+unsafe extern "C" {
+    static kSecAttrAccessible: core_foundation::string::CFStringRef;
+}
+
 const SERVICE: &str = "local.local-display.device-identity";
 const ACCOUNT: &str = "v1";
 
@@ -33,7 +39,8 @@ pub(crate) fn create(record: &[u8]) -> Result<bool, PairingError> {
 }
 
 fn create_item(account: &str, record: &[u8]) -> Result<bool, PairingError> {
-    // No synchronizable attribute: this is a local macOS Keychain item.
+    // The identity is a local Keychain item. On iOS it stays on this
+    // device and is available only while unlocked.
     // SAFETY: Security.framework provides these static Core Foundation strings.
     let attributes = unsafe {
         CFDictionary::from_CFType_pairs(&[
@@ -49,6 +56,14 @@ fn create_item(account: &str, record: &[u8]) -> Result<bool, PairingError> {
                 CFString::wrap_under_get_rule(kSecAttrAccount),
                 CFString::new(account).as_CFType(),
             ),
+            #[cfg(target_os = "ios")]
+            (
+                CFString::wrap_under_get_rule(kSecAttrAccessible),
+                CFType::wrap_under_get_rule(
+                    security_framework_sys::access_control::kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+                        .cast(),
+                ),
+            ),
             (
                 CFString::wrap_under_get_rule(kSecValueData),
                 CFData::from_buffer(record).as_CFType(),
@@ -63,7 +78,7 @@ fn create_item(account: &str, record: &[u8]) -> Result<bool, PairingError> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
     use crate::{Identity, decode_identity, encode_identity};

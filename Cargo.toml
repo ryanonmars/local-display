@@ -1,12 +1,14 @@
 [workspace]
 members = [
     "crates/app-desktop",
+    "crates/app-ios",
     "crates/core",
     "crates/discovery",
     "crates/pairing",
     "crates/platform-macos",
     "crates/platform-windows",
     "crates/protocol",
+    "crates/receiver",
     "crates/transport",
 ]
 resolver = "3"

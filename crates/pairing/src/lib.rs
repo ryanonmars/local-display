@@ -55,7 +55,7 @@ pub enum PairingError {
     UnknownPeer,
     #[error("the identity became unavailable while opening the secure store")]
     IdentityUnavailable,
-    #[error("macOS Keychain operation failed with status {0}")]
+    #[error("Apple Keychain operation failed with status {0}")]
     Keychain(i32),
     #[error("Windows DPAPI operation failed: {0}")]
     Dpapi(io::Error),
@@ -97,6 +97,8 @@ pub fn trusted_labels() -> Result<Vec<String>, PairingError> {
 pub enum DevicePlatform {
     Mac,
     Windows,
+    Ios,
+    IpadOs,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -130,17 +132,7 @@ pub fn forget_trusted_device(pin: [u8; 32]) -> Result<(), PairingError> {
 
 pub fn save_confirmed(peer: &ConfirmedPairing) -> Result<(), PairingError> {
     let store = TrustStore::user()?;
-    let der = peer.certificate_der();
-    let pin = fingerprint(der);
-    if store.fingerprints()?.contains_key(&pin) {
-        return Ok(());
-    }
-    let encoded = hex::encode(pin);
-    let label = format!("pair-{}", &encoded[..27]);
-    match store.add_record(&label, der, pin, Some(peer.name())) {
-        Err(PairingError::AlreadyExists) if store.get(&label)?.fingerprint() == pin => Ok(()),
-        result => result,
-    }
+    store.save_confirmed(peer)
 }
 
 fn data_dir() -> Result<PathBuf, PairingError> {
@@ -184,7 +176,8 @@ fn decode_identity(record: &[u8]) -> Result<Identity, PairingError> {
     Ok(Identity::from_pkcs8_der(certificate, key)?)
 }
 
-struct TrustStore {
+/// Confirmed certificate pins and metadata in a per-installation data directory.
+pub struct TrustStore {
     directory: PathBuf,
 }
 
@@ -197,6 +190,25 @@ struct DeviceMetadata {
 impl TrustStore {
     fn user() -> Result<Self, PairingError> {
         Ok(Self::new(data_dir()?.join("pairings")))
+    }
+
+    /// Open trust records in the application’s private data directory.
+    pub fn at_data_dir(directory: &Path) -> Self {
+        Self::new(directory.join("pairings"))
+    }
+
+    pub fn save_confirmed(&self, peer: &ConfirmedPairing) -> Result<(), PairingError> {
+        let der = peer.certificate_der();
+        let pin = fingerprint(der);
+        if self.fingerprints()?.contains_key(&pin) {
+            return Ok(());
+        }
+        let encoded = hex::encode(pin);
+        let label = format!("pair-{}", &encoded[..27]);
+        match self.add_record(&label, der, pin, Some(peer.name())) {
+            Err(PairingError::AlreadyExists) if self.get(&label)?.fingerprint() == pin => Ok(()),
+            result => result,
+        }
     }
 
     fn new(directory: PathBuf) -> Self {
@@ -258,7 +270,7 @@ impl TrustStore {
         read_limited(&self.path(label)?, MAX_PIN_BYTES)?.ok_or(PairingError::UnknownPeer)
     }
 
-    fn get(&self, label: &str) -> Result<TrustedPeer, PairingError> {
+    pub fn get(&self, label: &str) -> Result<TrustedPeer, PairingError> {
         self.get_record(label).map(|(peer, _)| peer)
     }
 
@@ -309,7 +321,7 @@ impl TrustStore {
         }
     }
 
-    fn forget_fingerprint(&self, pin: [u8; 32]) -> Result<(), PairingError> {
+    pub fn forget_fingerprint(&self, pin: [u8; 32]) -> Result<(), PairingError> {
         let _lock = self.lock_for_write()?;
         let labels = self.labels_for_pin(pin)?;
         if labels.is_empty() {
@@ -416,7 +428,7 @@ impl TrustStore {
         Ok(labels)
     }
 
-    fn fingerprints(&self) -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
+    pub fn fingerprints(&self) -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
         Ok(self
             .labels()?
             .into_iter()

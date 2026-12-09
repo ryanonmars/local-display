@@ -85,7 +85,7 @@ impl Desktop {
                     true,
                 )),
                 design::settings_row("Resolution", None, p)
-                    .child(self.resolution_control(p, cx, mode, true)),
+                    .child(self.resolution_control(p, cx, mode, true, false)),
                 design::settings_row("Refresh rate", None, p)
                     .child(self.refresh_control(p, cx, mode, true)),
             ],

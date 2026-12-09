@@ -44,7 +44,7 @@ pub struct HostStatistics {
 pub enum Presentation {
     /// DXGI accepted a present. This excludes physical scan-out.
     DxgiAccepted,
-    /// GPUI submitted the frame to the scene.
+    /// The receiver submitted the frame to its renderer. This excludes physical scan-out.
     SceneSubmitted,
 }
 

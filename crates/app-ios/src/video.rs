@@ -1,0 +1,107 @@
+use crate::Callbacks;
+use display_protocol::{DisplayMode, Presentation, h264::AccessUnit};
+use display_receiver::{Activity, Report, SessionResult, Sink, SinkReport};
+use display_transport::video::VideoFrame;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct VideoStatistics {
+    submitted: u64,
+    decoded: u64,
+    decode_ns: u64,
+    input: u64,
+    dropped: u64,
+    hardware_decoder: i8,
+    resident_bytes: u64,
+}
+
+pub(crate) struct NativeSink {
+    callbacks: Callbacks,
+    activity: VideoStatistics,
+    report: VideoStatistics,
+    frame_id: u64,
+}
+
+impl NativeSink {
+    pub(crate) fn start(callbacks: Callbacks, mode: DisplayMode) -> SessionResult<Self> {
+        if !(callbacks.start_video)(callbacks.context, mode.width, mode.height) {
+            return Err("The native video surface could not start.".into());
+        }
+        Ok(Self {
+            callbacks,
+            activity: VideoStatistics::default(),
+            report: VideoStatistics::default(),
+            frame_id: 0,
+        })
+    }
+
+    fn snapshot(&self, include_resources: bool) -> VideoStatistics {
+        let mut output = VideoStatistics {
+            hardware_decoder: -1,
+            ..VideoStatistics::default()
+        };
+        (self.callbacks.stats)(self.callbacks.context, include_resources, &mut output);
+        output
+    }
+}
+
+impl Sink for NativeSink {
+    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+        let unit = AccessUnit::parse(&frame.bytes)?;
+        if frame.keyframe == unit.sps.is_empty() {
+            return Err("The access unit does not match its keyframe flag.".into());
+        }
+        self.frame_id += 1;
+        if !(self.callbacks.decode)(
+            self.callbacks.context,
+            unit.video_bytes.as_ptr(),
+            unit.video_bytes.len(),
+            unit.sps.as_ptr(),
+            unit.sps.len(),
+            unit.pps.as_ptr(),
+            unit.pps.len(),
+            self.frame_id,
+        ) {
+            return Err("VideoToolbox could not decode the negotiated H.264 stream.".into());
+        }
+        let next = self.snapshot(false);
+        let decoded = next.decoded.saturating_sub(self.activity.decoded);
+        let decode_ns = next.decode_ns.saturating_sub(self.activity.decode_ns);
+        self.activity = next;
+        Ok(Activity {
+            decoded: decoded.min(u64::from(u32::MAX)) as u32,
+            decode_samples: decoded.min(u64::from(u32::MAX)) as u32,
+            decode_ns,
+        })
+    }
+
+    fn report(&mut self, _: &Report) -> SinkReport {
+        let next = self.snapshot(true);
+        let output = SinkReport {
+            frames: next.submitted.saturating_sub(self.report.submitted),
+            observed_dxgi_updates: None,
+            dropped: next.dropped.saturating_sub(self.report.dropped),
+            decode_to_scene_ms: None,
+            render_ms: None,
+            loopback_capture_to_scene_ms: None,
+            decoder_input: Some(next.input.saturating_sub(self.report.input)),
+            decoder_queue_high_water: None,
+            presentation: Presentation::SceneSubmitted,
+            hardware_decoder: match next.hardware_decoder {
+                0 => Some(false),
+                1 => Some(true),
+                _ => None,
+            },
+            cpu_one_core_millipercent: None,
+            resident_bytes: (next.resident_bytes > 0).then_some(next.resident_bytes),
+        };
+        self.report = next;
+        output
+    }
+}
+
+impl Drop for NativeSink {
+    fn drop(&mut self) {
+        (self.callbacks.finish_video)(self.callbacks.context);
+    }
+}

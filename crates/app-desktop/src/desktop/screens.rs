@@ -890,6 +890,7 @@ impl Desktop {
                 .child(div().flex().justify_end().child(cancel));
         };
         let available = self.available.get(&pin);
+        let mobile = available.is_some_and(|peer| peer.os.is_mobile());
         let busy = self.session_busy(cx);
         let copy = match self.kind {
             SessionKind::Extend => "Move apps and windows onto the other computer’s display.",
@@ -914,7 +915,7 @@ impl Desktop {
                     design::settings_row("Mode", None, p)
                         .child(self.mode_control(p, cx, self.kind, false)),
                     design::settings_row("Resolution", None, p)
-                        .child(self.resolution_control(p, cx, self.mode, false)),
+                        .child(self.resolution_control(p, cx, self.mode, false, mobile)),
                     design::settings_row("Refresh rate", None, p)
                         .child(self.refresh_control(p, cx, self.mode, false)),
                 ],
@@ -1059,6 +1060,7 @@ impl Desktop {
         cx: &Context<Self>,
         mode: DisplayMode,
         persist: bool,
+        mobile: bool,
     ) -> Div {
         let names = [
             ("720p", "1280 × 720"),
@@ -1066,27 +1068,38 @@ impl Desktop {
             ("1440p", "2560 × 1440"),
             ("4K", "3840 × 2160"),
         ];
-        design::segments(p).children(DISPLAY_RESOLUTIONS.into_iter().zip(names).enumerate().map(
-            |(i, ((width, height), (label, description)))| {
-                let control = design::segment(
-                    ("resolution", i),
-                    p,
-                    (mode.width, mode.height) == (width, height),
-                )
-                .child(label);
-                on_activate(
-                    design::tooltip(control, description, p),
-                    cx,
-                    move |view, _, cx| {
-                        view.change_display_mode(persist, cx, |mode| DisplayMode {
-                            width,
-                            height,
-                            ..mode
-                        });
-                    },
-                )
-            },
-        ))
+        let choices = DISPLAY_RESOLUTIONS
+            .into_iter()
+            .zip(names)
+            .enumerate()
+            .filter(|(_, ((width, height), _))| {
+                !mobile
+                    || DisplayMode {
+                        width: *width,
+                        height: *height,
+                        refresh_millihertz: mode.refresh_millihertz,
+                    }
+                    .supported_by_mobile_receiver()
+            });
+        design::segments(p).children(choices.map(|(i, ((width, height), (label, description)))| {
+            let control = design::segment(
+                ("resolution", i),
+                p,
+                (mode.width, mode.height) == (width, height),
+            )
+            .child(label);
+            on_activate(
+                design::tooltip(control, description, p),
+                cx,
+                move |view, _, cx| {
+                    view.change_display_mode(persist, cx, |mode| DisplayMode {
+                        width,
+                        height,
+                        ..mode
+                    });
+                },
+            )
+        }))
     }
 
     fn refresh_control(

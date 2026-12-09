@@ -5,11 +5,13 @@ use std::io;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
+pub mod h264;
 mod statistics;
 pub use statistics::{
     HostStatistics, PathStatistics, Presentation, ReceiverStatistics, SessionStatistics,
 };
 
+pub const DISPLAY_PORT: u16 = 45820;
 pub const VERSION: u16 = 1;
 pub const MAX_CONTROL_BYTES: usize = 4096;
 
@@ -35,6 +37,14 @@ pub struct DisplayMode {
 }
 
 impl DisplayMode {
+    /// The standard modes advertised by the first iPhone and iPad receiver.
+    pub fn supported_by_mobile_receiver(self) -> bool {
+        matches!(
+            (self.width, self.height),
+            (1280, 720) | (1920, 1080) | (2560, 1440)
+        ) && matches!(self.refresh_millihertz, 30_000 | 60_000)
+    }
+
     /// Allocation limits for this protocol version, independent of hardware support.
     pub fn validate(self) -> Result<(), ProtocolError> {
         if !(320..=4096).contains(&self.width)
