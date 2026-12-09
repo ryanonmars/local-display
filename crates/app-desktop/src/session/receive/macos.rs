@@ -1,9 +1,10 @@
-use super::{Activity, Report, Sink, SinkReport, run_with};
 use crate::session::statistics::ProcessUsage;
-use crate::session::{ReceiverProgress, Request, SessionResult};
 use core_video::pixel_buffer::CVPixelBuffer;
 use display_platform_macos::stream::{Decoder, monotonic_ns};
 use display_protocol::Presentation;
+use display_receiver::{
+    Activity, ReceiverProgress, Report, Request, SessionResult, Sink, SinkReport, run_with,
+};
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{
     net::SocketAddr,
@@ -163,7 +164,8 @@ impl Sink for MacSink {
         let painted = self.paint.painted.load(Ordering::Relaxed);
         let dropped = self.paint.paint_dropped.load(Ordering::Relaxed);
         let frames = painted.saturating_sub(self.last_painted);
-        let (cpu_one_core_millipercent, resident_bytes) = self.process.sample(metrics.elapsed);
+        let elapsed = metrics.elapsed_seconds();
+        let (cpu_one_core_millipercent, resident_bytes) = self.process.sample(elapsed);
         let report = SinkReport {
             frames,
             observed_dxgi_updates: None,
@@ -185,7 +187,7 @@ impl Sink for MacSink {
         self.last_dropped = dropped;
         if self.sequence != self.started_at {
             self.paint.stats.send_replace(Some(ReceiverStats {
-                scene_fps: report.frames as f64 / metrics.elapsed,
+                scene_fps: report.frames as f64 / elapsed,
                 bitrate_mbps: metrics.bitrate_mbps,
                 rtt_ms: metrics.path.rtt.as_secs_f64() * 1e3,
                 decode_ms: metrics.decode_ms,

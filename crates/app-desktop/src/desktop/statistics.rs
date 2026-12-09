@@ -106,7 +106,7 @@ pub(super) fn metric_groups(statistics: SessionStatistics) -> Vec<(&'static str,
             &mut rows,
             match receiver.presentation {
                 Presentation::DxgiAccepted => "DXGI presents accepted",
-                Presentation::SceneSubmitted => "GPUI scene submissions",
+                Presentation::SceneSubmitted => "Render submissions",
             },
             Some(receiver.presented_millifps),
         );

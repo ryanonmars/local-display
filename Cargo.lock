@@ -1239,6 +1239,7 @@ dependencies = [
  "display-platform-macos",
  "display-platform-windows",
  "display-protocol",
+ "display-receiver",
  "display-transport",
  "gpui",
  "raw-window-handle",
@@ -1255,6 +1256,21 @@ dependencies = [
  "display-protocol",
  "mdns-sd",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "display-ios"
+version = "0.1.0"
+dependencies = [
+ "display-pairing",
+ "display-protocol",
+ "display-receiver",
+ "display-transport",
+ "hex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -1282,6 +1298,7 @@ dependencies = [
  "cc",
  "core-foundation 0.10.0",
  "core-video",
+ "display-protocol",
 ]
 
 [[package]]
@@ -1299,6 +1316,16 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+]
+
+[[package]]
+name = "display-receiver"
+version = "0.1.0"
+dependencies = [
+ "display-protocol",
+ "display-transport",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]

@@ -1,7 +1,8 @@
-use super::{Activity, Report, Sink, SinkReport, run_with};
-use crate::session::{ReceiverProgress, Request, SessionResult};
 use display_platform_windows::receiver::{FrameResult, Receiver};
 use display_protocol::Presentation;
+use display_receiver::{
+    Activity, ReceiverProgress, Report, Request, SessionResult, Sink, SinkReport, run_with,
+};
 use display_transport::{PairedEndpoint, video::VideoFrame};
 use std::{net::SocketAddr, time::Duration};
 use tokio::sync::watch;

@@ -365,6 +365,8 @@ impl Desktop {
                 let platform = match peer.os {
                     OperatingSystem::Mac => DevicePlatform::Mac,
                     OperatingSystem::Windows => DevicePlatform::Windows,
+                    OperatingSystem::Ios => DevicePlatform::Ios,
+                    OperatingSystem::IpadOs => DevicePlatform::IpadOs,
                 };
                 self.trusted
                     .get(pin)
@@ -824,6 +826,8 @@ fn known_platform(device: &PairedDevice) -> Option<OperatingSystem> {
     device.platform.map(|platform| match platform {
         DevicePlatform::Mac => OperatingSystem::Mac,
         DevicePlatform::Windows => OperatingSystem::Windows,
+        DevicePlatform::Ios => OperatingSystem::Ios,
+        DevicePlatform::IpadOs => OperatingSystem::IpadOs,
     })
 }
 
@@ -831,6 +835,7 @@ fn relevant(peer: &AvailableDevice) -> bool {
     match desktop_os() {
         OperatingSystem::Mac => peer.can_receive || peer.can_host,
         OperatingSystem::Windows => peer.can_host,
+        OperatingSystem::Ios | OperatingSystem::IpadOs => false,
     }
 }
 

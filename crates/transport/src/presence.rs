@@ -84,6 +84,8 @@ fn decode_offer(message: &[u8]) -> Result<(SessionKind, DisplayMode), TransportE
 pub enum MachinePlatform {
     Mac,
     Windows,
+    Ios,
+    IpadOs,
 }
 
 /// The reply is read only after both sides prove possession of their pinned keys.
@@ -101,6 +103,8 @@ impl Availability {
         let platform = match self.platform {
             MachinePlatform::Mac => 1,
             MachinePlatform::Windows => 2,
+            MachinePlatform::Ios => 3,
+            MachinePlatform::IpadOs => 4,
         };
         let capabilities = u8::from(self.can_host) | (u8::from(self.can_receive) << 1);
         [high, low, platform, capabilities]
@@ -113,6 +117,8 @@ impl Availability {
         let platform = match platform {
             1 => MachinePlatform::Mac,
             2 => MachinePlatform::Windows,
+            3 => MachinePlatform::Ios,
+            4 => MachinePlatform::IpadOs,
             _ => return Err(TransportError::PresenceProtocol),
         };
         if flags & !3 != 0 || flags == 0 {

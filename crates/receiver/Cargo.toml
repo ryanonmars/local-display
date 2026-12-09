@@ -1,0 +1,12 @@
+[package]
+name = "display-receiver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+display-protocol = { path = "../protocol" }
+display-transport = { path = "../transport" }
+tokio.workspace = true
+tracing.workspace = true

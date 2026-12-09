@@ -122,6 +122,15 @@ impl Desktop {
         self.dismiss_peer_error(pin, cx);
         self.kind = self.config.default_kind;
         self.mode = self.config.default_mode;
+        if self
+            .available
+            .get(&pin)
+            .is_some_and(|device| device.os.is_mobile())
+            && !self.mode.supported_by_mobile_receiver()
+        {
+            self.mode.width = 1920;
+            self.mode.height = 1080;
+        }
         self.receive_session = false;
         self.dialog = Some(Dialog::Connect(pin));
         cx.notify();

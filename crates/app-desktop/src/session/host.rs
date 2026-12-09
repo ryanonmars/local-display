@@ -1,7 +1,4 @@
-use super::statistics::{
-    CONTROL_TIMEOUT, ControlOutput, ProcessUsage, REPORT_INTERVAL, average_us, milli_rate,
-    path_sample,
-};
+use super::statistics::ProcessUsage;
 use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
     stream::{Capture, CaptureConfig, main_display_id, monotonic_ns},
@@ -10,6 +7,9 @@ use display_platform_macos::{
 use display_protocol::{
     Codec, Control, DisplayMode, HostStatistics, ReceiverStatistics, RejectReason, SessionKind,
     SessionStatistics, read_control, write_control,
+};
+use display_receiver::statistics::{
+    CONTROL_TIMEOUT, ControlOutput, REPORT_INTERVAL, average_us, milli_rate, path_sample,
 };
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,

@@ -12,6 +12,7 @@ display-core = { path = "../core" }
 display-discovery = { path = "../discovery" }
 display-pairing = { path = "../pairing" }
 display-protocol = { path = "../protocol" }
+display-receiver = { path = "../receiver" }
 display-transport = { path = "../transport" }
 raw-window-handle.workspace = true
 tokio.workspace = true

@@ -19,13 +19,21 @@ const MAX_ROUTES: usize = 8;
 pub enum OperatingSystem {
     Mac,
     Windows,
+    Ios,
+    IpadOs,
 }
 
 impl OperatingSystem {
+    pub fn is_mobile(self) -> bool {
+        matches!(self, Self::Ios | Self::IpadOs)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Mac => "macOS",
             Self::Windows => "Windows",
+            Self::Ios => "iOS",
+            Self::IpadOs => "iPadOS",
         }
     }
 }
@@ -271,6 +279,8 @@ impl OperatingSystem {
         match self {
             Self::Mac => "macos",
             Self::Windows => "windows",
+            Self::Ios => "ios",
+            Self::IpadOs => "ipados",
         }
     }
 }
@@ -352,6 +362,8 @@ fn parse_device(record: &ResolvedService, pairing: bool) -> Option<NearbyDevice>
     let os = match record.get_property_val_str("os")? {
         "macos" => OperatingSystem::Mac,
         "windows" => OperatingSystem::Windows,
+        "ios" => OperatingSystem::Ios,
+        "ipados" => OperatingSystem::IpadOs,
         _ => return None,
     };
     let fingerprint = if pairing {

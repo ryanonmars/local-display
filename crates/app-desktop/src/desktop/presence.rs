@@ -176,6 +176,8 @@ async fn run(
         platform: match os {
             OperatingSystem::Mac => MachinePlatform::Mac,
             OperatingSystem::Windows => MachinePlatform::Windows,
+            OperatingSystem::Ios => MachinePlatform::Ios,
+            OperatingSystem::IpadOs => MachinePlatform::IpadOs,
         },
         protocol_version: VERSION,
         can_host: os == OperatingSystem::Mac,
@@ -529,6 +531,8 @@ impl Reachability {
             let os = match response.platform {
                 MachinePlatform::Mac => OperatingSystem::Mac,
                 MachinePlatform::Windows => OperatingSystem::Windows,
+                MachinePlatform::Ios => OperatingSystem::Ios,
+                MachinePlatform::IpadOs => OperatingSystem::IpadOs,
             };
             peer.verified = Some((
                 AvailableDevice {

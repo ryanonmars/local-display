@@ -85,3 +85,8 @@ Screen\ Shot*.png
 /.codex/
 /.context-watch/
 .DS_Store
+
+# iOS development guides and local Xcode output
+!/docs/IOS.md
+*.xcarchive/
+DerivedData/

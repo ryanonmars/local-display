@@ -3,6 +3,7 @@ mod host;
 #[cfg(target_os = "macos")]
 mod lifecycle_check;
 mod receive;
+#[cfg(target_os = "macos")]
 mod statistics;
 mod transport_probe;
 #[cfg(target_os = "macos")]
@@ -12,24 +13,27 @@ pub(crate) use window::receiver_overlay_preview;
 
 #[cfg(target_os = "macos")]
 use display_platform_macos::stream::capture_access_available;
-use display_protocol::{DisplayMode, SessionKind, SessionStatistics};
+#[cfg(target_os = "macos")]
+use display_protocol::SessionStatistics;
+use display_protocol::{DisplayMode, SessionKind};
+#[cfg(target_os = "macos")]
+use display_receiver::wait_for_stop;
+pub(crate) use display_receiver::{ReceiverProgress, Request, SessionResult};
 #[cfg(target_os = "macos")]
 use display_transport::{Identity, fingerprint};
 use display_transport::{PairedEndpoint, TrustedPeer, is_local_route};
 use std::{
-    error::Error,
     ffi::{OsStr, OsString},
-    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
 };
 use tokio::{runtime::Builder, sync::watch};
 
 #[cfg(target_os = "macos")]
 use self::receive::{PaintMetrics, ViewSender};
+#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
-pub(crate) type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
-pub(crate) const DISPLAY_PORT: u16 = 45820;
+pub(crate) use display_protocol::DISPLAY_PORT;
 #[cfg(target_os = "macos")]
 const LOOPBACK: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0);
 #[cfg(target_os = "macos")]
@@ -39,48 +43,6 @@ const DEFAULT_MODE: DisplayMode = DisplayMode {
     height: 720,
     refresh_millihertz: 60_000,
 };
-
-#[derive(Clone, Copy)]
-pub(crate) struct Request {
-    pub kind: SessionKind,
-    pub mode: DisplayMode,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) enum ReceiverProgress {
-    Connecting,
-    Reconnecting(u32),
-    WaitingForFrame,
-    Connected(DisplayMode),
-    Disconnecting,
-    Statistics {
-        mode: DisplayMode,
-        statistics: Arc<SessionStatistics>,
-    },
-}
-
-impl fmt::Display for ReceiverProgress {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Connecting => f.write_str("Connecting…"),
-            Self::Reconnecting(attempt) => write!(f, "Reconnecting (attempt {attempt})…"),
-            Self::WaitingForFrame => f.write_str("Waiting for the first frame…"),
-            Self::Disconnecting => f.write_str("Disconnecting…"),
-            Self::Connected(mode) => write!(
-                f,
-                "Connected · {} × {} · {} Hz",
-                mode.width,
-                mode.height,
-                mode.refresh_millihertz / 1000
-            ),
-            Self::Statistics { statistics, .. } => f.write_str(
-                &statistics
-                    .summary()
-                    .unwrap_or_else(|| "Statistics not yet available".into()),
-            ),
-        }
-    }
-}
 
 pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
     Some(match command.to_str()? {
@@ -482,10 +444,6 @@ fn parse_kind(kind: &OsStr) -> SessionResult<SessionKind> {
         "mirror" => Ok(SessionKind::Mirror),
         _ => Err("session must use extend or mirror".into()),
     }
-}
-
-async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
-    let _ = stop.wait_for(|requested| *requested).await;
 }
 
 #[cfg(all(test, target_os = "macos"))]

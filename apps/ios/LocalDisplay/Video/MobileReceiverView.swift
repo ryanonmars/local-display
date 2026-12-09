@@ -1,0 +1,204 @@
+import CoreVideo
+import MetalKit
+import OSLog
+import SwiftUI
+
+struct MobileReceiverView: UIViewRepresentable {
+    let pipeline: MobileVideoPipeline
+
+    func makeUIView(context: Context) -> MTKView {
+        let view = PlaybackSurface(frame: .zero, device: pipeline.device)
+        view.bind(pipeline)
+        return view
+    }
+
+    func updateUIView(_ view: MTKView, context: Context) {
+        (view as? PlaybackSurface)?.bind(pipeline)
+    }
+
+    static func dismantleUIView(_ view: MTKView, coordinator: ()) {
+        (view as? PlaybackSurface)?.unbind()
+    }
+
+    nonisolated static func aspectScale(video: CGSize, drawable: CGSize) -> SIMD2<Float> {
+        guard video.width > 0, video.height > 0, drawable.width > 0, drawable.height > 0
+        else { return .zero }
+        let source = video.width / video.height
+        let destination = drawable.width / drawable.height
+        return source > destination
+            ? SIMD2(1, Float(destination / source))
+            : SIMD2(Float(source / destination), 1)
+    }
+}
+
+@MainActor
+private final class PlaybackSurface: MTKView {
+    var pipeline: MobileVideoPipeline?
+    private var renderer: MobileMetalRenderer?
+    private let surface = UUID()
+
+    func bind(_ pipeline: MobileVideoPipeline) {
+        guard self.pipeline !== pipeline else { return }
+        unbind()
+        self.pipeline = pipeline
+        isPaused = true
+        enableSetNeedsDisplay = true
+        autoResizeDrawable = true
+        colorPixelFormat = .bgra8Unorm
+        clearColor = MTLClearColorMake(0, 0, 0, 1)
+        backgroundColor = .black
+        isOpaque = true
+        if let metalLayer = layer as? CAMetalLayer {
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
+        }
+        do {
+            renderer = try MobileMetalRenderer(view: self, display: pipeline.display, surface: surface)
+        } catch {
+            Logger(subsystem: "LocalDisplay", category: "Video")
+                .error("Metal receiver setup failed: \(String(describing: error), privacy: .public)")
+            return
+        }
+        delegate = renderer
+        pipeline.display.attach(surface) { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                self?.setNeedsDisplay()
+            }
+        }
+    }
+
+    func unbind() {
+        pipeline?.display.detach(surface)
+        pipeline = nil
+        delegate = nil
+        renderer = nil
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { setNeedsDisplay() }
+    }
+}
+
+@MainActor
+private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
+    private enum Failure: Error { case metalUnavailable, textureCacheUnavailable }
+
+    // CoreVideo owns the IOSurface. Retain the pixel buffer and the zero-copy
+    // Metal texture wrappers together until the GPU completes the draw.
+    private struct Textures: @unchecked Sendable {
+        let picture: Picture
+        let luma: CVMetalTexture
+        let chroma: CVMetalTexture
+    }
+
+    private struct ColorConversion {
+        var offsetAndScale: SIMD4<Float>
+        var colorMatrix: SIMD4<Float>
+
+        init(buffer: CVPixelBuffer) {
+            let fullRange = CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            offsetAndScale = fullRange ? SIMD4(0, 1, 128.0 / 255.0, 1)
+                : SIMD4(16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0)
+            let matrix = CVBufferCopyAttachment(buffer, kCVImageBufferYCbCrMatrixKey, nil) as? String
+            if matrix == kCVImageBufferYCbCrMatrix_ITU_R_601_4 as String {
+                colorMatrix = SIMD4(1.402, -0.344136, -0.714136, 1.772)
+            } else if matrix == kCVImageBufferYCbCrMatrix_ITU_R_2020 as String {
+                colorMatrix = SIMD4(1.4746, -0.164553, -0.571353, 1.8814)
+            } else {
+                // The Local Display Mac encoder signals BT.709.
+                colorMatrix = SIMD4(1.5748, -0.187324, -0.468124, 1.8556)
+            }
+        }
+    }
+
+    private let commands: MTLCommandQueue
+    private let cache: CVMetalTextureCache
+    private let pipeline: MTLRenderPipelineState
+    private let display: MobileVideoDisplay
+    private let surface: UUID
+    private var repaint = true
+
+    init(view: MTKView, display: MobileVideoDisplay, surface: UUID) throws {
+        guard let device = view.device, let commands = device.makeCommandQueue(),
+              let library = device.makeDefaultLibrary(),
+              let vertex = library.makeFunction(name: "local_display_video_vertex"),
+              let fragment = library.makeFunction(name: "local_display_video_fragment")
+        else { throw Failure.metalUnavailable }
+        var textureCache: CVMetalTextureCache?
+        guard CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &textureCache) == kCVReturnSuccess,
+              let textureCache
+        else { throw Failure.textureCacheUnavailable }
+
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.label = "Local Display Video"
+        descriptor.vertexFunction = vertex
+        descriptor.fragmentFunction = fragment
+        descriptor.colorAttachments[0].pixelFormat = view.colorPixelFormat
+        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        self.commands = commands
+        self.cache = textureCache
+        self.display = display
+        self.surface = surface
+    }
+
+    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        repaint = true
+        view.setNeedsDisplay()
+    }
+
+    func draw(in view: MTKView) {
+        guard view.window != nil, view.drawableSize.width > 0, view.drawableSize.height > 0,
+              let drawing = display.take(surface, repaint: repaint)
+        else { return }
+
+        let buffer = drawing.picture.buffer
+        guard let luma = plane(.r8Unorm, in: buffer, plane: 0),
+              let chroma = plane(.rg8Unorm, in: buffer, plane: 1),
+              let lumaTexture = CVMetalTextureGetTexture(luma),
+              let chromaTexture = CVMetalTextureGetTexture(chroma),
+              let pass = view.currentRenderPassDescriptor,
+              let drawable = view.currentDrawable,
+              let command = commands.makeCommandBuffer(),
+              let encoder = command.makeRenderCommandEncoder(descriptor: pass)
+        else {
+            // No drawable can be acquired while the system is hiding the view.
+            // Drop this presentation, and let the next decoded picture wake it.
+            display.complete(drawing, dropped: true)
+            return
+        }
+
+        repaint = false
+        var scale = MobileReceiverView.aspectScale(
+            video: CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)),
+            drawable: view.drawableSize
+        )
+        var conversion = ColorConversion(buffer: buffer)
+        encoder.setRenderPipelineState(pipeline)
+        encoder.setVertexBytes(&scale, length: MemoryLayout.size(ofValue: scale), index: 0)
+        encoder.setFragmentBytes(&conversion, length: MemoryLayout.size(ofValue: conversion), index: 0)
+        encoder.setFragmentTexture(lumaTexture, index: 0)
+        encoder.setFragmentTexture(chromaTexture, index: 1)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+
+        let textures = Textures(picture: drawing.picture, luma: luma, chroma: chroma)
+        command.addCompletedHandler { [display] command in
+            withExtendedLifetime(textures) {
+                display.complete(drawing, dropped: command.status != .completed)
+            }
+        }
+        command.present(drawable)
+        display.submit(drawing)
+        command.commit()
+    }
+
+    private func plane(_ format: MTLPixelFormat, in buffer: CVPixelBuffer, plane index: Int) -> CVMetalTexture? {
+        var texture: CVMetalTexture?
+        let status = CVMetalTextureCacheCreateTextureFromImage(
+            kCFAllocatorDefault, cache, buffer, nil, format,
+            CVPixelBufferGetWidthOfPlane(buffer, index), CVPixelBufferGetHeightOfPlane(buffer, index),
+            index, &texture
+        )
+        return status == kCVReturnSuccess ? texture : nil
+    }
+}
