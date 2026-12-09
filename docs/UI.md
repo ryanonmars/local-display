@@ -46,3 +46,8 @@ The preview creates only in-memory fixtures and renders them through the applica
 GPUI 0.2.2 caches the original laptop, monitor, and generic display artwork from embedded SVG assets. A GPU-painted copper pulse moves between the illustrations during pairing confirmation and connection establishment while the control window is active. It requests frames at 42 ms intervals while visible and rests for 440 ms between passes. Pairing confirmation and live sessions use distinct success indicators. Successful connections settle after a 300 ms confirmation, and interruption returns the link to a static state. Navigation, sheets, and disclosures use short opacity reveals.
 
 The production UI follows AppKit’s Reduce Motion preference on macOS and queries client-area animations on Windows. Reduced Motion keeps the same states and actions with stationary illustrations. Preview settings affect only the preview process. [GPUI animation API](https://docs.rs/gpui/0.2.2/gpui/struct.Animation.html) · [AppKit Reduce Motion](https://developer.apple.com/documentation/appkit/nsworkspace/accessibilitydisplayshouldreducemotion) · [Windows client-area animations](https://learn.microsoft.com/en-us/windows/win32/winauto/client-area-animation)
+
+
+## Apple mobile receiver
+
+SwiftUI uses compact tabs on iPhone and an adaptive sidebar on iPad. Shared visual cues include the copper accent, computer illustrations, grouped controls and Reduce Motion. The mobile experience leads with readiness and incoming offers. Add Device opens a temporary sheet, and the fullscreen receiver reveals its controls on tap. Mobile design previews run without live services. [Mobile usage and previews](IOS.md)

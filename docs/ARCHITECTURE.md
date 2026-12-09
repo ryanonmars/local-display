@@ -15,6 +15,12 @@
 
 Add a Windows driver when the native probe confirms the needed capture and device paths. Introduce shared traits around proven lifecycles. Device discovery, authentication, and transport can be reused by future receivers alongside a platform decoder and renderer.
 
+## Apple mobile receiver
+
+`display-receiver` contains the desktop receive loop and is shared by the desktop GPUI and iOS applications. It handles requests, bounded wire frames, keyframe startup, periodic statistics, reconnection, and graceful stop. The codec and presentation sink own platform resources. The H.264 AVCC parser resides in `display-protocol` and is shared by the Apple receiver adapters.
+
+`display-ios` connects the shared transport, pairing and receiver crates to SwiftUI through a small C ABI. Xcode links a static XCFramework for ARM64 iOS and ARM64 Simulator. The high-rate callback borrows validated encoded slices on a Rust worker. Control callbacks carry small JSON events. The Swift view owns the on-demand Metal surface and presents the newest VideoToolbox output. The app uses the platform Bonjour stack and builds without GPUI or the macOS platform crate. [Apple mobile architecture and build](IOS.md)
+
 ## Device availability and trusted devices
 
 At launch, a background IPv4 DNS-SD browser watches `_ldpresence._udp.local.` for compatible route hints. The installation advertises presence when it has at least one trusted identity. The presence worker verifies exact saved certificates over a bounded, mutually authenticated QUIC exchange. Only an authenticated reply can supply an available device's platform and capabilities. The Displays list intersects those replies with the local trust store and the capabilities needed by this installation. My Devices lists the whole local trust store. [Trust and revocation](SECURITY.md#device-identity-and-trust)
