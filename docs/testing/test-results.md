@@ -1,5 +1,33 @@
 # Test results
 
+## Mac sender cadence on a physical iPhone
+
+The 1440p TestFlight build 1 report matched a Mac sample with 27.05 complete ScreenCaptureKit frames/s, a 36.89 ms mean gap between complete source timestamps, 2.54 ms mean display-to-callback time, 27.25 encoder output FPS, and 26.31 ms mean submit-to-encode-callback time. The capture and encoder drop counters were zero in that sample. Ordinary ScreenCaptureKit idle callbacks occurred alongside complete frames. The user workload during the matching interval was not recorded. The phone decoded at the received rate in its corresponding sample.
+
+Quartz verified independent virtual displays running at 60 Hz in every controlled Mac-to-iPhone mode. The Mac used a ScreenCaptureKit queue of three, included the system cursor, and sent only complete desktop frames. Static phases delivered nearly zero complete frames after warm-up. Under moving content, the full-speed 60 FPS movie repeatedly exceeded 55 completed QUIC writes per second. Earlier 720p/1080p Mac loopback results appear below. The test uses an actual AppKit window with four 12-second phases and trims the first and last two seconds of each phase. Display delivery, per-frame encoder latency, and QUIC writes are separate measurements. [ScreenCaptureKit frame status](https://developer.apple.com/documentation/screencapturekit/scframestatus) · [Minimum frame interval](https://developer.apple.com/documentation/screencapturekit/scstreamconfiguration/minimumframeinterval)
+
+| Mac host mode | Scroll write FPS, 100% / 90% interval | Window movement write FPS, 100% / 90% | Movie write FPS, 100% / 90% |
+| --- | ---: | ---: | ---: |
+| 720p/60 | 52.75 / 44.00 | 52.50 / 51.38 | 56.05 / 59.02 |
+| 1080p/60 | 48.38 / 55.50 | 54.00 / 58.12 | 56.79 / 59.37 |
+| 1440p/60 | 40.38 / 39.88 | 44.75 / 40.12 | 56.79 / 59.07 |
+
+The 90% minimum-interval trial produced mixed results, so 100% remains the default. At 1440p, all 136 writes of access units larger than the receiver's 512 KiB stream receive window took more than 10 ms in the initial scroll and movement captures. They were keyframes. A filled sender queue caused dependency drops and requested new keyframes. Stream credit is a candidate contributor. This test did not isolate it from congestion-window behavior, receiver scheduling, or rate control.
+
+In the same signed Mac build, a two-slot sender queue absorbed more of these bursts. The 1440p/60 extended mode now uses two slots by default. Other modes keep one. Override with `LOCAL_DISPLAY_SEND_QUEUE=1` or `2` for a controlled comparison. Both paths keep the existing reference-frame and keyframe recovery rules. Counts below come from complete report windows inside each workload phase.
+
+| 1440p/60 workload | QUIC write FPS, 1 / 2 slots | Write gap p95 / p99, 1 → 2 slots | Capture callback to completed write p95, 1 → 2 slots | Native queue drops / sender drops, 1 → 2 slots |
+| --- | ---: | ---: | ---: | ---: |
+| Scroll | 45.75 / 51.36 | 69.38 / 90.78 → 42.61 / 71.90 ms | 72.39 → 44.43 ms | 16 / 15 → 0 / 0 |
+| Window movement | 41.62 / 56.75 | 79.40 / 91.96 → 22.59 / 67.32 ms | 86.55 → 41.71 ms | 88 / 69 → 1 / 1 |
+| Movie | 56.90 / 56.59 | 21.58 / 24.43 → 23.36 / 32.95 ms | 25.40 → 28.85 ms | 0 / 0 → 0 / 0 |
+
+The isolated, unpaced VideoToolbox benchmark produced 209.7, 139.1, and 79.6 hardware output FPS at 720p, 1080p, and 1440p with three frames in flight. At 1440p, one in flight produced 52.6 FPS and three in flight averaged 37.54 ms submit-to-callback. Each case completed all 240 synthetic NV12 frames after warm-up. These results isolate throughput from per-frame latency and use the same hardware requirement, real-time configuration, and disabled frame reordering as production.
+
+The signed Mac build also ran the same 1440p workload over authenticated loopback with two slots selected by default. It averaged 57.3, 56.7, and 55.9 completed writes per second across scroll, movement, and video. The movie phase had 17.12 / 24.05 / 48.27 ms median / p95 / p99 gaps between complete receiver reads, with 55.0 Metal scene submissions per second in the logged receiver sample. The window displayed the AppKit workload and closing it released the virtual display. Build and validation jobs were active during this loopback pass. Motion-to-photon, cursor-only pacing, sustained Wi-Fi performance, and Windows runtime behavior still require testing.
+
+Use `tests/performance/macos/encoder-throughput.m` to isolate hardware throughput and `tests/performance/macos/sender-trace.py` to join sender and receiver traces by frame ID. Pacing is measured separately on each endpoint. Receiver frame-read p50, p95, p99 and maximum are recorded locally in build 2. The measurement includes receiver application scheduling and does not measure panel presentation.
+
 ## Native Apple mobile receiver
 
 The M3 Pro Mac hosted a physical iPhone 16 Pro on iOS 27.2.1 using the shared pinned-QUIC receiver. The user granted local network access, compared and confirmed the eight-digit code, and manually accepted an invitation initiated by the Mac. Quartz confirmed an independent 720p desktop. The user saw the AppKit test window moved from the built-in display onto it. The phone reappeared after the Mac app relaunched and accepted another session without a new pairing. The user also saw the Mac's main desktop during a physical 720p mirror session. The phone reported hardware H.264 decoding in every physical mode. After receiver-side and host-side disconnects, the Mac released the three tested display leases and reported its original display set.

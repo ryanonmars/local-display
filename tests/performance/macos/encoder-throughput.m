@@ -1,0 +1,314 @@
+// Build with xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror \
+//   -framework Foundation -framework CoreMedia -framework CoreVideo \
+//   -framework VideoToolbox encoder-throughput.m -o encoder-throughput
+#import <Foundation/Foundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <VideoToolbox/VideoToolbox.h>
+
+#include <errno.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <time.h>
+
+enum { FPS = 60, SourceCount = 16, WarmupFrames = 60 };
+
+typedef struct {
+    uint64_t start;
+    uint64_t call_ns;
+    uint64_t output;
+    size_t bytes;
+    uint32_t in_flight;
+} FrameSample;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    uint32_t in_flight;
+    bool callback_failed;
+} OutputState;
+
+static uint64_t now_ns(void) {
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+
+static void encoded(void *context, void *source, OSStatus status,
+                    VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
+    uint64_t ended = now_ns();
+    OutputState *state = context;
+    FrameSample *frame = source;
+    pthread_mutex_lock(&state->lock);
+    frame->output = ended;
+    if (status == noErr && (flags & kVTEncodeInfo_FrameDropped) == 0 &&
+        sample != NULL && CMSampleBufferDataIsReady(sample)) {
+        frame->bytes = CMSampleBufferGetTotalSampleSize(sample);
+    }
+    state->callback_failed |= status != noErr;
+    state->in_flight--;
+    pthread_cond_signal(&state->changed);
+    pthread_mutex_unlock(&state->lock);
+}
+
+static NSDictionary *source_attributes(void) {
+    return @{
+        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
+    };
+}
+
+// Immutable synthetic motion. Preparing it before measurement avoids timing source generation,
+// disk I/O, and a decoder. The pixels are identical across depth runs at a given resolution.
+static CVPixelBufferRef make_source(int width, int height, int step) {
+    CVPixelBufferRef buffer = NULL;
+    CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)width, (size_t)height,
+        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        (__bridge CFDictionaryRef)source_attributes(), &buffer);
+    if (result != kCVReturnSuccess) {
+        return NULL;
+    }
+    if (CVPixelBufferGetIOSurface(buffer) == NULL ||
+        CVPixelBufferLockBaseAddress(buffer, 0) != kCVReturnSuccess) {
+        CVPixelBufferRelease(buffer);
+        return NULL;
+    }
+    for (size_t plane = 0; plane < 2; plane++) {
+        uint8_t *base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane);
+        size_t stride = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane);
+        int rows = (int)CVPixelBufferGetHeightOfPlane(buffer, plane);
+        for (int y = 0; y < rows; y++) {
+            uint8_t *row = base + (size_t)y * stride;
+            for (int x = 0; x < width; x++) {
+                int position = x + 11 * step + y / 2;
+                if (plane == 0) {
+                    int background = 34 + (x / 63 + y / 31) % 6 * 27;
+                    int moving = 38 + (position % 241) * 3 / 4;
+                    row[x] = (uint8_t)((position / 123 % 5 < 2 ? moving : background) +
+                                       ((x ^ y) & 15));
+                } else {
+                    row[x] = (uint8_t)(102 + (position / 127 + y / 59 + x % 2) % 4 * 14);
+                }
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(buffer, 0);
+    return buffer;
+}
+
+static OSStatus make_encoder(int width, int height, int bitrate, OutputState *state,
+                             VTCompressionSessionRef *session) {
+    NSDictionary *spec = @{
+        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
+    };
+    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, width, height,
+        kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec,
+        (__bridge CFDictionaryRef)source_attributes(), NULL, encoded, state, session);
+    if (status != noErr) {
+        return status;
+    }
+    NSDictionary *settings = @{
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @YES,
+        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
+        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(FPS),
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(bitrate),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(FPS),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @1,
+        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
+        (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries: (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
+        (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction: (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
+        (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix: (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
+    };
+    status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)settings);
+    if (status == noErr) {
+        status = VTCompressionSessionPrepareToEncodeFrames(*session);
+    }
+    if (status == noErr) {
+        CFTypeRef active = NULL;
+        status = VTSessionCopyProperty(*session,
+            kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kCFAllocatorDefault, &active);
+        bool hardware = status == noErr && active != NULL && CFEqual(active, kCFBooleanTrue);
+        if (active != NULL) {
+            CFRelease(active);
+        }
+        if (!hardware) {
+            fprintf(stderr, "Hardware H.264 encoding was not active.\n");
+            return kVTVideoEncoderNotAvailableNowErr;
+        }
+    }
+    return status;
+}
+
+static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, FrameSample *samples,
+                   size_t count, uint32_t depth, OutputState *state) {
+    for (size_t index = 0; index < count; index++) {
+        FrameSample *frame = &samples[index];
+        pthread_mutex_lock(&state->lock);
+        int wait_status = 0;
+        while (state->in_flight >= depth && !state->callback_failed && wait_status == 0) {
+            wait_status = pthread_cond_timedwait_relative_np(
+                &state->changed, &state->lock, &(struct timespec){.tv_sec = 5});
+        }
+        if (wait_status != 0 || state->callback_failed) {
+            pthread_mutex_unlock(&state->lock);
+            fprintf(stderr, "Encoder stopped returning callbacks at frame %zu (wait status %d).\n",
+                    index, wait_status);
+            return false;
+        }
+        frame->in_flight = ++state->in_flight;
+        frame->start = now_ns();
+        pthread_mutex_unlock(&state->lock);
+        OSStatus status = VTCompressionSessionEncodeFrame(session, sources[index % SourceCount],
+            CMTimeMake((int64_t)index, FPS), CMTimeMake(1, FPS), NULL, frame, NULL);
+        frame->call_ns = now_ns() - frame->start;
+        if (status != noErr) {
+            fprintf(stderr, "VideoToolbox submission failed at frame %zu (status %d).\n", index, (int)status);
+            return false;
+        }
+    }
+    OSStatus status = VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+    if (status != noErr) {
+        fprintf(stderr, "VideoToolbox could not finish outstanding frames (status %d).\n", (int)status);
+        return false;
+    }
+    pthread_mutex_lock(&state->lock);
+    bool success = !state->callback_failed && state->in_flight == 0;
+    pthread_mutex_unlock(&state->lock);
+    if (!success) {
+        fprintf(stderr, "VideoToolbox finished with failed or missing callbacks.\n");
+    }
+    return success;
+}
+
+static int compare_ns(const void *left, const void *right) {
+    uint64_t a = *(const uint64_t *)left;
+    uint64_t b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+static void print_percentiles(const char *field, uint64_t *values, size_t count) {
+    if (count == 0) {
+        printf(" %s=unavailable", field);
+        return;
+    }
+    qsort(values, count, sizeof(*values), compare_ns);
+    double sum_ns = 0;
+    for (size_t i = 0; i < count; i++) {
+        sum_ns += (double)values[i];
+    }
+    printf(" %s_mean/p50/p95/p99/max_ms=%.3f/%.3f/%.3f/%.3f/%.3f", field,
+           sum_ns / (double)count / 1e6,
+           values[(size_t)ceil((double)count * .50) - 1] / 1e6,
+           values[(size_t)ceil((double)count * .95) - 1] / 1e6,
+           values[(size_t)ceil((double)count * .99) - 1] / 1e6,
+           values[count - 1] / 1e6);
+}
+
+static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end) {
+    uint64_t *timings = calloc(count * 3, sizeof(*timings));
+    if (timings == NULL) {
+        return false;
+    }
+    uint64_t *call = timings, *latency = timings + count, *completed = timings + count * 2;
+    size_t output = 0;
+    uint64_t last_output = warmup_end;
+    size_t bytes = 0;
+    uint32_t peak = 0;
+    uint64_t occupancy = 0;
+    for (size_t i = 0; i < count; i++) {
+        const FrameSample *frame = &samples[i];
+        call[i] = frame->call_ns;
+        occupancy += frame->in_flight;
+        peak = MAX(peak, frame->in_flight);
+        last_output = MAX(last_output, frame->output);
+        if (frame->bytes == 0) {
+            continue;
+        }
+        bytes += frame->bytes;
+        completed[output] = frame->output;
+        latency[output++] = frame->output - frame->start;
+    }
+    double elapsed = (last_output - warmup_end) / 1e9;
+    bool success = output != 0 && elapsed > 0;
+    if (success) {
+        printf("hardware=true source=synthetic_nv12 mode=unpaced measured=%zu completed=%zu dropped=%zu"
+               " output_fps=%.2f bitrate_at_60fps_mbps=%.2f in_flight_at_submit_mean=%.2f in_flight_peak=%u",
+               count, output, count - output, output / elapsed, (double)bytes * 8 * FPS / (count * 1e6),
+               (double)occupancy / (double)count, peak);
+        print_percentiles("submit_call", call, count);
+        print_percentiles("submit_to_callback", latency, output);
+        qsort(completed, output, sizeof(*completed), compare_ns);
+        for (size_t i = output - 1; i > 0; i--) {
+            completed[i] -= completed[i - 1];
+        }
+        print_percentiles("successive_output_gap", completed + 1, output - 1);
+        putchar('\n');
+    } else {
+        fprintf(stderr, "VideoToolbox produced no measurable output.\n");
+    }
+    free(timings);
+    return success;
+}
+
+static bool run(int width, int height, uint32_t depth, size_t count) {
+    int bitrate = MIN(48000000, MAX(2000000, width * height * FPS / 10));
+    OutputState state = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+    CVPixelBufferRef sources[SourceCount] = {0};
+    VTCompressionSessionRef session = NULL;
+    FrameSample *samples = calloc(count + WarmupFrames, sizeof(*samples));
+    bool success = false;
+    if (samples == NULL) {
+        goto cleanup;
+    }
+    for (int i = 0; i < SourceCount; i++) {
+        sources[i] = make_source(width, height, i);
+        if (sources[i] == NULL) {
+            fprintf(stderr, "Could not allocate IOSurface-backed NV12 inputs.\n");
+            goto cleanup;
+        }
+    }
+    OSStatus status = make_encoder(width, height, bitrate, &state, &session);
+    if (status != noErr) {
+        fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);
+        goto cleanup;
+    }
+    if (submit(session, sources, samples, count + WarmupFrames, depth, &state)) {
+        printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u ",
+               width, height, FPS, bitrate, depth);
+        success = report(samples + WarmupFrames, count, samples[WarmupFrames - 1].output);
+    }
+cleanup:
+    if (session != NULL) {
+        VTCompressionSessionInvalidate(session);
+        CFRelease(session);
+    }
+    for (int i = 0; i < SourceCount; i++) {
+        if (sources[i] != NULL) {
+            CVPixelBufferRelease(sources[i]);
+        }
+    }
+    free(samples);
+    pthread_cond_destroy(&state.changed);
+    pthread_mutex_destroy(&state.lock);
+    return success;
+}
+
+static long option(const char *input, long min, long max) {
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(input, &end, 10);
+    return errno == 0 && input != end && *end == '\0' && value >= min && value <= max ? value : 0;
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        int height = argc > 1 ? (int)option(argv[1], 720, 1440) : 0;
+        uint32_t depth = argc > 2 ? (uint32_t)option(argv[2], 1, 8) : 0;
+        size_t count = argc > 3 ? (size_t)option(argv[3], 120, 3600) : 240;
+        if (argc < 3 || argc > 4 || (height != 720 && height != 1080 && height != 1440) ||
+            depth == 0 || count == 0) {
+            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES]\n");
+            return 2;
+        }
+        return run(height * 16 / 9, height, depth, count) ? 0 : 1;
+    }
+}

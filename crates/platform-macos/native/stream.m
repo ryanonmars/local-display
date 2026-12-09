@@ -61,6 +61,7 @@ unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
 typedef struct {
     CFDataRef data;
     uint64_t captured_ns;
+    uint64_t source_pts_ns;
     uint64_t capture_delay_ns;
     uint64_t encode_ns;
     bool keyframe;
@@ -69,6 +70,7 @@ typedef struct {
 typedef struct {
     uintptr_t token;
     uint64_t capturedNs;
+    uint64_t sourcePtsNs;
     uint64_t captureDelayNs;
     uint64_t encodeStartedNs;
 } LDPendingFrame;
@@ -438,6 +440,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     *output = (LDNativeFrame) {
         .data = (__bridge_retained CFDataRef)frame.data,
         .captured_ns = frame.timing.capturedNs,
+        .source_pts_ns = frame.timing.sourcePtsNs,
         .capture_delay_ns = frame.timing.captureDelayNs,
         .encode_ns = frame.encodeNs,
         .keyframe = frame.keyframe,
@@ -513,6 +516,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         *slot = (LDPendingFrame) {
             .token = token,
             .capturedNs = captured,
+            .sourcePtsNs = ptsNs,
             .captureDelayNs = elapsed_ns(displayNs, captured),
             .encodeStartedNs = ld_media_monotonic_ns(),
         };
