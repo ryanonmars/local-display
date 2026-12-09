@@ -45,6 +45,8 @@ pub struct EncodedFrame {
     pub keyframe: bool,
     /// Local monotonic timestamp when ScreenCaptureKit delivered the pixel buffer.
     pub captured_ns: u64,
+    /// ScreenCaptureKit presentation timestamp on the host.
+    pub source_pts_ns: u64,
     /// ScreenCaptureKit display time to buffer delivery, or zero when unavailable.
     pub capture_delay_ns: u64,
     /// VideoToolbox submission to the encoder callback.
@@ -121,6 +123,7 @@ unsafe extern "C" {
 struct NativeFrame {
     data: core_foundation::data::CFDataRef,
     captured_ns: u64,
+    source_pts_ns: u64,
     capture_delay_ns: u64,
     encode_ns: u64,
     keyframe: bool,
@@ -194,6 +197,7 @@ impl Capture {
         let mut output = NativeFrame {
             data: ptr::null_mut(),
             captured_ns: 0,
+            source_pts_ns: 0,
             capture_delay_ns: 0,
             encode_ns: 0,
             keyframe: false,
@@ -210,6 +214,7 @@ impl Capture {
                     bytes: data.bytes().to_vec(),
                     keyframe: output.keyframe,
                     captured_ns: output.captured_ns,
+                    source_pts_ns: output.source_pts_ns,
                     capture_delay_ns: output.capture_delay_ns,
                     encode_ns: output.encode_ns,
                 }))

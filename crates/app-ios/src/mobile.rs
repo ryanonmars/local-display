@@ -359,10 +359,23 @@ fn accept(
             },
             stopped,
             |state| {
-                if let ReceiverProgress::Statistics { statistics, .. } = state {
+                if let ReceiverProgress::Statistics {
+                    statistics,
+                    arrival,
+                    ..
+                } = state
+                {
+                    let mut details = json!(statistics.as_ref());
+                    if let Some(sample) = arrival {
+                        details["frame_read_intervals"] = json!({
+                            "count": sample.count, "omitted": sample.omitted,
+                            "p50_us": sample.p50_us, "p95_us": sample.p95_us,
+                            "p99_us": sample.p99_us, "max_us": sample.max_us,
+                        });
+                    }
                     callbacks.emit(json!({
                         "kind": "statistics", "message": statistics.summary(),
-                        "statistics": statistics.as_ref(),
+                        "statistics": details,
                     }));
                     return;
                 }

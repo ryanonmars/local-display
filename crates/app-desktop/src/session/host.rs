@@ -416,9 +416,26 @@ struct CaptureWorker {
 
 type Startup = oneshot::Receiver<Result<u32, String>>;
 
+fn send_queue_capacity(kind: SessionKind, mode: DisplayMode, override_size: Option<&str>) -> usize {
+    match override_size {
+        Some("1") => 1,
+        Some("2") => 2,
+        // One extra slot absorbs short writes of large 1440p keyframes. This
+        // avoids immediately discarding a reference and forcing another IDR.
+        _ if kind == SessionKind::Extend
+            && (mode.width, mode.height, mode.refresh_millihertz) == (2560, 1440, 60_000) =>
+        {
+            2
+        }
+        _ => 1,
+    }
+}
+
 impl CaptureWorker {
     fn new(kind: SessionKind, mode: DisplayMode, local: bool) -> SessionResult<(Self, Startup)> {
-        let (frames_tx, frames) = mpsc::channel(1);
+        let override_size = std::env::var("LOCAL_DISPLAY_SEND_QUEUE").ok();
+        let queue_capacity = send_queue_capacity(kind, mode, override_size.as_deref());
+        let (frames_tx, frames) = mpsc::channel(queue_capacity);
         let (reports_tx, reports) = watch::channel(HostStatistics::default());
         let (ready_tx, ready) = oneshot::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -472,7 +489,8 @@ impl CaptureWorker {
                 if ready_tx.send(Ok(display_id)).is_ok() {
                     tracing::info!(
                         interval_percent = if shorter_capture_interval { 90 } else { 100 },
-                        "ScreenCaptureKit interval setting"
+                        send_queue_capacity = queue_capacity,
+                        "macOS sender settings"
                     );
                     send_frames(
                         &capture,
@@ -561,6 +579,7 @@ fn send_frames(
                 }
                 tracing::trace!(
                     frame_id = frame.captured_ns,
+                    source_pts_ns = frame.source_pts_ns,
                     sc_delivery_us = frame.capture_delay_ns / 1000,
                     encode_us = frame.encode_ns / 1000,
                     keyframe = frame.keyframe,
@@ -669,6 +688,35 @@ fn send_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adds_a_send_slot_only_for_the_tested_default_mode() {
+        let mode = DisplayMode {
+            width: 2560,
+            height: 1440,
+            refresh_millihertz: 60_000,
+        };
+        assert_eq!(send_queue_capacity(SessionKind::Extend, mode, None), 2);
+        assert_eq!(send_queue_capacity(SessionKind::Extend, mode, Some("1")), 1);
+        assert_eq!(send_queue_capacity(SessionKind::Mirror, mode, None), 1);
+        let lower_mode = DisplayMode {
+            width: 1920,
+            height: 1080,
+            ..mode
+        };
+        assert_eq!(
+            send_queue_capacity(SessionKind::Extend, lower_mode, None),
+            1
+        );
+        let lower_refresh = DisplayMode {
+            refresh_millihertz: 30_000,
+            ..mode
+        };
+        assert_eq!(
+            send_queue_capacity(SessionKind::Extend, lower_refresh, None),
+            1
+        );
+    }
 
     #[test]
     fn write_age_uses_only_available_capture_times_and_includes_write_wait() {

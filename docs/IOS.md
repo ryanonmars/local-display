@@ -40,6 +40,8 @@ For an extended session, use the Mac’s Arrangement page or native Displays set
 
 The decode path requests and checks hardware H.264 support on physical devices. A decoded NV12 pixel buffer is handed to a one-frame mailbox. MetalKit uses the IOSurface-backed luma and chroma planes and keeps at most one GPU submission in flight. The view draws on new content or geometry events. SwiftUI does not receive per-frame image updates. The shared control connection carries measured statistics at five-second intervals. Metal submissions count work sent to the GPU. They do not measure panel scan-out or motion-to-photon latency.
 
+Starting with build 2, the local diagnostic export includes `frame_read_intervals` when an interval contains media-read gaps. It reports the count, omitted count, median, p95, p99, and maximum in microseconds. These measurements use the receiver's monotonic clock and include application scheduling between complete reads. Compare moving workloads separately from static content, which can produce long gaps when the desktop does not change.
+
 The initial transport uses IPv4 QUIC for presence and streaming, as on the current desktop host. Bonjour browse and registration use the system stack and existing service types. The advanced manual pairing fallback uses a local IPv4 address and pairing port. It still requires both devices to confirm the code. Recommended native-aspect modes and IPv6-only networks need separate testing.
 
 ## Internal TestFlight

@@ -10,7 +10,10 @@ use display_transport::{
     PairedEndpoint, PeerConnection,
     video::{VideoFrame, read_frame},
 };
-use statistics::{ControlOutput, REPORT_INTERVAL, average_us, milli_rate, path_sample};
+use statistics::{
+    ControlOutput, FrameArrivalSample, FrameArrivals, REPORT_INTERVAL, average_us, milli_rate,
+    path_sample,
+};
 use std::{
     cell::Cell,
     error::Error,
@@ -43,6 +46,7 @@ pub enum ReceiverProgress {
     Statistics {
         mode: DisplayMode,
         statistics: Arc<SessionStatistics>,
+        arrival: Option<FrameArrivalSample>,
     },
 }
 
@@ -249,6 +253,7 @@ async fn receive_session<S: Sink>(
     status(ReceiverProgress::Connected(mode));
     let mut started = false;
     let mut metrics = ReceiveMetrics::new(connection);
+    let mut arrivals = FrameArrivals::new();
     let mut tick = tokio::time::interval(REPORT_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     tick.tick().await;
@@ -297,12 +302,14 @@ async fn receive_session<S: Sink>(
                     _ = tick.tick() => {
                         let report = metrics.report(connection);
                         let present = sink.report(&report);
-                        report.log(&present);
+                        let arrival = arrivals.take_sample();
+                        report.log(&present, arrival);
                         if started {
                             let receiver = report.statistics(&present, started_at.elapsed());
                             status(ReceiverProgress::Statistics {
                                 mode,
                                 statistics: Arc::new(SessionStatistics { host: latest_host.get(), receiver: Some(receiver) }),
+                                arrival,
                             });
                             if negotiated {
                                 sample.send_replace(Some(receiver));
@@ -324,6 +331,8 @@ async fn receive_session<S: Sink>(
                     result = &mut reading => break result?,
                 }
             };
+            let arrived = Instant::now();
+            arrivals.record(arrived);
             metrics.frames += 1;
             metrics.bytes += frame.bytes.len() as u64;
             if !started && !frame.keyframe {
@@ -332,14 +341,20 @@ async fn receive_session<S: Sink>(
             started = true;
             metrics.note_host_frame(&frame);
             let frame_id = frame.captured_ns;
-            let handling = Instant::now();
+            let handling = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
             let activity = sink.decode(frame)?;
-            tracing::trace!(
-                frame_id,
-                decode_handling_us = handling.elapsed().as_micros() as u64,
-                decoded_outputs = activity.decoded,
-                "receiver handled media frame"
-            );
+            if let Some(handling) = handling {
+                let handled = Instant::now();
+                tracing::trace!(
+                    frame_id,
+                    media_read_elapsed_us = arrived.duration_since(started_at).as_micros() as u64,
+                    media_handled_elapsed_us =
+                        handled.duration_since(started_at).as_micros() as u64,
+                    decode_handling_us = handled.duration_since(handling).as_micros() as u64,
+                    decoded_outputs = activity.decoded,
+                    "receiver handled media frame"
+                );
+            }
             metrics.note_activity(activity);
         }
     };
@@ -503,9 +518,10 @@ impl Report {
         }
     }
 
-    fn log(&self, present: &SinkReport) {
+    fn log(&self, present: &SinkReport, arrival: Option<FrameArrivalSample>) {
         tracing::info!(
             decode_fps = self.decode_fps,
+            frame_read_intervals = ?arrival,
             received_fps = self.frames as f64 / self.elapsed,
             decoder_input_fps = present
                 .decoder_input

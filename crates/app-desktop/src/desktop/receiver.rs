@@ -289,7 +289,9 @@ fn peer_progress(kind: SessionKind, progress: ReceiverProgress) -> PeerSession {
         ReceiverProgress::Disconnecting => PeerSession::Disconnecting,
         // A measured sample still carries the mode if the watch channel
         // coalesced the earlier Connected event before the UI could read it.
-        ReceiverProgress::Statistics { mode, statistics } => PeerSession::Connected {
+        ReceiverProgress::Statistics {
+            mode, statistics, ..
+        } => PeerSession::Connected {
             kind,
             mode,
             statistics: Some(statistics),
@@ -654,6 +656,7 @@ mod tests {
         let report = ReceiverProgress::Statistics {
             mode,
             statistics: Arc::new(statistics),
+            arrival: None,
         };
         assert!(
             matches!(peer_progress(kind, report), PeerSession::Connected {
