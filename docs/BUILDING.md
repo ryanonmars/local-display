@@ -20,6 +20,10 @@ The app discovers trusted devices in the background. Open **Add Device** on both
 
 Run the native probes from an active graphical desktop. The virtual-display probe temporarily changes display topology and then restores it. The synthetic codec probe requires VideoToolbox hardware. Real capture requires an OS Screen Recording grant for the capture executable or bundle.
 
+## iPhone and iPad
+
+Build the pinned Rust engine as a two-slice static XCFramework and generate the SwiftUI project with XcodeGen. Sign an ARM64 device build using the existing developer team or select an Apple Silicon simulator. [Verified toolchain and build commands](IOS.md#build-locally)
+
 ## Windows x86-64
 
 Follow the [Windows 11 x64 setup and native build commands](../README.md#windows-11-x64) from an x64 MSVC developer prompt. Use the [Windows receiver guide](testing/windows-receiver.md) for pairing and testing on two computers. Consult [compatibility](COMPATIBILITY.md) for the available build and runtime evidence. Future driver work also requires the WDK and its signing and validation toolchain.

@@ -4,6 +4,8 @@ Local Display is the working name for a native macOS and Windows application tha
 
 Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. Both desktop apps find nearby devices and display a matching code for interactive pairing. The macOS developer bundle provides host-only Screen Recording setup and Extend and Mirror controls. A physical Apple Silicon Mac and Windows 11 PC paired over Wi-Fi and displayed a real 720p/60 extended desktop. Receiver telemetry also verified live 1080p/60 and 1440p/60 sessions. [Test results](docs/testing/test-results.md#physical-mac-to-windows-wi-fi)
 
+The native iPhone and iPad receiver is in development. [iOS build and testing guide](docs/IOS.md)
+
 ## Windows 11 x64
 
 Install Git for Windows, [Rustup](https://rustup.rs/), and Visual Studio 2022 Build Tools or newer. In Visual Studio Installer, select **Desktop development with C++**, including the **MSVC x64/x86 build tools** (v143 for Visual Studio 2022), a **Windows 11 SDK**, and **C++ CMake tools for Windows**. The SDK provides `rc.exe` for the GPUI Windows manifest. Cargo builds the pinned GPUI 0.2.2 crate and its dependencies from `Cargo.lock`. [Microsoft Rust setup](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)

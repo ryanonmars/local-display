@@ -1,5 +1,23 @@
 # Test results
 
+## Native Apple mobile receiver
+
+The M3 Pro Mac hosted a physical iPhone 16 Pro on iOS 27.2.1 using the shared pinned-QUIC receiver. The user granted local network access, compared and confirmed the eight-digit code, and manually accepted an invitation initiated by the Mac. Quartz confirmed an independent 720p desktop. The user saw the AppKit test window moved from the built-in display onto it. The phone reappeared after the Mac app relaunched and accepted another session without a new pairing. The user also saw the Mac's main desktop during a physical 720p mirror session. The phone reported hardware H.264 decoding in every physical mode. After receiver-side and host-side disconnects, the Mac released the three tested display leases and reported its original display set.
+
+Each physical extended session used the same AppKit workload with 15 seconds each of static text, automated scroll, window movement, and 60 FPS movie playback. The table shows the last logged approximately five-second sample for each endpoint during playback. Host and receiver report intervals differ slightly. Receiver bitrate and RTT come from the iPhone. Metal submissions count work submitted to the GPU. Panel scan-out, input-to-photons, mobile GPU/CPU utilization, and thermal performance were not measured.
+
+| Requested mode | Mac capture / encode / sent FPS | iPhone decoded / Metal submissions FPS | Mean iPhone decode | Received bitrate | iPhone QUIC RTT | iPhone RSS | iPhone drops in sample |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 720p/60 | 57.0 / 57.0 / 56.8 | 56.8 / 56.8 | 2.11 ms | 11.37 Mbps | 11.62 ms | 115.0 MiB | 0 |
+| 1080p/60 | 51.8 / 52.0 / 52.4 | 51.4 / 51.0 | 2.85 ms | 24.79 Mbps | 11.82 ms | 121.1 MiB | 2 |
+| 1440p/60 | 54.7 / 54.7 / 56.0 | 54.8 / 53.2 | 3.83 ms | 42.86 Mbps | 10.71 ms | 121.0 MiB | 8 |
+
+In a 1440p window-movement interval the Mac averaged 29.4 completed sends/s, while the iPhone decoded and submitted 31.0 FPS with 5.53 ms mean decode and zero receiver drops in that interval. The Mac averaged 64.4 ms from capture callback to completed QUIC write, with a 103.4 ms interval maximum and 150 cumulative host send drops at the corresponding report. The 1440p workload ended with 200 cumulative host send drops in the last host performance sample. Mac CPU during the selected video samples was 15.2%, 25.7%, and 39.5% of one core respectively. Several physical workloads exceeded 30 complete capture FPS. This run confirms a sender-side loss of cadence at 1440p during window movement. The current measurements do not isolate network capacity, sender buffering, and encoder timing, and the earlier Windows decoder delay remains unresolved.
+
+The Apple Silicon simulator separately tested production Bonjour, eight-digit pairing, live extended streaming at 720p, 1080p, and 1440p, mirroring, rotation during streaming, trusted automatic acceptance, and background teardown. A short 720p mirror sample measured 56.6 decoded FPS and 55.8 Metal submissions FPS. The simulator did not report hardware acceleration. At 720p a real AppKit window was moved onto the independent virtual desktop and seen in the simulated display.
+
+Formatting, strict workspace Clippy, the locked macOS workspace build, 86 Rust tests, 10 Xcode simulator tests and Windows x64 LLVM/MinGW cross-compilation checking passed. Eight Rust native tests are opt-in. Native Mac probes separately verified VideoToolbox hardware encode/decode with Metal and AppKit window placement. The Rust XCFramework built in Debug and Release for device ARM64 and simulator ARM64. The device Release binary's signature and universal device-family declaration were checked. Inspection found VideoToolbox and Metal dependencies with no AppKit, ScreenCaptureKit or macOS virtual-display imports. The build still emits transitive Cargo future-compatibility notices for `block` and `proc-macro-error2`. Physical iPad, isolated offline LAN, sustained mobile load, responsiveness and thermal measurements remain open.
+
 ## Preview.3 physical regression and preview.4 capture tests
 
 The local Mac log contained the three most recent physical sessions on the Dell Precision 3590 through the Beryl AX router. They ran for roughly 100 seconds at 720p, 175 seconds at 1080p, and 210 seconds at 1440p. The virtual mode requested 60 Hz in every session. The DXGI rates below come from the tester. The supplied Windows log has separate, matched receive and presentation measurements. [Windows stage analysis](windows-streaming-comparison.md#physical-preview3-evidence)

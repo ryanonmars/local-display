@@ -1,5 +1,13 @@
 # Status
 
+## Native iPhone and iPad receiver
+
+The SwiftUI app uses the desktop Rust receiver, Bonjour, Keychain, VideoToolbox, and MetalKit. A signed build on a physical iPhone 16 Pro discovered and paired with the Mac, accepted a one-sided invitation, and displayed an AppKit window on an independent macOS virtual display. Physical mirroring, hardware decode, returned receiver statistics, and virtual-display cleanup were verified. The signed simulator received all three initial extended modes and exercised rotation, automatic acceptance, and background cleanup. [Mobile build and use](IOS.md) · [Mobile test evidence](testing/test-results.md#native-apple-mobile-receiver)
+
+Physical iPad verification and an isolated no-internet network test remain open. The Windows receiver performance investigation remains open for the next session with the personal Windows computer.
+
+Apple validated the signed 0.1.0 (1) archive and accepted its Internal Only TestFlight upload. The separate Local Display app record uses `com.ryanpoelker.localdisplay.mobile`. Internal testing is scoped to the account holder in the Personal Testing group. [Distribution workflow](IOS.md#internal-testflight)
+
 ## Preview.3 connection and diagnostics
 
 Start an extended or mirrored session from the Mac. The paired receiver asks for consent by default and can opt into automatic acceptance. The Windows app exposes receiver operation. Stats are available on both endpoints and separate host, receiver and QUIC measurements. Diagnostics exports the latest session report locally and opens the log folder. Refer to the [portable Windows test procedure](testing/windows-receiver.md) for graduated physical testing.
@@ -20,7 +28,7 @@ Displays and pairing now use larger computer illustrations. macOS has a read-onl
 
 Automatic Wi-Fi discovery and eight-digit interactive pairing worked on the Apple Silicon Mac and Windows 11 PC. The 720p/60 extended desktop was visually confirmed and ran for ten minutes without disconnecting. Windows reported hardware decode and Direct3D presentation at 1080p/60 and 1440p/60 as well. The user described the experience as noticeably glitchy, with visible frame drops and inconsistent responsiveness. [Physical test results](testing/test-results.md#physical-mac-to-windows-wi-fi)
 
-During playback, the Windows receiver averaged 32.7, 32.0, and 20.3 presentations/s at 720p, 1080p, and 1440p respectively. Average decoder turnaround was 138.3, 115.5, and 332.6 ms. The turnaround includes waiting for output. The source of that wait and the gap between decoded and presented frames remain unresolved. The next two-computer performance pass starts with stage-by-stage tracing and controlled replay. Smooth 1080p/60 and 1440p/60 reception take priority over Windows hosting and mobile. [Investigation procedure](testing/windows-receiver.md#next-performance-investigation)
+During playback, the Windows receiver averaged 32.7, 32.0, and 20.3 presentations/s at 720p, 1080p, and 1440p respectively. Average decoder turnaround was 138.3, 115.5, and 332.6 ms. The turnaround includes waiting for output. The source of that wait and the gap between decoded and presented frames remain unresolved. The next two-computer performance pass starts with stage-by-stage tracing and controlled replay when physical Windows hardware is available. [Investigation procedure](testing/windows-receiver.md#next-performance-investigation)
 
 At shutdown the user stopped the session and confirmed that macOS Displays listed only the usual screens. The Windows video receiver exited, the control window closed normally, and the Windows Local Display processes and their sockets were gone. [Shutdown check](testing/test-results.md#shutdown-check)
 

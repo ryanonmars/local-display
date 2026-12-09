@@ -21,3 +21,18 @@ Each claim below lists its evidence. Compilation verifies a target artifact. Nat
 | Receiver resource cleanup | 25 real 720p closes in one process restored native window, view, layer and Metal drawable counts. Display leases all released. Separate GPUI display-link retention remains. | Unverified. | Native window close and reopen passed. Repeated streaming resource cleanup measurements pending. |
 
 Wireless testing comes first. The same transport can use IP-capable Ethernet and other wired networks, with physical tests still pending. Dedicated USB-C is optional. The other host and receiver combinations require separate physical validation. [Windows receiver test plan](testing/windows-receiver.md) · [Mac-to-Windows results](testing/test-results.md#physical-mac-to-windows-wi-fi)
+
+## Apple mobile receiver
+
+Deployment target is iOS and iPadOS 17. The physical verification used an iPhone 16 Pro on iOS 27.2.1. The Mac must run a version that recognizes the mobile platform identifiers in authenticated presence.
+
+| Work item | Apple Silicon simulator | Physical iPhone | Physical iPad |
+| --- | --- | --- | --- |
+| Universal app and shared Rust engine | ARM64 Debug and Release compiled. Native navigation and rotation were tested. | Signed ARM64 install and launch verified. | Universal target compiled. Device unavailable. |
+| Bonjour, pairing, and trust | Signed live discovery, eight-digit approval, and authentication verified with a Mac host. | Local network consent, automatic discovery, eight-digit pairing, and reconnect after Mac relaunch verified. | Device verification pending. |
+| Extended desktop | Live 720p, 1080p, and 1440p sessions at 60 Hz. Visible AppKit window on the virtual display at 720p. | Real 720p/60 AppKit window visually verified. Live 1080p/60 and 1440p/60 sessions measured. | Device verification pending. |
+| Mirror, hardware video and telemetry | Live mirroring and native Metal rendering verified. Hardware decoder unreported in Simulator. | Live mirror visually verified. VideoToolbox reported hardware decoding and both endpoints exchanged measured statistics. | Hardware and thermal verification pending. |
+| Cleanup and lifecycle | Host stop, simulator background stop, manual and automatic acceptance, and virtual display removal tested. | Receiver and host disconnects released their sessions. | Background, lock, and repeated cleanup verification pending. |
+| Offline and display modes | Standard 16:9 modes supported. Network with no internet and native aspect-ratio negotiation pending. | No-internet LAN, sustained load, thermal, and motion-to-photon tests pending. | Same work pending on iPad hardware. |
+
+[Mobile test evidence](testing/test-results.md#native-apple-mobile-receiver) · [Build and distribution](IOS.md)
