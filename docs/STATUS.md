@@ -6,7 +6,7 @@ The SwiftUI app uses the desktop Rust receiver, Bonjour, Keychain, VideoToolbox,
 
 Physical iPad verification and an isolated no-internet network test remain open. The Windows receiver performance investigation remains open for the next session with the personal Windows computer.
 
-Apple validated the signed 0.1.0 (1) archive and accepted its Internal Only TestFlight upload. The separate Local Display app record uses `com.ryanpoelker.localdisplay.mobile`. Internal testing is scoped to the account holder in the Personal Testing group. [Distribution workflow](IOS.md#internal-testflight)
+Apple validated and processed the signed 0.1.0 (1) archive. App Store Connect shows the build as **Testing**, with the account holder as the sole tester in the Personal Testing internal group. The separate Local Display app record uses `com.ryanpoelker.localdisplay.mobile`. [Distribution workflow](IOS.md#internal-testflight)
 
 ## Preview.3 connection and diagnostics
 
