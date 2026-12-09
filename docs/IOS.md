@@ -44,6 +44,8 @@ The initial transport uses IPv4 QUIC for presence and streaming, as on the curre
 
 ## Internal TestFlight
 
+Build 0.1.0 (1) is available to the account holder in the **Personal Testing** internal group. Open TestFlight using the invited Apple Account and install **Local Display**. The build's export declaration identifies standard cryptography implemented by the app. Distribution was scoped to personal internal testing, with no App Store distribution in France planned for this build. Keep the source plist's encryption declaration unset until a reusable value is independently established.
+
 Prepare distribution only after real physical discovery, pairing, extended and mirrored playback, statistics, and clean disconnection pass. Keep the development provisioning result distinct from registration of an explicit App Store bundle ID.
 
 1. In the existing Apple Developer team, verify the explicit Local Display bundle ID and the separate App Store Connect record before creating them as needed. Use the existing identity and tester team only. Local development can use an existing wildcard profile.
