@@ -46,7 +46,7 @@ The initial transport uses IPv4 QUIC for presence and streaming, as on the curre
 
 ## Internal TestFlight
 
-Build 0.1.0 (1) is available to the account holder in the **Personal Testing** internal group. Open TestFlight using the invited Apple Account and install **Local Display**. The build's export declaration identifies standard cryptography implemented by the app. Distribution was scoped to personal internal testing, with no App Store distribution in France planned for this build. Keep the source plist's encryption declaration unset until a reusable value is independently established.
+Build 0.1.0 (2) has reached **Testing** in the **Personal Testing** internal group. Open TestFlight using the invited Apple Account and update **Local Display**. Apple Silicon Mac availability is off for the app and for this TestFlight group. The build's export declaration identifies standard cryptography implemented by the app. Distribution is scoped to personal internal testing. Keep the source plist's encryption declaration unset until a reusable value is independently established.
 
 Prepare distribution only after real physical discovery, pairing, extended and mirrored playback, statistics, and clean disconnection pass. Keep the development provisioning result distinct from registration of an explicit App Store bundle ID.
 
