@@ -1,3 +1,4 @@
+#import "capture_settings.h"
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
@@ -317,17 +318,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[]];
     }
 
-    SCStreamConfiguration *settings = [SCStreamConfiguration new];
-    settings.width = config.width;
-    settings.height = config.height;
-    settings.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-    settings.minimumFrameInterval = config.shorter_capture_interval
-        ? CMTimeMake(9, (int32_t)config.fps * 10)
-        : CMTimeMake(1, (int32_t)config.fps);
-    settings.queueDepth = 3;
-    settings.showsCursor = YES;
-    settings.colorMatrix = kCGDisplayStreamYCbCrMatrix_ITU_R_709_2;
-    settings.colorSpaceName = kCGColorSpaceITUR_709;
+    SCStreamConfiguration *settings = ld_stream_settings(
+        config.width, config.height, config.fps, config.shorter_capture_interval);
     _stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:self];
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen
          sampleHandlerQueue:_sampleQueue error:nil]) {
