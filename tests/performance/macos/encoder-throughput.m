@@ -10,11 +10,13 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
+#include <string.h>
 #include <time.h>
 
 enum { FPS = 60, SourceCount = 16, WarmupFrames = 60 };
 
 typedef struct {
+    uint64_t deadline;
     uint64_t start;
     uint64_t call_ns;
     uint64_t output;
@@ -139,10 +141,27 @@ static OSStatus make_encoder(int width, int height, int bitrate, OutputState *st
 }
 
 static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, FrameSample *samples,
-                   size_t count, uint32_t depth, OutputState *state) {
+                   size_t count, uint32_t depth, bool paced, OutputState *state) {
+    uint64_t epoch = now_ns();
     for (size_t index = 0; index < count; index++) {
         FrameSample *frame = &samples[index];
+        if (paced) {
+            frame->deadline = epoch + index * NSEC_PER_SEC / FPS;
+            uint64_t now;
+            while ((now = now_ns()) < frame->deadline) {
+                uint64_t left = frame->deadline - now;
+                nanosleep(&(struct timespec){.tv_sec = left / NSEC_PER_SEC,
+                                             .tv_nsec = left % NSEC_PER_SEC}, NULL);
+            }
+        }
         pthread_mutex_lock(&state->lock);
+        // Missed raw source slots can be skipped before encoding. Never submit
+        // stale fixture frames in a burst to manufacture an on-time average.
+        if (paced && !state->callback_failed &&
+            (state->in_flight >= depth || now_ns() - frame->deadline >= NSEC_PER_SEC / FPS)) {
+            pthread_mutex_unlock(&state->lock);
+            continue;
+        }
         int wait_status = 0;
         while (state->in_flight >= depth && !state->callback_failed && wait_status == 0) {
             wait_status = pthread_cond_timedwait_relative_np(
@@ -204,19 +223,22 @@ static void print_percentiles(const char *field, uint64_t *values, size_t count)
 }
 
 static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end) {
-    uint64_t *timings = calloc(count * 3, sizeof(*timings));
+    uint64_t *timings = calloc(count * 4, sizeof(*timings));
     if (timings == NULL) {
         return false;
     }
     uint64_t *call = timings, *latency = timings + count, *completed = timings + count * 2;
-    size_t output = 0;
+    uint64_t *age = timings + count * 3;
+    bool paced = samples[0].deadline != 0;
+    size_t submitted = 0, output = 0;
     uint64_t last_output = warmup_end;
     size_t bytes = 0;
     uint32_t peak = 0;
     uint64_t occupancy = 0;
     for (size_t i = 0; i < count; i++) {
         const FrameSample *frame = &samples[i];
-        call[i] = frame->call_ns;
+        if (frame->start == 0) { continue; }
+        call[submitted++] = frame->call_ns;
         occupancy += frame->in_flight;
         peak = MAX(peak, frame->in_flight);
         last_output = MAX(last_output, frame->output);
@@ -225,16 +247,20 @@ static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end
         }
         bytes += frame->bytes;
         completed[output] = frame->output;
+        if (paced) { age[output] = frame->output - frame->deadline; }
         latency[output++] = frame->output - frame->start;
     }
-    double elapsed = (last_output - warmup_end) / 1e9;
+    double elapsed = paced
+        ? (MAX(last_output, samples[count - 1].deadline + NSEC_PER_SEC / FPS) - samples[0].deadline) / 1e9
+        : (last_output - warmup_end) / 1e9;
     bool success = output != 0 && elapsed > 0;
     if (success) {
-        printf("hardware=true source=synthetic_nv12 mode=unpaced measured=%zu completed=%zu dropped=%zu"
+        printf("hardware=true source=synthetic_nv12 mode=%s measured=%zu source_skipped=%zu completed=%zu encoder_dropped=%zu"
                " output_fps=%.2f bitrate_at_60fps_mbps=%.2f in_flight_at_submit_mean=%.2f in_flight_peak=%u",
-               count, output, count - output, output / elapsed, (double)bytes * 8 * FPS / (count * 1e6),
-               (double)occupancy / (double)count, peak);
-        print_percentiles("submit_call", call, count);
+               paced ? "paced" : "unpaced", count, count - submitted, output, submitted - output, output / elapsed, (double)bytes * 8 * FPS / (count * 1e6),
+               (double)occupancy / (double)submitted, peak);
+        print_percentiles("submit_call", call, submitted);
+        if (paced) { print_percentiles("source_deadline_to_callback", age, output); }
         print_percentiles("submit_to_callback", latency, output);
         qsort(completed, output, sizeof(*completed), compare_ns);
         for (size_t i = output - 1; i > 0; i--) {
@@ -249,7 +275,7 @@ static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end
     return success;
 }
 
-static bool run(int width, int height, uint32_t depth, size_t count) {
+static bool run(int width, int height, uint32_t depth, size_t count, bool paced) {
     int bitrate = MIN(48000000, MAX(2000000, width * height * FPS / 10));
     OutputState state = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
     CVPixelBufferRef sources[SourceCount] = {0};
@@ -271,7 +297,7 @@ static bool run(int width, int height, uint32_t depth, size_t count) {
         fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);
         goto cleanup;
     }
-    if (submit(session, sources, samples, count + WarmupFrames, depth, &state)) {
+    if (submit(session, sources, samples, count + WarmupFrames, depth, paced, &state)) {
         printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u ",
                width, height, FPS, bitrate, depth);
         success = report(samples + WarmupFrames, count, samples[WarmupFrames - 1].output);
@@ -304,11 +330,12 @@ int main(int argc, const char *argv[]) {
         int height = argc > 1 ? (int)option(argv[1], 720, 1440) : 0;
         uint32_t depth = argc > 2 ? (uint32_t)option(argv[2], 1, 8) : 0;
         size_t count = argc > 3 ? (size_t)option(argv[3], 120, 3600) : 240;
-        if (argc < 3 || argc > 4 || (height != 720 && height != 1080 && height != 1440) ||
+        if (argc < 3 || argc > 5 || (argc == 5 && strcmp(argv[4], "paced") != 0) ||
+            (height != 720 && height != 1080 && height != 1440) ||
             depth == 0 || count == 0) {
-            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES]\n");
+            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES [paced]]\n");
             return 2;
         }
-        return run(height * 16 / 9, height, depth, count) ? 0 : 1;
+        return run(height * 16 / 9, height, depth, count, argc == 5) ? 0 : 1;
     }
 }

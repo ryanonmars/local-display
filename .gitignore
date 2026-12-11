@@ -1,6 +1,7 @@
 # Build and packaging outputs
 /target/
 /artifacts/
+__pycache__/
 *.app/
 *.dSYM/
 *.exe
