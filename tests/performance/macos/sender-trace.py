@@ -13,6 +13,7 @@ is used. Include the receiver log for per-frame arrival and handling intervals.
 """
 
 import argparse
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import math
@@ -183,6 +184,54 @@ def report_write_sizes(pulled, written):
         print(f"  {label}, p50/p95/p99: payload kB {sizes}, QUIC write ms {writes}")
 
 
+def write_freshness(written, threshold_ms=50):
+    """Age of the last written frame on the host clock during adjacent writes.
+
+    Zero-order hold from one completed write to the next. The first and last
+    partial intervals have unknown coverage and are excluded.
+    """
+    peaks = []
+    stale_ms = 0.0
+    observed_ms = 0.0
+    worst = None
+    previous = None
+    for event in written:
+        v = event.values
+        if not {"frame_id", "capture_to_write_start_us", "quic_write_us"} <= v.keys():
+            previous = None
+            continue
+        captured = v["frame_id"] / 1_000_000
+        age = (v["capture_to_write_start_us"] + v["quic_write_us"]) / 1000
+        finish = captured + age
+        if previous is not None:
+            old_capture, old_finish = previous
+            gap = finish - old_finish
+            if gap > 0 and captured > old_capture:
+                peak = finish - old_capture
+                peaks.append(peak)
+                observed_ms += gap
+                stale_ms += min(gap, max(0, peak - threshold_ms))
+                if worst is None or gap > worst[0]:
+                    worst = (gap, captured - old_capture, age, v["quic_write_us"] / 1000,
+                             v["frame_id"])
+        previous = (captured, finish)
+    return peaks, stale_ms, observed_ms, worst
+
+
+def report_freshness(written):
+    peaks, stale, observed, worst = write_freshness(written)
+    if worst is None:
+        return
+    gap, callbacks, age, write, frame_id = worst
+    print(f"  Previous frame age immediately before next host write (ms), p50/p95/p99: "
+          f"{quantiles(peaks)}, max {max(peaks):.2f}")
+    print(f"  Last written frame older than 50 ms: {100 * stale / observed:.1f}% "
+          f"of {observed / 1000:.2f} observed seconds")
+    print(f"  Longest host write gap {gap:.2f} ms: callback gap between the two written "
+          f"frames {callbacks:.2f} ms, arriving frame age {age:.2f} ms, "
+          f"of which QUIC write {write:.2f} ms (frame {frame_id})")
+
+
 def summarize(session, receiver, phases, capture_end, trim):
     writes = frame_events(session, WRITE)
     handled = frame_events(receiver, HANDLE)
@@ -194,7 +243,7 @@ def summarize(session, receiver, phases, capture_end, trim):
             print(f"\n{name} (capture ended before a trimmed sample was available)")
             continue
         pulled = frame_events([event for event in session if inner_start <= event.when < inner_end], PULL)
-        written = [writes[frame_id] for frame_id in pulled if frame_id in writes]
+        written = [event for frame_id, event in writes.items() if frame_id in pulled]
         written_ids = {event.values["frame_id"] for event in written}
         capture = windows(session, CAPTURE, start, end)
         network = windows(session, NETWORK, start, end)
@@ -223,6 +272,7 @@ def summarize(session, receiver, phases, capture_end, trim):
         ]
         for label, values in distributions:
             print(f"  {label}, p50/p95/p99: {quantiles(values)}")
+        report_freshness(written)
         report_write_sizes(pulled, written)
         capture_rates = report_values(capture, (("capture_fps", "captured", 1), ("encoder_input_fps", "encode input", 1),
                                                 ("encode_fps", "encode output", 1), ("sc_idle_fps", "SC idle", 1),
@@ -245,18 +295,79 @@ def summarize(session, receiver, phases, capture_end, trim):
         print(f"  Native/transport report counts: {report_context(capture, network)}")
 
 
+def read_cursor_samples(path):
+    # The observer uses the same CM host clock as frame IDs. The pointer
+    # coordinates and cursor images never enter the trace.
+    samples = []
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(r"motion_ns=(\d+)", line)
+        if not match:
+            raise ValueError("invalid cursor observer trace")
+        samples.append(int(match[1]))
+    if len(samples) < 2 or any(b <= a for a, b in zip(samples, samples[1:])):
+        raise ValueError("need at least two increasing pointer-change samples")
+    return samples
+
+
+def report_cursor(samples, events):
+    # Match the first sample to a single lease. Frame IDs are
+    # host-clock values, allowing the observer to be used without wall time.
+    starts = [i for i, event in enumerate(events) if event.name == START]
+    captures = []
+    for start, end in zip(starts, starts[1:] + [len(events)]):
+        session = events[start:end]
+        stop = next((i for i, event in enumerate(session) if event.name == STOP), len(session))
+        frames = frame_events(session[:stop], WRITE)
+        captures = sorted(frames)
+        if captures and captures[0] <= samples[0] <= captures[-1]:
+            break
+    else:
+        raise ValueError("no host lease with written frames around the cursor exercise")
+    estimates = []
+    capture_waits = []
+    for sample in samples:
+        index = bisect_left(captures, sample)
+        if index == len(captures):
+            continue
+        capture = captures[index]
+        v = frames[capture].values
+        if {"capture_to_write_start_us", "quic_write_us"} <= v.keys():
+            capture_waits.append((capture - sample) / 1e6)
+            estimates.append(capture_waits[-1] +
+                             (v["capture_to_write_start_us"] + v["quic_write_us"]) / 1000)
+    during = [t for t in captures if samples[0] <= t <= samples[-1]]
+    print(f"\nCursor-only observer: {len(samples)} position changes in "
+          f"{(samples[-1] - samples[0]) / 1e9:.2f} s, {len(during)} written frame IDs in span")
+    print(f"  Observed pointer-change gap (ms), p50/p95/p99: {quantiles(intervals(samples, 1e6))}")
+    print(f"  Change to write of next frame with a later capture callback (ms), p50/p95/p99: "
+          f"{quantiles(estimates)}, unmatched {len(samples) - len(estimates)}")
+    print(f"  Change to next capture callback among written frames (ms): {quantiles(capture_waits)}")
+    matched = [frames[t] for t in during]
+    report_freshness(matched)
+    pulls = frame_events(session[:stop], PULL)
+    report_write_sizes(pulls, [event for event in matched if event.values["frame_id"] in pulls])
+    print("  Temporal association only. Cursor pixel inclusion and screen presentation are unmeasured.")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("app_stderr", type=Path)
-    parser.add_argument("workload", type=Path)
+    parser.add_argument("workload", type=Path, nargs="?")
     parser.add_argument("--receiver-trace", type=Path)
+    parser.add_argument("--cursor-trace", type=Path, help="optional cursor-motion.swift output from the same host session")
     parser.add_argument("--trim", type=float, default=2, help="seconds to trim at each boundary (default: 2)")
     args = parser.parse_args()
     try:
+        events = read_trace(args.app_stderr)
+        if args.cursor_trace:
+            report_cursor(read_cursor_samples(args.cursor_trace), events)
+        if args.workload is None:
+            if not args.cursor_trace:
+                raise ValueError("supply a workload file or --cursor-trace")
+            return
         target, phases = read_workload(args.workload)
         if not math.isfinite(args.trim) or args.trim < 0 or any(end - start <= 2 * args.trim for _, start, end in phases):
             raise ValueError("trim must be nonnegative and leave time in every phase")
-        events = read_trace(args.app_stderr)
         begin, capture_end, session = select_session(events, target, phases)
         receiver = read_trace(args.receiver_trace) if args.receiver_trace else events
     except (OSError, ValueError) as error:
