@@ -5,6 +5,7 @@ fn main() {
 
     let sources = [
         "native/accessibility.m",
+        "native/capture_probe.m",
         "native/display_topology.m",
         "native/virtual_display.m",
         "native/video_probe.m",
@@ -13,6 +14,7 @@ fn main() {
         "native/permissions.m",
         "native/receiver_view.m",
     ];
+    println!("cargo:rerun-if-changed=native/capture_settings.h");
     let mut build = cc::Build::new();
     build
         .flag("-fobjc-arc")
@@ -32,6 +34,7 @@ fn main() {
         "CoreVideo",
         "Foundation",
         "Metal",
+        "QuartzCore",
         "ScreenCaptureKit",
         "VideoToolbox",
     ] {

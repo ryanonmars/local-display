@@ -13,6 +13,7 @@ use std::ptr;
 
 unsafe extern "C" {
     fn ld_prefers_reduced_motion() -> bool;
+    fn ld_capture_probe(display_id: u32, width: u32, height: u32, seconds: u32) -> c_int;
     fn display_probe_h264(render: bool, output: *mut CVPixelBufferRef) -> c_int;
 }
 
@@ -54,4 +55,33 @@ pub fn decoded_test_frame() -> Result<CVPixelBuffer, VideoProbeError> {
     }
     // SAFETY: Transfer the native +1 reference to the Core Video wrapper.
     Ok(unsafe { CVPixelBuffer::wrap_under_create_rule(frame) })
+}
+
+/// Sample a controlled Core Animation workload on a newly leased virtual display.
+/// Invoke on the AppKit main thread with existing Screen Recording permission.
+pub fn benchmark_capture(
+    width: u32,
+    height: u32,
+    seconds: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if !(5..=120).contains(&seconds) {
+        return Err("capture sample duration must be 5–120 seconds".into());
+    }
+    if !stream::capture_access_available() {
+        return Err("Screen Recording permission is required for the signed app".into());
+    }
+    let display = virtual_display::VirtualDisplay::create(width, height, 60)?;
+    let id = display.id();
+    println!(
+        "capture display={id} requested={width}x{height}@60 observed_hz={:?}",
+        display.refresh_hz()
+    );
+    // SAFETY: The lease remains live for this synchronous call. Only scalar values cross the boundary.
+    let status = unsafe { ld_capture_probe(id, width, height, seconds) };
+    display.close()?;
+    println!("capture display_removed={id} status={status}");
+    if status != 0 {
+        return Err(format!("capture benchmark failed (status {status})").into());
+    }
+    Ok(())
 }

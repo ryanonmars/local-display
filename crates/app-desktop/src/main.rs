@@ -43,6 +43,20 @@ fn main() -> std::process::ExitCode {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn run(args: &[std::ffi::OsString]) -> Result<(), Box<dyn std::error::Error>> {
     if let [command, rest @ ..] = args {
+        #[cfg(target_os = "macos")]
+        if command == "--bench-capture" {
+            let [width, height, seconds] = rest else {
+                return Err("usage: --bench-capture WIDTH HEIGHT SECONDS".into());
+            };
+            let parse = |arg: &std::ffi::OsString| -> Result<u32, Box<dyn std::error::Error>> {
+                Ok(arg.to_str().ok_or("expected a number")?.parse()?)
+            };
+            return display_platform_macos::benchmark_capture(
+                parse(width)?,
+                parse(height)?,
+                parse(seconds)?,
+            );
+        }
         if command == "--pair" {
             return display_pairing::run_cli(rest);
         }
