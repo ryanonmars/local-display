@@ -53,3 +53,15 @@ class GOPTrialTests(unittest.TestCase):
             host.write_text(host.read_text().split("gop_trial end_frame_id=")[0])
             with self.assertRaisesRegex(ValueError, "end marker"):
                 trial.read_host(host)
+
+    def test_pool_does_not_count_time_between_blocks_as_a_stall(self):
+        phases = [trial.Phase("a", 0, 100_000_000, 1, "average"),
+                  trial.Phase("b", 500_000_000, 700_000_000, 1, "average")]
+        times = [1, 2, 510, 600]
+        rows = [trial.Frame(i, ms * 1_000_000, i % 2 == 0, 10, 0,
+                            {stage: ms * 1000 for stage in trial.STAGES})
+                for i, ms in enumerate(times, 1)]
+        groups, periods, _, stalls, _, outcomes = trial.pooled(phases, rows, ["a", "b"], 0)
+        self.assertEqual(groups["presented_us"]["near sync"], [1, 90])
+        self.assertEqual((periods, stalls), ([], []))
+        self.assertEqual(outcomes["inputs"], 4)

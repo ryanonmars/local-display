@@ -188,11 +188,59 @@ def summarize(phase, frames, pulled, written, trim):
                   distribution([(b - a) / 1000 for a, b in zip(stalls, stalls[1:])]))
 
 
+def pooled(phases, rows, names, trim):
+    """Aggregate each block's observations. Never measure a gap across two blocks."""
+    groups = {stage: {"near sync": [], "ordinary delta": []} for stage in STAGES}
+    periods, sizes, stall_intervals = [], [], []
+    recording = Counter()
+    outcomes = Counter()
+    for name in names:
+        phase = next((p for p in phases if p.name == name), None)
+        if phase is None or names.count(name) != 1:
+            raise ValueError(f"unknown or duplicate pool phase {name!r}")
+        frames = [f for f in rows if phase.start + trim * 1e9 <= f.capture < phase.end - trim * 1e9]
+        keys = [f for f in frames if f.keyframe]
+        periods.extend((b.capture - a.capture) / 1e6 for a, b in zip(keys, keys[1:]))
+        sizes.extend(f.size / 1000 for f in keys)
+        recording.update(str(f.recording) for f in frames if "submit_us" in f.times)
+        outcomes["inputs"] += len(frames)
+        outcomes["syncs"] += len(keys)
+        for stage, cohorts in groups.items():
+            outcomes[stage] += sum(stage in f.times for f in frames)
+            classified, _ = gaps_by_keyframe(frames, stage)
+            if stage == "host_write" and any(stage not in f.times for f in frames):
+                raise ValueError("incomplete host write join, cannot pool host gaps")
+            times = []
+            for label, gaps in classified.items():
+                cohort = "ordinary delta" if label == "other delta" else "near sync"
+                cohorts[cohort].extend(d for d, _ in gaps)
+                if stage == "presented_us":
+                    times.extend(t for d, t in gaps if d >= 80)
+            times.sort()
+            stall_intervals.extend((b - a) / 1000 for a, b in zip(times, times[1:]))
+    return groups, periods, sizes, stall_intervals, recording, outcomes
+
+
+def print_pool(phases, rows, names, trim):
+    groups, periods, sizes, stalls, recording, outcomes = pooled(phases, rows, names, trim)
+    print(f"\nPool of phases {','.join(names)}. Near sync spans or ends at a keyframe, or ends within two inputs after one.")
+    print(f"  Actual sync periods ms {distribution(periods)}; sync kB {distribution(sizes)}")
+    print(f"  Recording states {dict(recording)}; outcomes {dict(outcomes)}")
+    for stage, cohorts in groups.items():
+        for cohort, values in cohorts.items():
+            print(f"  {stage} {cohort}: gaps ms {distribution(values)}, "
+                  f">=50ms {sum(d >= 50 for d in values)}/{len(values)}, "
+                  f">=80ms {sum(d >= 80 for d in values)}/{len(values)}")
+    print(f"  Time between >=80ms drawable gaps, within blocks only, ms {distribution(stalls)}")
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("host", type=Path)
     p.add_argument("phone", type=Path)
     p.add_argument("--trim", type=float, default=2)
+    p.add_argument("--pool", action="append", default=[], metavar="PHASE,PHASE",
+                   help="pool named blocks after checking their actual GOP and rate policy")
     args = p.parse_args()
     try:
         phases, pulled, written = read_host(args.host)
@@ -204,6 +252,8 @@ def main():
               "Drawable timing uses the device compositor timestamp.")
         for phase in phases:
             summarize(phase, rows, pulled, written, args.trim)
+        for pool in args.pool:
+            print_pool(phases, rows, pool.split(","), args.trim)
     except (OSError, ValueError, KeyError) as error:
         p.error(str(error))
 
