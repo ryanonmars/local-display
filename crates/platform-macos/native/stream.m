@@ -2,6 +2,9 @@
 #import <Foundation/Foundation.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#ifdef LD_ENCODER_TRIAL
+#import "encoder_trial.h"
+#endif
 #import <CoreGraphics/CoreGraphics.h>
 
 #include <stdbool.h>
@@ -215,6 +218,9 @@ API_AVAILABLE(macos(12.3))
     dispatch_queue_t _sampleQueue;
     NSMutableArray<LDEncodedBuffer *> *_frames;
     VTCompressionSessionRef _encoder;
+#ifdef LD_ENCODER_TRIAL
+    LDEncoderTrial _trial;
+#endif
     LDCaptureMetrics _metrics;
     uint64_t _previousCompletePtsNs;
     LDPendingFrame _pending[MaxEncoderFrames];
@@ -273,6 +279,16 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 }
 
 - (bool)configureEncoder:(LDCaptureConfig)config {
+#ifdef LD_ENCODER_TRIAL
+    _trial = ld_encoder_trial(config.fps, config.bitrate);
+    if (_trial.fixedGOPSeconds < 0) {
+        fprintf(stderr, "Invalid encoder trial. Use a 1s or 2s session GOP with an optional capped rate.\n");
+        return false;
+    }
+    const uint32_t keyframeSeconds = _trial.fixedGOPSeconds ?: 1;
+#else
+    const uint32_t keyframeSeconds = 1;
+#endif
     NSDictionary *encoderSpec = @{
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES
     };
@@ -292,15 +308,22 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(config.fps),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(config.bitrate),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(config.fps),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @1,
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(config.fps * keyframeSeconds),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(keyframeSeconds),
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
         (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries: (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
         (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction: (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
         (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix: (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
     };
-    return VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) == noErr &&
-           VTCompressionSessionPrepareToEncodeFrames(_encoder) == noErr &&
+    if (VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) != noErr) return false;
+#ifdef LD_ENCODER_TRIAL
+    if (_trial.capAtCreation) {
+        NSArray *limit = @[@((uint64_t)config.bitrate * 3 / 160), @0.1];
+        if (VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_DataRateLimits,
+                                 (__bridge CFArrayRef)limit) != noErr) return false;
+    }
+#endif
+    return VTCompressionSessionPrepareToEncodeFrames(_encoder) == noErr &&
            hardware_active(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder);
 }
 
@@ -649,7 +672,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         _metrics.force_keyframe_submissions++;
     }
     _metrics.submitted++;
+#ifdef LD_ENCODER_TRIAL
+    uint64_t trialFrameID = slot->capturedNs;
+#endif
     [_lock unlock];
+#ifdef LD_ENCODER_TRIAL
+    ld_encoder_trial_step(&_trial, _encoder, trialFrameID);
+#endif
 
     CFDictionaryRef options = forceIDR
         ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}

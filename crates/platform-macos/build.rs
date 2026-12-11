@@ -17,6 +17,13 @@ fn main() {
     ];
     println!("cargo:rerun-if-changed=native/capture_settings.h");
     let mut build = cc::Build::new();
+    println!("cargo:rerun-if-env-changed=LOCAL_DISPLAY_BUILD_ENCODER_TRIAL");
+    if std::env::var("PROFILE").as_deref() == Ok("debug")
+        && std::env::var("LOCAL_DISPLAY_BUILD_ENCODER_TRIAL").as_deref() == Ok("1")
+    {
+        println!("cargo:rerun-if-changed=native/encoder_trial.h");
+        build.define("LD_ENCODER_TRIAL", None);
+    }
     build
         .flag("-fobjc-arc")
         .flag("-fblocks")
