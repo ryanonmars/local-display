@@ -1,4 +1,6 @@
 //! Timed synthetic media on the same pinned connection and framing as a live session.
+#[cfg(test)]
+mod credit_trials;
 pub mod cursor_datagrams;
 
 use crate::{
