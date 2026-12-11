@@ -56,12 +56,7 @@ static void encoded(void *context, void *source, OSStatus status,
     pthread_mutex_unlock(&state->lock);
 }
 
-static NSDictionary *source_attributes(void) {
-    return @{
-        (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
-        (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
-    };
-}
+#import "benchmark_encoder.h"
 
 // Immutable synthetic motion. Preparing it before measurement avoids timing source generation,
 // disk I/O, and a decoder. The pixels are identical across depth runs at a given resolution.
@@ -116,56 +111,6 @@ static CVPixelBufferRef make_source(int width, int height, int step, bool textur
     }
     CVPixelBufferUnlockBaseAddress(buffer, 0);
     return buffer;
-}
-
-static OSStatus make_encoder(int width, int height, int bitrate, int gop, bool limit_rate, OutputState *state,
-                             VTCompressionSessionRef *session) {
-    NSDictionary *spec = @{
-        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
-    };
-    OSStatus status = VTCompressionSessionCreate(kCFAllocatorDefault, width, height,
-        kCMVideoCodecType_H264, (__bridge CFDictionaryRef)spec,
-        (__bridge CFDictionaryRef)source_attributes(), NULL, encoded, state, session);
-    if (status != noErr) {
-        return status;
-    }
-    NSDictionary *settings = @{
-        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @YES,
-        (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
-        (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(FPS),
-        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(bitrate),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(gop),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(gop / (double)FPS),
-        (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
-        (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries: (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
-        (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction: (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
-        (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix: (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
-    };
-    status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)settings);
-    if (status == noErr && limit_rate) {
-        // Request 150% of the target average over 100 ms of decode time.
-        // Inspect measured sizes to see whether the encoder honored the request.
-        NSArray *limit = @[@(bitrate * 3 / 160), @0.1];
-        status = VTSessionSetProperty(*session, kVTCompressionPropertyKey_DataRateLimits,
-                                      (__bridge CFArrayRef)limit);
-    }
-    if (status == noErr) {
-        status = VTCompressionSessionPrepareToEncodeFrames(*session);
-    }
-    if (status == noErr) {
-        CFTypeRef active = NULL;
-        status = VTSessionCopyProperty(*session,
-            kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, kCFAllocatorDefault, &active);
-        bool hardware = status == noErr && active != NULL && CFEqual(active, kCFBooleanTrue);
-        if (active != NULL) {
-            CFRelease(active);
-        }
-        if (!hardware) {
-            fprintf(stderr, "Hardware H.264 encoding was not active.\n");
-            return kVTVideoEncoderNotAvailableNowErr;
-        }
-    }
-    return status;
 }
 
 static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, FrameSample *samples,
@@ -337,7 +282,7 @@ static bool run(int width, int height, uint32_t depth, size_t count, bool paced,
             goto cleanup;
         }
     }
-    OSStatus status = make_encoder(width, height, bitrate, gop, limit_rate, &state, &session);
+    OSStatus status = make_encoder(width, height, bitrate, gop, limit_rate ? 0.1 : 0, 1.5, BenchmarkAverage, encoded, &state, &session);
     if (status != noErr) {
         fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);
         goto cleanup;
