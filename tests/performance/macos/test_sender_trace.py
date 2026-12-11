@@ -48,3 +48,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("sender dependency skips 5", context)
         self.assertIn("receiver keyframe requests 0", context)
         self.assertNotIn("native output overflows", context)
+
+
+class KeyframeGapTests(unittest.TestCase):
+    def pair(self, frame, keyframe, age):
+        pull = trace.Event(frame / 1000, trace.PULL, {
+            "frame_id": frame * 1_000_000, "keyframe": keyframe,
+            "source_pts_ns": frame * 1_000_000, "encode_us": 21000,
+        })
+        write = completed(frame, age)
+        write.when = (frame + age) / 1000
+        return [pull, write]
+
+    def test_gap_class_and_no_wall_clock_subtraction(self):
+        events = (self.pair(100, True, 40) + self.pair(150, False, 20) +
+                  self.pair(175, False, 25) + self.pair(200, True, 75))
+        for event in events:
+            event.when = 1.0
+        gaps, periods, missing = trace.keyframe_write_gaps(events, 0, 2)
+        self.assertEqual([g.endpoint for g in gaps], ["following delta", "other delta", "keyframe"])
+        self.assertEqual([g.gap_ms for g in gaps], [30, 30, 75])
+        self.assertEqual([g.source_gap_ms for g in gaps], [50, 25, 25])
+        self.assertEqual((periods, missing), ([100], 0))
+
+    def test_ambiguous_or_missing_metadata_breaks_pair(self):
+        events = (self.pair(10, False, 0) + self.pair(20, True, 2) +
+                  self.pair(20, True, 4) + self.pair(80, False, 0) +
+                  self.pair(90, False, 0))
+        gaps, periods, skipped = trace.keyframe_write_gaps(events, 0, 1)
+        self.assertEqual(([g.gap_ms for g in gaps], periods, skipped), ([10], [], 2))
+
+    def test_write_before_phase_does_not_inflate_first_gap(self):
+        events = self.pair(10, False, 5) + self.pair(200, True, 8)
+        self.assertEqual(trace.keyframe_write_gaps(events, 0.1, 1), ([], [], 0))
