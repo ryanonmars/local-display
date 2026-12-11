@@ -8,10 +8,33 @@
 #endif
 
 @interface AdmissionTestCapture : LDDisplayCapture
+@property(atomic) bool deferNextCallback;
+@property(atomic) uintptr_t deferredToken;
+@property(nonatomic, strong) dispatch_semaphore_t deferred;
 - (void)submit:(int)index;
+- (void)failDeferredCallback;
 @end
 
 @implementation AdmissionTestCapture
+// Hold one completion without blocking a VideoToolbox callback thread. The
+// test can now deliver a newer source before a genuine submission fails.
+- (void)encoded:(uintptr_t)token status:(OSStatus)status flags:(VTEncodeInfoFlags)flags
+         sample:(CMSampleBufferRef)sample {
+    if (self.deferNextCallback) {
+        self.deferNextCallback = false;
+        self.deferredToken = token;
+        dispatch_semaphore_signal(self.deferred);
+    } else {
+        [super encoded:token status:status flags:flags sample:sample];
+    }
+}
+
+- (void)failDeferredCallback {
+    assert(self.deferredToken != 0);
+    [super encoded:self.deferredToken status:kVTVideoEncoderMalfunctionErr flags:0 sample:NULL];
+    self.deferredToken = 0;
+}
+
 - (void)submit:(int)index {
     dispatch_sync(_sampleQueue, ^{
         @autoreleasepool {
@@ -120,6 +143,53 @@ int main(void) {
         assert(recovered.captured == 33 && recovered.submitted == 5 && recovered.encoded == 5);
         assert(recovered.recovery_replays == 1 && recovered.force_keyframe_submissions == 2);
         assert(recovered.encoder_dropped == 0 && recovered.queue_dropped == 0);
+        // An independent decoder reset after the earlier write must recover
+        // even though the same static source has already been replayed.
+        ld_decoder_free(decoder);
+        decoder = ld_decoder_create();
+        [capture requestKeyframe];
+        assert([capture read:2000 output:&frame] == 1 && frame.keyframe);
+        decode_frame(decoder, frame, 33);
+        [capture writeCompleted:true];
+        assert([capture metrics].recovery_replays == 2);
+
+        // Fail an already submitted recovery after a fresh capture becomes
+        // available. Keep two access units in transport to exercise admission.
+        bool held[2];
+        for (int i = 34; i <= 35; i++) {
+            [capture submit:i];
+            assert([capture read:2000 output:&frame] == 1);
+            held[i-34] = frame.keyframe;
+            decode_frame(decoder, frame, i);
+        }
+        // Complete any sync samples so the next request represents a new loss.
+        for (int i = 0; i < 2; i++) {
+            if (held[i]) {
+                [capture writeCompleted:true];
+            }
+        }
+        capture.deferred = dispatch_semaphore_create(0);
+        capture.deferNextCallback = true;
+        [capture requestKeyframe];
+        assert(dispatch_semaphore_wait(capture.deferred, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        [capture submit:36];
+        [capture failDeferredCallback];
+        for (int i = 0; i < 2; i++) {
+            if (!held[i]) {
+                [capture writeCompleted:false];
+            }
+        }
+        assert([capture read:2000 output:&frame] == 1 && frame.keyframe);
+        decode_frame(decoder, frame, 36);
+        [capture writeCompleted:true];
+
+        // A failed static recovery with no newer source must terminate the
+        // session rather than leave the remote permanently waiting or spin.
+        capture.deferNextCallback = true;
+        [capture requestKeyframe];
+        assert(dispatch_semaphore_wait(capture.deferred, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) == 0);
+        [capture failDeferredCallback];
+        assert([capture read:100 output:&frame] == -1);
         [capture stop];
         ld_decoder_free(decoder);
         puts("PASS: bounded admission, latest image after congestion, decodable deltas, coalesced static recovery");
