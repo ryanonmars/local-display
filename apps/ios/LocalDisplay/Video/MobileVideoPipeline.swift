@@ -4,7 +4,32 @@ import Foundation
 import IOSurface
 import Metal
 import OSLog
+import QuartzCore
 import VideoToolbox
+
+// Snapshot and sort only when a diagnostic report is produced. No samples
+// contain frame payloads, coordinates, device identifiers or remote timestamps.
+struct MobileLatencySamples: Sendable {
+    private var values = [Int]()
+    private var count = 0
+    private var maximum = 0
+
+    mutating func append(seconds: Double) {
+        guard seconds.isFinite, seconds >= 0, seconds < 86400 else { return }
+        let us = Int(seconds * 1_000_000)
+        if values.count < 512 { values.append(us) } else { values[count % 512] = us }
+        count += 1
+        maximum = max(maximum, us)
+    }
+
+    func report() -> [String: Int] {
+        guard !values.isEmpty else { return ["count": 0] }
+        let sorted = values.sorted()
+        func percentile(_ p: Double) -> Int { sorted[Int(ceil(Double(sorted.count) * p)) - 1] }
+        return ["count": count, "recent_count": sorted.count, "p50_us": percentile(0.50),
+                "p95_us": percentile(0.95), "p99_us": percentile(0.99), "max_us": maximum]
+    }
+}
 
 struct MobileVideoStatistics: Sendable {
     var submitted: UInt64 = 0
@@ -22,12 +47,18 @@ final class MobileVideoPipeline: @unchecked Sendable {
     private let decoderLock = NSLock()
     private var decoder: MobileH264Decoder?
     let display = MobileVideoDisplay()
+    #if os(iOS)
+    let cursor = MobileCursorDisplay()
+    #endif
     let device = MTLCreateSystemDefaultDevice()
 
     func start(width: Int, height: Int) -> Bool {
         decoderLock.withLock {
             decoder = nil
             display.finish()
+            #if os(iOS)
+            cursor.finish()
+            #endif
             guard (320...4096).contains(width), (200...4096).contains(height),
                   width.isMultiple(of: 2), height.isMultiple(of: 2),
                   width * height <= 4096 * 2160, device != nil
@@ -36,6 +67,9 @@ final class MobileVideoPipeline: @unchecked Sendable {
             }
             decoder = MobileH264Decoder(width: width, height: height)
             display.start()
+            #if os(iOS)
+            cursor.start(width: width, height: height)
+            #endif
             return true
         }
     }
@@ -77,6 +111,9 @@ final class MobileVideoPipeline: @unchecked Sendable {
         decoderLock.withLock {
             decoder = nil
             display.finish()
+            #if os(iOS)
+            cursor.finish()
+            #endif
         }
     }
 }
@@ -259,11 +296,14 @@ final class MobileVideoDisplay: @unchecked Sendable {
     struct Drawing: Sendable {
         let picture: Picture
         let isNew: Bool
-        fileprivate let generation: UInt64
+        let generation: UInt64
+        let sampledOfferTime: Double?
     }
 
     private let lock = NSLock()
     private var counters = MobileVideoStatistics()
+    private var sampledPresentation = MobileLatencySamples()
+    private var sampledOfferTime: Double?
     private var latest: Picture?
     private var pending = false
     private var generation: UInt64 = 0
@@ -277,6 +317,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
         lock.withLock {
             generation &+= 1
             counters = MobileVideoStatistics()
+            sampledPresentation = MobileLatencySamples()
             latest = nil
             pending = false
             active = true
@@ -319,11 +360,22 @@ final class MobileVideoDisplay: @unchecked Sendable {
             if pending {
                 counters.dropped += 1
             }
+            sampledOfferTime = counters.decoded.isMultiple(of: 16) ? CACurrentMediaTime() : nil
             latest = picture
             pending = true
             return schedule()
         }
         notify?()
+    }
+
+    func presented(generation: UInt64, age: Double) {
+        lock.withLock {
+            if self.generation == generation { sampledPresentation.append(seconds: age) }
+        }
+    }
+
+    func presentationDiagnostics() -> [String: Int] {
+        lock.withLock { sampledPresentation }.report()
     }
 
     func recordDecoderDrop() {
@@ -342,7 +394,8 @@ final class MobileVideoDisplay: @unchecked Sendable {
             guard surface == token else { return nil }
             scheduled = false
             guard active, !inFlight, let picture = latest, pending || repaint else { return nil }
-            let drawing = Drawing(picture: picture, isNew: pending, generation: generation)
+            let drawing = Drawing(picture: picture, isNew: pending, generation: generation,
+                                  sampledOfferTime: pending ? sampledOfferTime : nil)
             pending = false
             inFlight = true
             return drawing

@@ -27,6 +27,7 @@ targets:
     platform: iOS
     sources:
       - ProductionSurface.swift
+      - ../../../apps/ios/LocalDisplay/Video/MobileCursor.swift
       - ../../../apps/ios/LocalDisplay/Video/MobileReceiverView.swift
     settings:
       base:

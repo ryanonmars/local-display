@@ -218,6 +218,11 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
     #else
     guard stage != .surface else { throw Usage("The production MTKView probe runs on iOS") }
     #endif
+    #if LOCAL_DISPLAY_RECEIVER_BENCH
+    let overlay = stage == .surface && CommandLine.arguments.contains("--cursor-overlay")
+    let cursorTimer = overlay ? surface.map { cursorFixture($0.cursor, width: width, height: height) } : nil
+    defer { cursorTimer?.cancel(); surface?.cursor.finish() }
+    #endif
     let initialThermal = ProcessInfo.processInfo.thermalState.rawValue
     let epoch = CACurrentMediaTime() + 0.1
     #if LOCAL_DISPLAY_RECEIVER_BENCH
@@ -263,6 +268,9 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
     result["thermal_initial"] = initialThermal
     result["thermal_final"] = ProcessInfo.processInfo.thermalState.rawValue
     #if LOCAL_DISPLAY_RECEIVER_BENCH
+    result["cursor_fixture_enabled"] = overlay
+    result["two_drawables"] = CommandLine.arguments.contains("--two-drawables")
+    result["immediate_draw"] = CommandLine.arguments.contains("--immediate-draw")
     result["foreground_interruptions"] = ReceiverSurfaceProbe.shared.interruptionCount
     if let surface {
         let probe = ReceiverSurfaceProbe.shared

@@ -173,6 +173,7 @@ final class ReceiverModel {
     }
 
     let preview: ReceiverPreview?
+    private static let logPresentationBenchmark = CommandLine.arguments.contains("--log-presentation-benchmark")
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var engine: MobileEngine?
     @ObservationIgnored private var foreground = false
@@ -470,7 +471,26 @@ final class ReceiverModel {
         case "statistics":
             if status.isShowingSession {
                 statistics = event.message
-                sessionDetailsJSON = event.statistics
+                if case .object(var details) = event.statistics {
+                    details["sampled_video_offer_to_drawable"] = .object(
+                        video.display.presentationDiagnostics().mapValues { .number(Double($0)) }
+                    )
+                    if let cursor = video.cursor.diagnostics() {
+                        details["cursor_position_callback_to_layer_update"] = .object(
+                            cursor.mapValues { .number(Double($0)) }
+                        )
+                    }
+                    sessionDetailsJSON = .object(details)
+                    if Self.logPresentationBenchmark {
+                        let keys = ["sampled_video_offer_to_drawable", "cursor_position_callback_to_layer_update"]
+                        let metrics = details.filter { keys.contains($0.key) }
+                        if let data = try? JSONEncoder().encode(metrics) {
+                            print("LOCAL_DISPLAY_PRESENTATION_REPORT " + String(decoding: data, as: UTF8.self))
+                        }
+                    }
+                } else {
+                    sessionDetailsJSON = event.statistics
+                }
             }
         case "disconnected":
             if case .failed = status { break }

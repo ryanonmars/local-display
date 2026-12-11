@@ -3,6 +3,8 @@
 # Mac: ./run.sh mac FIXTURE_DIR
 # Physical iPhone: DEVELOPMENT_TEAM=TEAM ./run.sh DEVICE_UDID FIXTURE_DIR
 # Set BENCH_HEIGHTS or BENCH_STAGES to run selected trials, e.g. BENCH_STAGES=surface.
+# For the phone surface stage, set BENCH_CURSOR_OVERLAY=1, BENCH_TWO_DRAWABLES=1,
+# or BENCH_IMMEDIATE_DRAW=1 for isolated A/B trials. Defaults reproduce production.
 # Generate the three synthetic fixtures with scripts/build-receiver-bench-fixtures.sh.
 # ios uses a separate development-only application and existing provisioning.
 set -euo pipefail
@@ -49,8 +51,14 @@ for height in "${heights[@]}"; do
             "$build/Build/Products/Release/MacReceiverBench.app/Contents/MacOS/MacReceiverBench" \
                 --fixtures "$fixtures" --height "$height" --stage "$stage"
         else
+            flags=(--stage "$stage" --height "$height" --exit-after-report)
+            if [[ $stage == surface ]]; then
+                [[ ${BENCH_CURSOR_OVERLAY:-0} == 1 ]] && flags+=(--cursor-overlay)
+                [[ ${BENCH_TWO_DRAWABLES:-0} == 1 ]] && flags+=(--two-drawables)
+                [[ ${BENCH_IMMEDIATE_DRAW:-0} == 1 ]] && flags+=(--immediate-draw)
+            fi
             xcrun devicectl device process launch --timeout 45 --device "$device" --terminate-existing \
-                --console "$bundle" -- --stage "$stage" --height "$height" --exit-after-report
+                --console "$bundle" -- "${flags[@]}"
         fi
     done
 done

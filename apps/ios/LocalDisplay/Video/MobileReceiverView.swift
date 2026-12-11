@@ -36,6 +36,8 @@ private final class PlaybackSurface: MTKView {
     var pipeline: MobileVideoPipeline?
     private var renderer: MobileMetalRenderer?
     private let surface = UUID()
+    private var cursorOverlay: MobileCursorOverlay?
+    private var cursorState: CursorSnapshot?
 
     func bind(_ pipeline: MobileVideoPipeline) {
         guard self.pipeline !== pipeline else { return }
@@ -49,6 +51,9 @@ private final class PlaybackSurface: MTKView {
         backgroundColor = .black
         isOpaque = true
         if let metalLayer = layer as? CAMetalLayer {
+            #if LOCAL_DISPLAY_RECEIVER_BENCH
+            if CommandLine.arguments.contains("--two-drawables") { metalLayer.maximumDrawableCount = 2 }
+            #endif
             metalLayer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
         }
         do {
@@ -59,22 +64,59 @@ private final class PlaybackSurface: MTKView {
             return
         }
         delegate = renderer
+        pipeline.cursor.attach(surface) { [weak self] in
+            DispatchQueue.main.async { [weak self] in self?.updateCursor() }
+        }
         pipeline.display.attach(surface) { [weak self] in
             DispatchQueue.main.async { [weak self] in
+                #if LOCAL_DISPLAY_RECEIVER_BENCH
+                if Self.immediateDraw {
+                    self?.draw()
+                    return
+                }
+                #endif
                 self?.setNeedsDisplay()
             }
         }
     }
 
+    #if LOCAL_DISPLAY_RECEIVER_BENCH
+    static let immediateDraw = CommandLine.arguments.contains("--immediate-draw")
+    #endif
+
     func unbind() {
         pipeline?.display.detach(surface)
+        pipeline?.cursor.detach(surface)
+        cursorState = nil
+        cursorOverlay?.remove()
+        cursorOverlay = nil
         pipeline = nil
         delegate = nil
         renderer = nil
     }
 
+    private func updateCursor() {
+        guard let cursor = pipeline?.cursor.take(surface) else { return }
+        cursorState = cursor
+        if cursor.shape != nil && cursorOverlay == nil {
+            cursorOverlay = MobileCursorOverlay(parent: layer)
+        }
+        if cursorOverlay?.update(window == nil ? nil : cursor, in: bounds) == true {
+            pipeline?.cursor.appliedPosition(cursor)
+            #if LOCAL_DISPLAY_RECEIVER_BENCH
+            ReceiverSurfaceProbe.shared.appliedCursor(sampleTime: cursor.sampleTime)
+            #endif
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        cursorOverlay?.update(window == nil ? nil : cursorState, in: bounds)
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        cursorOverlay?.update(window == nil ? nil : cursorState, in: bounds)
         if window != nil { setNeedsDisplay() }
     }
 }
@@ -189,6 +231,17 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         }
         #if LOCAL_DISPLAY_RECEIVER_BENCH
         if drawing.isNew { ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable) }
+        #endif
+        #if !targetEnvironment(simulator)
+        if let offeredAt = drawing.sampledOfferTime {
+            // The callback captures no pixel buffer, texture or window. The age
+            // is entirely in the receiver's monotonic clock domain.
+            let generation = drawing.generation
+            drawable.addPresentedHandler { [weak display] shown in
+                guard shown.presentedTime > 0 else { return }
+                display?.presented(generation: generation, age: shown.presentedTime - offeredAt)
+            }
+        }
         #endif
         command.present(drawable)
         display.submit(drawing)
