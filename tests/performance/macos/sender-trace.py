@@ -155,10 +155,18 @@ def report_values(report_windows, metrics):
 
 def report_context(capture, network):
     readings = []
-    for key, label in (("capture_dropped", "capture drop"), ("encoder_dropped", "encoder drop"),
-                       ("native_queue_dropped", "native encoded queue drop"), ("send_drops", "send drop/skip")):
-        deltas = [current[key] - previous[key] for previous, current in capture
-                  if key in previous and key in current and current[key] >= previous[key]]
+    for report_windows, key, label in (
+            (capture, "capture_dropped", "capture drop"),
+            (capture, "encoder_dropped", "encoder drop"),
+            (capture, "native_queue_dropped", "native encoded queue drop"),
+            (capture, "send_drops", "send drop/skip"),
+            (capture, "native_force_keyframe_submissions_total", "forced encoder submissions"),
+            (capture, "native_output_queue_full_events_total", "native output overflows"),
+            (capture, "native_output_dependency_skips_total", "native dependency skips"),
+            (capture, "send_queue_full_drops_total", "full sender queue drops"),
+            (capture, "send_dependency_skips_total", "sender dependency skips"),
+            (network, "remote_keyframe_requests_total", "receiver keyframe requests")):
+        deltas = [b[key] - a[key] for a, b in report_windows if key in a and key in b and b[key] >= a[key]]
         if deltas:
             readings.append(f"{label} {sum(deltas)}")
     for report_windows, key, label in ((capture, "sc_complete_pts_gaps_over_24_ms", "complete PTS gaps >24 ms"),

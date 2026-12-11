@@ -36,3 +36,15 @@ class WriteFreshnessTests(unittest.TestCase):
         peaks, _, span, _ = trace.write_freshness(
             [completed(100, 5), trace.Event(0, trace.WRITE, {}), completed(200, 5)])
         self.assertEqual((peaks, span), ([], 0))
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_distinguishes_full_queue_from_dependency_skips_and_peer_requests(self):
+        capture = [({"send_queue_full_drops_total": 2, "send_dependency_skips_total": 4},
+                    {"send_queue_full_drops_total": 3, "send_dependency_skips_total": 9})]
+        network = [({"remote_keyframe_requests_total": 0}, {"remote_keyframe_requests_total": 0})]
+        context = trace.report_context(capture, network)
+        self.assertIn("full sender queue drops 1", context)
+        self.assertIn("sender dependency skips 5", context)
+        self.assertIn("receiver keyframe requests 0", context)
+        self.assertNotIn("native output overflows", context)
