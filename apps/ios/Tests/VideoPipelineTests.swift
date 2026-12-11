@@ -18,6 +18,74 @@ final class VideoPipelineTests: XCTestCase {
         )
     }
 
+    func testLatencySamplesAreBoundedAndPreserveSessionMaximum() {
+        var samples = MobileLatencySamples()
+        samples.append(seconds: .nan)
+        samples.append(seconds: -1)
+        XCTAssertEqual(samples.report(), ["count": 0])
+        samples.append(seconds: 0.5)
+        for _ in 0..<1000 { samples.append(seconds: 0.002) }
+        XCTAssertEqual(samples.report(), ["count": 1001, "recent_count": 512,
+                                         "p50_us": 2000, "p95_us": 2000, "p99_us": 2000, "max_us": 500000])
+    }
+
+    @MainActor
+    func testCursorGeometryCoalescingAndLifecycle() throws {
+        let cursor = MobileCursorDisplay()
+        let token = UUID()
+        final class WakeCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var count = 0
+            func wake() { lock.withLock { count += 1 } }
+            var value: Int { lock.withLock { count } }
+        }
+        let counter = WakeCounter()
+        cursor.attach(token) { counter.wake() }
+        cursor.start(width: 1920, height: 1080)
+        cursor.setShape(revision: 1, rgba: Data(repeating: 255, count: 16 * 16 * 4),
+                        width: 16, height: 16, widthFraction: 0.05, heightFraction: 0.10,
+                        hotspotX: 0.01, hotspotY: 0.02)
+        for i in 0...50 {
+            cursor.setPosition(revision: 1, x: Double(i) / 100, y: 0.25, visible: true)
+        }
+        XCTAssertEqual(counter.value, 1)
+        let state = try XCTUnwrap(cursor.take(token))
+        let bounds = CGRect(x: 0, y: 0, width: 320, height: 600)
+        let layout = try XCTUnwrap(state.geometry(in: bounds))
+        XCTAssertEqual(layout.viewport, CGRect(x: 0, y: 210, width: 320, height: 180))
+        XCTAssertEqual(layout.image.minX, 156.8, accuracy: 0.001)
+        XCTAssertEqual(layout.image.minY, 41.4, accuracy: 0.001)
+        XCTAssertEqual(layout.image.size, CGSize(width: 16, height: 18))
+
+        let parent = CALayer()
+        let overlay = MobileCursorOverlay(parent: parent)
+        overlay.update(state, in: bounds)
+        let clip = try XCTUnwrap(parent.sublayers?.first)
+        XCTAssertFalse(clip.isHidden)
+        XCTAssertNotNil(clip.sublayers?.first?.contents)
+        XCTAssertTrue(clip.masksToBounds)
+        cursor.appliedPosition(state)
+        XCTAssertEqual(cursor.diagnostics()?["count"], 1)
+        XCTAssertEqual(cursor.diagnostics()?["position_callbacks"], 51)
+        cursor.detach(token)
+        let next = UUID()
+        cursor.attach(next) {}
+        XCTAssertNil(cursor.take(token))
+        cursor.setPosition(revision: 2, x: 0.5, y: 0.5, visible: true)
+        overlay.update(cursor.take(next), in: bounds)
+        XCTAssertTrue(clip.isHidden)
+        cursor.setPosition(revision: 1, x: 0.5, y: 0.5, visible: true)
+        cursor.setPosition(revision: 1, x: 0, y: 0, visible: false)
+        XCTAssertNil(cursor.take(next)?.position)
+        cursor.finish()
+        overlay.update(cursor.take(next), in: bounds)
+        XCTAssertNil(clip.sublayers?.first?.contents)
+        overlay.remove()
+        XCTAssertNil(clip.superlayer)
+        cursor.setPosition(revision: 1, x: 0.5, y: 0.5, visible: true)
+        XCTAssertNil(cursor.take(next)?.position)
+    }
+
     func testNegotiatedDimensionsBoundDecoderAllocation() {
         let pipeline = MobileVideoPipeline()
         XCTAssertFalse(pipeline.start(width: 4096, height: 4096))
@@ -69,6 +137,13 @@ final class VideoPipelineTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertEqual(pipeline.statistics().submitted, 1)
+        // Cursor-only updates must leave the last Metal desktop drawable alone.
+        pipeline.cursor.setShape(revision: 1, rgba: Data(repeating: 255, count: 4),
+                                 width: 1, height: 1, widthFraction: 0.01, heightFraction: 0.01,
+                                 hotspotX: 0, hotspotY: 0)
+        for i in 0...100 {
+            pipeline.cursor.setPosition(revision: 1, x: Double(i) / 100, y: 0.5, visible: true)
+        }
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertEqual(pipeline.statistics().submitted, 1)
     }
