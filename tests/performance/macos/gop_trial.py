@@ -69,7 +69,9 @@ def read_host(path):
             fid = int(v["frame_id"])
             if "host pulled encoded frame " in line:
                 # A static recovery can reuse a capture ID. Omit ambiguous joins.
-                pulled[fid] = None if fid in pulled else (v["keyframe"] == "true", int(v["encode_us"]))
+                pulled[fid] = None if fid in pulled else (
+                    v["keyframe"] == "true", int(v["encode_us"]),
+                    int(v["source_pts_ns"]) if "source_pts_ns" in v else None)
             else:
                 age = v.get("capture_to_write_start_us")
                 write = int(v["quic_write_us"])
@@ -128,6 +130,30 @@ def gaps_by_keyframe(frames, stage):
             label = "other delta"
         groups[label].append(((second - first) / 1000, second))
     return groups, out_of_order
+
+
+def off_sync_holds(rows, pulled, written, threshold_ms):
+    """Join ordinary drawable holds to both endpoints' *own* clock intervals."""
+    groups, _ = gaps_by_keyframe(rows, "presented_us")
+    endings = {end for gap, end in groups["other delta"] if gap >= threshold_ms}
+    displayed = sorted((f for f in rows if "presented_us" in f.times),
+                       key=lambda f: f.times["presented_us"])
+    for a, b in zip(displayed, displayed[1:]):
+        drawable_ms = (b.times["presented_us"] - a.times["presented_us"]) / 1000
+        if b.times["presented_us"] not in endings or b.sequence <= a.sequence or drawable_ms < threshold_ms:
+            continue
+        pa, pb = pulled.get(a.capture), pulled.get(b.capture)
+        wa, wb = written.get(a.capture), written.get(b.capture)
+        yield {
+            "ending_capture_id": b.capture,
+            "input_steps": b.sequence - a.sequence,
+            "source_pts_ms": (pb[2] - pa[2]) / 1e6 if pa and pb and None not in (pa[2], pb[2]) else None,
+            "capture_id_ms": (b.capture - a.capture) / 1e6,
+            "write_ms": (wb[0] - wa[0]) / 1000 if wa and wb else None,
+            "read_ms": (b.times["receiver_read_elapsed_us"] - a.times["receiver_read_elapsed_us"]) / 1000
+            if "receiver_read_elapsed_us" in a.times and "receiver_read_elapsed_us" in b.times else None,
+            "drawable_ms": drawable_ms,
+        }
 
 
 def midpoint_presentations(frames):
@@ -262,6 +288,8 @@ def main():
     p.add_argument("--trim", type=float, default=2)
     p.add_argument("--pool", action="append", default=[], metavar="PHASE,PHASE",
                    help="pool named blocks after checking their actual GOP and rate policy")
+    p.add_argument("--off-sync-holds", action="store_true",
+                   help="trace ordinary delta drawable gaps of at least 80 ms back to their source timestamps")
     args = p.parse_args()
     try:
         phases, pulled, written = read_host(args.host)
@@ -273,6 +301,12 @@ def main():
               "Drawable timing uses the device compositor timestamp.")
         for phase in phases:
             summarize(phase, rows, pulled, written, args.trim)
+            if args.off_sync_holds:
+                selected = [f for f in rows if phase.start + args.trim * 1e9 <= f.capture < phase.end - args.trim * 1e9]
+                for hold in off_sync_holds(selected, pulled, written, 80):
+                    print("  Off-sync hold: " + " ".join(
+                        f"{key}={value:.2f}" if isinstance(value, float) else f"{key}={value}"
+                        for key, value in hold.items()))
         for pool in args.pool:
             print_pool(phases, rows, pool.split(","), args.trim)
     except (OSError, ValueError, KeyError) as error:
