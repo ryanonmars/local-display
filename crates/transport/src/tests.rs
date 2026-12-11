@@ -181,3 +181,15 @@ async fn interactive_pairing_requires_both_confirmations_and_returns_exact_pins(
         }
     }
 }
+
+#[tokio::test]
+async fn normal_streaming_connection_keeps_datagrams_disabled() {
+    let host = Identity::generate().unwrap();
+    let receiver = Identity::generate().unwrap();
+    let tx = endpoint(&host, &receiver);
+    let rx = endpoint(&receiver, &host);
+    let (server, client) =
+        tokio::try_join!(tx.accept(), rx.connect(tx.local_addr().unwrap())).unwrap();
+    assert!(server.0.max_datagram_size().is_none());
+    assert!(client.0.max_datagram_size().is_none());
+}
