@@ -74,3 +74,16 @@ class GOPTrialTests(unittest.TestCase):
                  (120, False, 400_000), (210, True, 520_000)], 1)
         ]
         self.assertEqual(trial.midpoint_presentations(frames), [20])
+
+    def test_off_sync_holds_compare_same_clock_and_exclude_sync(self):
+        frames = [trial.Frame(i, i * 100_000_000, i == 3, 1, 0,
+                              {"presented_us": 500_000 + i * 83_333,
+                               "receiver_read_elapsed_us": 100 + i * 70_000})
+                  for i in range(1, 4)]
+        pulls = {f.capture: (f.keyframe, 0, i * 66_666_666) for i, f in enumerate(frames)}
+        holds = list(trial.off_sync_holds(frames, pulls, {}, 80))
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(holds[0]["input_steps"], 1)
+        self.assertAlmostEqual(holds[0]["source_pts_ms"], 66.666666)
+        self.assertEqual(holds[0]["read_ms"], 70)
+        self.assertIsNone(holds[0]["write_ms"])
