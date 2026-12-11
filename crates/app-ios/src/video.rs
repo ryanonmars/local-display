@@ -46,6 +46,25 @@ impl NativeSink {
 }
 
 impl Sink for NativeSink {
+    fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
+        use display_transport::cursor::Event;
+        let context = self.callbacks.context;
+        let position = self.callbacks.cursor_position?;
+        let shape = self.callbacks.cursor_shape?;
+        Some(Box::new(move |event| match event {
+            Event::Position(p) => position(context, p.revision, p.x, p.y, p.visible),
+            Event::Shape(s) => shape(
+                context,
+                s.revision,
+                s.width,
+                s.height,
+                s.geometry.as_ptr(),
+                s.rgba.as_ptr(),
+                s.rgba.len(),
+            ),
+        }))
+    }
+
     fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
         let unit = AccessUnit::parse(&frame.bytes)?;
         if frame.keyframe == unit.sps.is_empty() {

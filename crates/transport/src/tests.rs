@@ -193,3 +193,122 @@ async fn normal_streaming_connection_keeps_datagrams_disabled() {
     assert!(server.0.max_datagram_size().is_none());
     assert!(client.0.max_datagram_size().is_none());
 }
+
+fn with_cursor(local: &Identity, peer: &Identity) -> PairedEndpoint {
+    let certificate = peer.certificate_der();
+    PairedEndpoint::bind_cursor_capable(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        local,
+        &TrustedPeer::verify(certificate, fingerprint(certificate)).unwrap(),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn cursor_requires_bilateral_capability_and_preserves_statistics() {
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    for (server, client, expected) in [
+        (with_cursor(&a, &b), with_cursor(&b, &a), true),
+        (endpoint(&a, &b), with_cursor(&b, &a), false),
+        (with_cursor(&a, &b), endpoint(&b, &a), false),
+    ] {
+        let (server, client) = tokio::join!(
+            server.accept(),
+            client.connect(server.local_addr().unwrap())
+        );
+        for peer in [server.unwrap(), client.unwrap()] {
+            assert_eq!(peer.supports_cursor(), expected);
+            assert!(peer.supports_session_statistics());
+        }
+    }
+}
+
+#[tokio::test]
+async fn cursor_filters_reordered_positions_and_expires_a_lost_hide() {
+    use cursor::{Event, Position, Shape};
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let server = with_cursor(&a, &b);
+    let client = with_cursor(&b, &a);
+    let (server, client) = tokio::join!(
+        server.accept(),
+        client.connect(server.local_addr().unwrap())
+    );
+    let (server, client) = (server.unwrap(), client.unwrap());
+    let expected = Position {
+        revision: 1,
+        sequence: 4,
+        visible: true,
+        x: 123,
+        y: 456,
+    };
+    let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+    let listener = tokio::spawn(async move {
+        let _ = cursor::receive(&client, |event| {
+            let _ = events.send(event);
+        })
+        .await;
+    });
+    let mut stream = server.open_video().await.unwrap();
+    let shape = Shape {
+        revision: 1,
+        width: 2,
+        height: 3,
+        geometry: [0.03, 0.04, 0.01, 0.02],
+        rgba: vec![127; 24],
+    };
+    cursor::write_shape(&mut stream, &shape).await.unwrap();
+    assert!(
+        matches!(timeout(TIMEOUT,received.recv()).await.unwrap(),Some(Event::Shape(s)) if s==shape)
+    );
+    cursor::send_position(&server, expected).unwrap();
+    assert!(
+        matches!(timeout(TIMEOUT,received.recv()).await.unwrap(),Some(Event::Position(p)) if p==expected)
+    );
+    cursor::send_position(
+        &server,
+        Position {
+            sequence: 2,
+            x: 300,
+            ..expected
+        },
+    )
+    .unwrap();
+    let hidden = Position {
+        visible: false,
+        ..expected
+    };
+    assert!(
+        matches!(timeout(TIMEOUT,received.recv()).await.unwrap(),Some(Event::Position(p)) if p==hidden)
+    );
+    // A missing shape can't display an old glyph. Matching geometry on the
+    // ordered stream can restore the leased latest location.
+    let pending = Position {
+        revision: 2,
+        sequence: 5,
+        ..expected
+    };
+    cursor::send_position(&server, pending).unwrap();
+    assert!(
+        matches!(timeout(TIMEOUT,received.recv()).await.unwrap(),Some(Event::Position(p)) if p.sequence==5 && !p.visible)
+    );
+    cursor::write_shape(
+        &mut stream,
+        &Shape {
+            revision: 2,
+            ..shape
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        timeout(TIMEOUT, received.recv()).await.unwrap(),
+        Some(Event::Shape(_))
+    ));
+    assert!(
+        matches!(timeout(TIMEOUT,received.recv()).await.unwrap(),Some(Event::Position(p)) if p==pending)
+    );
+    server.close();
+    timeout(TIMEOUT, listener).await.unwrap().unwrap();
+}

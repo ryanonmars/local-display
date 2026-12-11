@@ -3,6 +3,7 @@
 //! Identity storage and the out-of-band exchange belong to the application. mDNS
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
+pub mod cursor;
 #[cfg(feature = "media-probe")]
 pub mod media_probe;
 pub mod pairing;
@@ -30,6 +31,7 @@ use zeroize::Zeroize;
 const TLS_NAME: &str = "local-display.invalid";
 const ALPN: &[u8] = b"local-display/1";
 const STATISTICS_ALPN: &[u8] = b"local-display/1+stats";
+const CURSOR_ALPN: &[u8] = b"local-display/1+stats+cursor1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Identity {
@@ -126,6 +128,25 @@ impl PairedEndpoint {
         peer: &TrustedPeer,
     ) -> Result<Self, TransportError> {
         Self::bind_protocols(local, identity, peer, &[STATISTICS_ALPN, ALPN])
+    }
+
+    pub fn bind_cursor_capable(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+    ) -> Result<Self, TransportError> {
+        Self::bind_with_transport(
+            local,
+            identity,
+            peer,
+            &[CURSOR_ALPN, STATISTICS_ALPN, ALPN],
+            |transport| {
+                transport
+                    .max_concurrent_uni_streams(2_u8.into())
+                    .datagram_receive_buffer_size(Some(64))
+                    .datagram_send_buffer_size(64);
+            },
+        )
     }
 
     fn bind_protocol(
@@ -261,11 +282,19 @@ pub struct PathMetrics {
 }
 
 impl PeerConnection {
-    pub fn supports_session_statistics(&self) -> bool {
+    fn negotiated(&self, protocol: &[u8]) -> bool {
         self.0
             .handshake_data()
             .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
-            .is_some_and(|data| data.protocol.as_deref() == Some(STATISTICS_ALPN))
+            .is_some_and(|data| data.protocol.as_deref() == Some(protocol))
+    }
+
+    pub fn supports_session_statistics(&self) -> bool {
+        self.negotiated(STATISTICS_ALPN) || self.negotiated(CURSOR_ALPN)
+    }
+
+    pub fn supports_cursor(&self) -> bool {
+        self.negotiated(CURSOR_ALPN) && self.0.max_datagram_size().is_some_and(|size| size >= 17)
     }
 
     pub async fn open_control(&self) -> Result<(SendStream, RecvStream), TransportError> {

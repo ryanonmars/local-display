@@ -26,6 +26,9 @@ typedef struct {
     void (*stats)(void *context, bool include_resources, LDVideoStatistics *out);
     void (*finish_video)(void *context);
     void (*release)(void *context);
+    void (*cursor_shape)(void *context, uint32_t revision, uint16_t width, uint16_t height,
+                         const float *geometry, const uint8_t *rgba, size_t count);
+    void (*cursor_position)(void *context, uint32_t revision, uint16_t x, uint16_t y, bool visible);
 } LDCallbacks;
 
 // On success owns the context and calls release when the worker has exited.

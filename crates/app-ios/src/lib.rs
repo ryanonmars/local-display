@@ -34,6 +34,8 @@ pub struct Callbacks {
     stats: extern "C" fn(*mut c_void, bool, *mut VideoStatistics),
     finish_video: extern "C" fn(*mut c_void),
     release: extern "C" fn(*mut c_void),
+    cursor_shape: Option<extern "C" fn(*mut c_void, u32, u16, u16, *const f32, *const u8, usize)>,
+    cursor_position: Option<extern "C" fn(*mut c_void, u32, u16, u16, bool)>,
 }
 
 // SAFETY: The foreign caller transfers this owned context to one worker. All

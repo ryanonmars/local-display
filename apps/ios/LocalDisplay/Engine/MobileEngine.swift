@@ -298,6 +298,20 @@ private final class NativeHandle: @unchecked Sendable {
             release: { ctx in
                 guard let ctx else { return }
                 Unmanaged<NativeContext>.fromOpaque(ctx).release()
+            },
+            cursor_shape: { ctx, revision, width, height, geometry, rgba, count in
+                guard let ctx, let geometry, let rgba else { return }
+                Unmanaged<NativeContext>.fromOpaque(ctx).takeUnretainedValue().video.cursor.setShape(
+                    revision: revision, rgba: Data(bytes: rgba, count: count),
+                    width: Int(width), height: Int(height), widthFraction: Double(geometry[0]),
+                    heightFraction: Double(geometry[1]), hotspotX: Double(geometry[2]), hotspotY: Double(geometry[3])
+                )
+            },
+            cursor_position: { ctx, revision, x, y, visible in
+                guard let ctx else { return }
+                Unmanaged<NativeContext>.fromOpaque(ctx).takeUnretainedValue().video.cursor.setPosition(
+                    revision: revision, x: Double(x) / 65535, y: Double(y) / 65535, visible: visible
+                )
             }
         )
         guard let handle = ld_receiver_create(path, name, ipad, automatic, canReceive, callbacks) else {
