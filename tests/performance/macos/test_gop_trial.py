@@ -65,3 +65,12 @@ class GOPTrialTests(unittest.TestCase):
         self.assertEqual(groups["presented_us"]["near sync"], [1, 90])
         self.assertEqual((periods, stalls), ([], []))
         self.assertEqual(outcomes["inputs"], 4)
+
+    def test_midpoint_uses_source_time_and_actual_drawable_outputs(self):
+        frames = [
+            trial.Frame(i, capture, is_key, 10, 0, {"presented_us": stamp} if stamp else {})
+            for i, (capture, is_key, stamp) in enumerate(
+                [(10, True, 300_000), (100, False, 380_000), (110, False, None),
+                 (120, False, 400_000), (210, True, 520_000)], 1)
+        ]
+        self.assertEqual(trial.midpoint_presentations(frames), [20])

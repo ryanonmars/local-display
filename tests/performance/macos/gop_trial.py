@@ -130,6 +130,21 @@ def gaps_by_keyframe(frames, stage):
     return groups, out_of_order
 
 
+def midpoint_presentations(frames):
+    """Drawable gap spanning the midpoint in source time between two actual keys."""
+    keys = [f.capture for f in frames if f.keyframe]
+    midpoints = [(a + b) // 2 for a, b in zip(keys, keys[1:]) if a < b]
+    outputs = sorted((f.times["presented_us"], f.capture) for f in frames if "presented_us" in f.times)
+    gaps = []
+    i = 0
+    for (t, capture), (next_t, next_capture) in zip(outputs, outputs[1:]):
+        while i < len(midpoints) and midpoints[i] <= next_capture:
+            if capture < midpoints[i]:
+                gaps.append((next_t - t) / 1000)
+            i += 1
+    return gaps
+
+
 def summarize(phase, frames, pulled, written, trim):
     start, end = phase.start + round(trim * 1e9), phase.end - round(trim * 1e9)
     rows = [f for f in frames if start <= f.capture < end]
@@ -137,6 +152,7 @@ def summarize(phase, frames, pulled, written, trim):
         raise ValueError(f"phase {phase.name} lacks a contiguous range of receiver input")
     left_ms = (rows[0].capture - start) / 1e6
     right_ms = (end - rows[-1].capture) / 1e6
+    midpoint_gaps = midpoint_presentations(rows)
     keys = [f for f in rows if f.keyframe]
     periods = [(b.capture - a.capture) / 1e6 for a, b in zip(keys, keys[1:])]
     submitted = [f for f in rows if "submit_us" in f.times]
@@ -148,6 +164,9 @@ def summarize(phase, frames, pulled, written, trim):
           f"{dict(Counter(str(f.recording) for f in submitted))} (-1 unknown, 0 inactive, 1 active)")
     print(f"  Sync frames {len(keys)}, capture-ID spacing ms {distribution(periods)}, "
           f"keyframe kB {distribution([f.size / 1000 for f in keys])}")
+    print(f"  Drawable gaps spanning the source-time midpoint of successive actual keys ms "
+          f"{distribution(midpoint_gaps)}; >=50ms {sum(d >= 50 for d in midpoint_gaps)}/{len(midpoint_gaps)}, "
+          f">=80ms {sum(d >= 80 for d in midpoint_gaps)}/{len(midpoint_gaps)}")
     print("  Outcomes: " + ", ".join(f"{k} {sum(k in f.times for f in rows)}"
                                      for k in ("decoded_us", "submit_us", "presented_us")))
     for key in (True, False):
