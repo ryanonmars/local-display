@@ -134,9 +134,10 @@ static bool restartDecoder(Packet *packets, int start) {
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc != 3 || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440")) ||
-        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "slice16k") &&
+        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "cap100") && strcmp(argv[2], "cap100x2") &&
+         strcmp(argv[2], "slice16k") &&
          strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr"))) {
-        fprintf(stderr, "Usage: encoder-recovery 1080|1440 ordinary|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
+        fprintf(stderr, "Usage: encoder-recovery 1080|1440 ordinary|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
         return 2;
     }
     int height = atoi(argv[1]), width = height * 16 / 9;
@@ -165,6 +166,12 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:@1} mutableCopy];
     if (ltr) settings[(__bridge id)kVTCompressionPropertyKey_EnableLTR] = @YES;
     status = VTSessionSetProperties(encoder, (__bridge CFDictionaryRef)settings);
+    if (!status && !strncmp(argv[2], "cap100", 6)) {
+        double peak = !strcmp(argv[2], "cap100x2") ? 2.0 : 1.5;
+        NSArray *limit = @[@((uint64_t)(width * height * 6 * peak * 0.1 / 8)), @0.1];
+        status = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_DataRateLimits,
+                                      (__bridge CFArrayRef)limit);
+    }
     if (!status && strstr(argv[2], "slice16k")) {
         status = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxH264SliceBytes,
                                       (__bridge CFNumberRef)@(16 * 1024));
