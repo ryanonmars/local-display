@@ -42,6 +42,8 @@ pub struct CaptureMetrics {
     pub force_keyframe_submissions: u64,
     pub output_queue_full_events: u64,
     pub output_dependency_skips: u64,
+    pub raw_replaced: u64,
+    pub recovery_replays: u64,
 }
 
 #[derive(Debug)]
@@ -110,6 +112,7 @@ unsafe extern "C" {
     fn ld_capture_start(config: *const CaptureConfig, output: *mut *mut c_void) -> c_int;
     fn ld_capture_stop(handle: *mut c_void);
     fn ld_capture_read(handle: *mut c_void, wait_ms: u32, output: *mut NativeFrame) -> c_int;
+    fn ld_capture_write_completed(handle: *mut c_void, keyframe: bool);
     fn ld_capture_request_keyframe(handle: *mut c_void);
     fn ld_capture_metrics(handle: *mut c_void, output: *mut CaptureMetrics);
     fn ld_decoder_create() -> *mut c_void;
@@ -228,6 +231,12 @@ impl Capture {
             }
             _ => Err(StreamError::CaptureStopped),
         }
+    }
+
+    /// Release the encoder admission slot after the complete media write.
+    pub fn write_completed(&self, keyframe: bool) {
+        // SAFETY: Capture is live and the reservation is updated under its native lock.
+        unsafe { ld_capture_write_completed(self.0.as_ptr(), keyframe) };
     }
 
     pub fn request_keyframe(&self) {

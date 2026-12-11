@@ -11,7 +11,6 @@
 
 enum {
     MaxAccessUnit = 8 * 1024 * 1024,
-    MaxOutputFrames = 3,
     MaxEncoderFrames = 3,
 };
 
@@ -45,6 +44,8 @@ typedef struct {
     uint64_t force_keyframe_submissions;
     uint64_t output_queue_full_events;
     uint64_t output_dependency_skips;
+    uint64_t raw_replaced;
+    uint64_t recovery_replays;
 } LDCaptureMetrics;
 
 unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
@@ -220,13 +221,30 @@ API_AVAILABLE(macos(12.3))
     uintptr_t _lastOutputToken;
     bool _stopping;
     bool _failed;
-    bool _forceIDR;
+    // All stages share three reservations, including completed frames already
+    // handed to the network writer. One replaceable raw source waits outside
+    // this budget. Its lifetime is independent of SC's sample attachments.
+    NSUInteger _inTransport;
+    NSUInteger _syncFramesInTransport;
+    CVImageBufferRef _latestPixels;
+    LDPendingFrame _latestTiming;
+    CMTime _latestPts;
+    CMTime _latestDuration;
+    CMTime _lastSubmissionPts;
+    bool _newSource;
+    bool _drainScheduled;
+    uintptr_t _recoveryToken;
+    uint64_t _lastReplayedCapture;
     bool _waitingForIDR;
 }
 - (int)start:(LDCaptureConfig)config;
 - (void)stop;
 - (int)read:(uint32_t)waitMs output:(LDNativeFrame *)output;
 - (void)requestKeyframe;
+- (void)writeCompleted:(bool)keyframe;
+- (void)consumeScreenSample:(CMSampleBufferRef)sample;
+- (void)drainLatest;
+- (void)scheduleDrainLocked;
 - (LDCaptureMetrics)metrics;
 - (void)encoded:(uintptr_t)token status:(OSStatus)status flags:(VTEncodeInfoFlags)flags sample:(CMSampleBufferRef)sample;
 @end
@@ -247,9 +265,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         return nil;
     }
     _lock = [NSCondition new];
-    _frames = [NSMutableArray arrayWithCapacity:MaxOutputFrames];
+    _frames = [NSMutableArray arrayWithCapacity:MaxEncoderFrames];
     _sampleQueue = dispatch_queue_create("local-display.screen-capture", DISPATCH_QUEUE_SERIAL);
-    _forceIDR = true;
     _waitingForIDR = true;
     return self;
 }
@@ -375,6 +392,10 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     [_lock lock];
     _stopping = true;
     [_frames removeAllObjects];
+    if (_latestPixels != NULL) {
+        CVPixelBufferRelease(_latestPixels);
+        _latestPixels = NULL;
+    }
     [_lock broadcast];
     [_lock unlock];
 
@@ -407,18 +428,61 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     [_lock unlock];
 }
 
-// Caller holds _lock. Dropping any encoded dependency requires restarting at an IDR.
+// Caller holds _lock. Already enqueued transport frames keep their ordering.
+// Discard native dependencies only after an actual loss or peer request.
 - (void)discardDependencies {
     _metrics.queue_dropped += _frames.count;
     [_frames removeAllObjects];
     _waitingForIDR = true;
-    _forceIDR = true;
+    _recoveryToken = 0;
+    [self scheduleDrainLocked];
 }
 
 - (void)requestKeyframe {
     [_lock lock];
-    [self discardDependencies];
+    if (!_waitingForIDR) {
+        // A queued sync sample already repairs the receiver before subsequent
+        // deltas. Avoid discarding it in response to a duplicate request.
+        bool syncQueued = _syncFramesInTransport != 0;
+        for (LDEncodedBuffer *frame in _frames) {
+            syncQueued |= frame.keyframe;
+        }
+        if (!syncQueued) {
+            _lastReplayedCapture = 0;
+            [self discardDependencies];
+        }
+    }
     [_lock unlock];
+}
+
+// Called after Quinn has accepted one complete access unit. No encoded frame
+// is discarded merely because the sender took longer than a refresh period.
+- (void)writeCompleted:(bool)keyframe {
+    [_lock lock];
+    NSAssert(_inTransport > 0, @"unbalanced video write completion");
+    _inTransport--;
+    if (keyframe) {
+        NSAssert(_syncFramesInTransport > 0, @"unbalanced sync sample write completion");
+        _syncFramesInTransport--;
+    }
+    [self scheduleDrainLocked];
+    [_lock unlock];
+}
+
+// Caller holds the lock. All submissions, including write-triggered resumes,
+// must occur on the serial sample queue.
+- (void)scheduleDrainLocked {
+    if (!_drainScheduled && !_stopping && !_failed && _latestPixels != NULL &&
+        (_newSource || (_waitingForIDR && !_recoveryToken &&
+                        _lastReplayedCapture != _latestTiming.capturedNs))) {
+        _drainScheduled = true;
+        dispatch_async(_sampleQueue, ^{
+            [self->_lock lock];
+            self->_drainScheduled = false;
+            [self->_lock unlock];
+            [self drainLatest];
+        });
+    }
 }
 
 - (LDCaptureMetrics)metrics {
@@ -450,6 +514,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         return 0;
     }
     [_frames removeObjectAtIndex:0];
+    _inTransport++;
+    _syncFramesInTransport += frame.keyframe;
     *output = (LDNativeFrame) {
         .data = (__bridge_retained CFDataRef)frame.data,
         .captured_ns = frame.timing.capturedNs,
@@ -465,10 +531,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
     (void)stream;
-    if (type != SCStreamOutputTypeScreen) {
-        return;
+    if (type == SCStreamOutputTypeScreen) {
+        [self consumeScreenSample:sample];
     }
+}
 
+- (void)consumeScreenSample:(CMSampleBufferRef)sample {
     @autoreleasepool {
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSDictionary *metadata = attachments != NULL && CFArrayGetCount(attachments) > 0
@@ -514,40 +582,81 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             _metrics.complete_gap_count++;
             _metrics.complete_gaps_over_24_ms += frameGapNs > 24 * NSEC_PER_MSEC;
         }
-        LDPendingFrame *slot = NULL;
-        for (size_t i = 0; i < MaxEncoderFrames; i++) {
-            if (_pending[i].token == 0) {
-                slot = &_pending[i];
-                break;
-            }
-        }
-        if (slot == NULL) {
+        if (_newSource) {
+            _metrics.raw_replaced++;
             _metrics.capture_dropped++;
-            [_lock unlock];
-            return;
         }
-        uintptr_t token = ++_nextToken;
-        *slot = (LDPendingFrame) {
-            .token = token,
-            .capturedNs = captured,
-            .sourcePtsNs = ptsNs,
-            .captureDelayNs = captureDelayNs,
-            .encodeStartedNs = ld_media_monotonic_ns(),
+        CVPixelBufferRetain(pixels);
+        if (_latestPixels != NULL) {
+            CVPixelBufferRelease(_latestPixels);
+        }
+        _latestPixels = pixels;
+        _latestTiming = (LDPendingFrame){
+            .capturedNs = captured, .sourcePtsNs = ptsNs, .captureDelayNs = captureDelayNs,
         };
-        _metrics.submitted++;
-        bool forceIDR = _forceIDR;
-        _metrics.force_keyframe_submissions += forceIDR;
-        _forceIDR = false;
+        _latestPts = pts;
+        _latestDuration = CMSampleBufferGetDuration(sample);
+        _newSource = true;
         [_lock unlock];
+        [self drainLatest];
+    }
+}
 
-        CFDictionaryRef options = forceIDR
-            ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
-            : NULL;
-        OSStatus failed = VTCompressionSessionEncodeFrame(_encoder, pixels, pts,
-                            CMSampleBufferGetDuration(sample), options, (void *)token, NULL);
-        if (failed != noErr) {
-            [self encoded:token status:failed flags:0 sample:NULL];
+- (void)drainLatest {
+    [_lock lock];
+    bool replay = !_newSource && _waitingForIDR && !_recoveryToken &&
+                  _lastReplayedCapture != _latestTiming.capturedNs;
+    if (_stopping || _failed || _latestPixels == NULL || (!_newSource && !replay)) {
+        [_lock unlock];
+        return;
+    }
+    NSUInteger occupied = _frames.count + _inTransport;
+    LDPendingFrame *slot = NULL;
+    for (NSUInteger i = 0; i < MaxEncoderFrames; i++) {
+        if (_pending[i].token != 0) {
+            occupied++;
+        } else {
+            slot = &_pending[i];
         }
+    }
+    if (occupied >= MaxEncoderFrames || slot == NULL) {
+        [_lock unlock];
+        return;
+    }
+    // All ready/retry callbacks share _sampleQueue. A final dirty frame
+    // still gets submitted when a slot reopens on a stationary desktop.
+    uintptr_t token = ++_nextToken;
+    *slot = _latestTiming;
+    slot->token = token;
+    slot->encodeStartedNs = ld_media_monotonic_ns();
+    CVImageBufferRef pixels = CVPixelBufferRetain(_latestPixels);
+    CMTime pts = _latestPts;
+    if (CMTIME_IS_NUMERIC(_lastSubmissionPts) && CMTimeCompare(pts, _lastSubmissionPts) <= 0) {
+        pts = CMTimeAdd(_lastSubmissionPts, CMTimeMake(1, NSEC_PER_SEC));
+    }
+    _lastSubmissionPts = pts;
+    CMTime duration = _latestDuration;
+    _newSource = false;
+    if (replay) {
+        _lastReplayedCapture = _latestTiming.capturedNs;
+        _metrics.recovery_replays++;
+    }
+    bool forceIDR = _waitingForIDR && _recoveryToken == 0;
+    if (forceIDR) {
+        _recoveryToken = token;
+        _metrics.force_keyframe_submissions++;
+    }
+    _metrics.submitted++;
+    [_lock unlock];
+
+    CFDictionaryRef options = forceIDR
+        ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
+        : NULL;
+    OSStatus failed = VTCompressionSessionEncodeFrame(_encoder, pixels, pts, duration,
+                                                      options, (void *)token, NULL);
+    CVPixelBufferRelease(pixels);
+    if (failed != noErr) {
+        [self encoded:token status:failed flags:0 sample:NULL];
     }
 }
 
@@ -567,10 +676,22 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         [_lock unlock];
         return;
     }
+    // One replay repairs a still desktop. If its forced submission itself
+    // fails and ScreenCaptureKit has no newer content, surface a session
+    // failure instead of spinning or leaving the peer permanently stale.
+    bool lastRecoveryAttempt = token == _recoveryToken && !_newSource &&
+        _lastReplayedCapture == timing.capturedNs && _latestTiming.capturedNs == timing.capturedNs;
     if (status != noErr || (flags & kVTEncodeInfo_FrameDropped) != 0 ||
         sample == NULL || !CMSampleBufferDataIsReady(sample) || token <= _lastOutputToken) {
         _metrics.encoder_dropped++;
-        [self discardDependencies];
+        if (lastRecoveryAttempt) {
+            _failed = true;
+            [_lock broadcast];
+        } else if (!_waitingForIDR || token >= _recoveryToken) {
+            [self discardDependencies];
+        } else {
+            [self scheduleDrainLocked];
+        }
         [_lock unlock];
         return;
     }
@@ -578,11 +699,14 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     _lastOutputToken = token;
     _metrics.encoded++;
     bool keyframe = keyframe_sample(sample);
-    if (_frames.count == MaxOutputFrames) {
-        _metrics.output_queue_full_events++;
-        [self discardDependencies];
-    }
-    if (_waitingForIDR && !keyframe) {
+    if (_waitingForIDR && (!keyframe || !_recoveryToken || token < _recoveryToken)) {
+        if (lastRecoveryAttempt) {
+            _failed = true;
+            [_lock broadcast];
+        } else if (token == _recoveryToken) {
+            _recoveryToken = 0;
+        }
+        [self scheduleDrainLocked];
         _metrics.output_dependency_skips++;
         _metrics.queue_dropped++;
         [_lock unlock];
@@ -592,11 +716,17 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     NSData *bytes = avcc_access_unit(sample, keyframe);
     if (bytes == nil) {
         _metrics.encoder_dropped++;
-        [self discardDependencies];
+        if (lastRecoveryAttempt) {
+            _failed = true;
+            [_lock broadcast];
+        } else {
+            [self discardDependencies];
+        }
         [_lock unlock];
         return;
     }
     _waitingForIDR = false;
+    _recoveryToken = 0;
     LDEncodedBuffer *encoded = [LDEncodedBuffer new];
     encoded.data = bytes;
     encoded.timing = timing;
@@ -649,6 +779,12 @@ int ld_capture_read(void *handle, uint32_t wait_ms, LDNativeFrame *output) {
             return [(__bridge LDDisplayCapture *)handle read:wait_ms output:output];
         }
         return -1;
+    }
+}
+
+void ld_capture_write_completed(void *handle, bool keyframe) {
+    if (@available(macOS 12.3, *)) {
+        [(__bridge LDDisplayCapture *)handle writeCompleted:keyframe];
     }
 }
 
