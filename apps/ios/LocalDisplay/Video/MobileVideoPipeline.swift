@@ -45,6 +45,7 @@ private let videoLogger = Logger(subsystem: "LocalDisplay", category: "Video")
 // One decoder per stream. The Rust worker supplies validated AVCC slices.
 final class MobileVideoPipeline: @unchecked Sendable {
     private let decoderLock = NSLock()
+    private var frameTrace: FramePacingTrace?
     private var decoder: MobileH264Decoder?
     let display = MobileVideoDisplay()
     #if os(iOS)
@@ -65,6 +66,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
             else {
                 return false
             }
+            frameTrace = FramePacingTrace.enabled ? FramePacingTrace() : nil
             decoder = MobileH264Decoder(width: width, height: height)
             display.start()
             #if os(iOS)
@@ -75,21 +77,26 @@ final class MobileVideoPipeline: @unchecked Sendable {
     }
 
     func decode(video: UnsafeRawBufferPointer, sps: UnsafeRawBufferPointer,
-                pps: UnsafeRawBufferPointer, frameID: UInt64) -> Bool {
+                pps: UnsafeRawBufferPointer, frameID: UInt64, hostID: UInt64 = 0,
+                readElapsedUs: UInt64 = 0) -> Bool {
         // Tokio owns the worker thread, so it has no run-loop autorelease pool.
         autoreleasepool {
             decoderLock.withLock {
                 guard let decoder else { return false }
                 do {
                     let started = DispatchTime.now().uptimeNanoseconds
+                    frameTrace?.begin(frameID, row: .init(hostID: hostID, readUs: readElapsedUs,
+                                                         keyframe: !sps.isEmpty, bytes: video.count,
+                                                         decodeStart: CACurrentMediaTime()))
                     switch try decoder.decode(video: video, sps: sps, pps: pps, frameID: frameID) {
                     case .waitingForParameterSets:
                         return true
                     case .dropped:
                         display.recordDecoderDrop()
                     case .frame(let buffer, let hardware):
+                        frameTrace?.decoded(frameID, at: CACurrentMediaTime())
                         display.publish(
-                            Picture(buffer: buffer, id: frameID),
+                            Picture(buffer: buffer, id: frameID, frameTrace: frameTrace),
                             decodeNanoseconds: DispatchTime.now().uptimeNanoseconds - started,
                             hardware: hardware
                         )
@@ -109,6 +116,8 @@ final class MobileVideoPipeline: @unchecked Sendable {
 
     func finish() {
         decoderLock.withLock {
+            frameTrace?.save()
+            frameTrace = nil
             decoder = nil
             display.finish()
             #if os(iOS)
@@ -288,6 +297,7 @@ private final class MobileH264Decoder {
 struct Picture: @unchecked Sendable {
     let buffer: CVPixelBuffer
     let id: UInt64
+    var frameTrace: FramePacingTrace? = nil
 }
 
 // No queue of encoded or decoded frames. Decoder input is synchronous and

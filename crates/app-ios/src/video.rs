@@ -65,7 +65,11 @@ impl Sink for NativeSink {
         }))
     }
 
-    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+    fn decode(
+        &mut self,
+        frame: VideoFrame,
+        read_elapsed: std::time::Duration,
+    ) -> SessionResult<Activity> {
         let unit = AccessUnit::parse(&frame.bytes)?;
         if frame.keyframe == unit.sps.is_empty() {
             return Err("The access unit does not match its keyframe flag.".into());
@@ -80,6 +84,8 @@ impl Sink for NativeSink {
             unit.pps.as_ptr(),
             unit.pps.len(),
             self.frame_id,
+            frame.captured_ns,
+            read_elapsed.as_micros() as u64,
         ) {
             return Err("VideoToolbox could not decode the negotiated H.264 stream.".into());
         }

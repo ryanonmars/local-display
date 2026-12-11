@@ -142,7 +142,7 @@ impl MacSink {
 }
 
 impl Sink for MacSink {
-    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+    fn decode(&mut self, frame: VideoFrame, _: std::time::Duration) -> SessionResult<Activity> {
         let Some(decoded) = self.decoder.decode(&frame.bytes)? else {
             return Ok(Activity::default());
         };

@@ -22,7 +22,8 @@ typedef struct {
     bool (*start_video)(void *context, uint16_t width, uint16_t height);
     bool (*decode)(void *context, const uint8_t *video, size_t video_count,
                    const uint8_t *sps, size_t sps_count, const uint8_t *pps,
-                   size_t pps_count, uint64_t frame_id);
+                   size_t pps_count, uint64_t frame_id, uint64_t host_capture_id,
+                   uint64_t receiver_read_elapsed_us);
     void (*stats)(void *context, bool include_resources, LDVideoStatistics *out);
     void (*finish_video)(void *context);
     void (*release)(void *context);

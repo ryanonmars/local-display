@@ -98,7 +98,7 @@ impl WindowsSink {
 impl Sink for WindowsSink {
     const EVENT_INTERVAL: Option<Duration> = Some(Duration::from_millis(8));
 
-    fn decode(&mut self, mut frame: VideoFrame) -> SessionResult<Activity> {
+    fn decode(&mut self, mut frame: VideoFrame, _: std::time::Duration) -> SessionResult<Activity> {
         let result = self.receiver.decode_and_present(
             &mut frame.bytes,
             frame.keyframe,
