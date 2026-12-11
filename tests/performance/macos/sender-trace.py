@@ -34,6 +34,7 @@ HANDLE = "receiver handled media frame"
 CAPTURE = "host performance"
 NETWORK = "host network"
 REMOTE = "remote receiver statistics"
+CURSOR = "host enqueued changed cursor"
 
 
 @dataclass
@@ -59,7 +60,7 @@ def fields(message):
 
 
 def read_trace(path):
-    labels = (START, STOP, PULL, WRITE, HANDLE, CAPTURE, NETWORK, REMOTE)
+    labels = (START, STOP, PULL, WRITE, HANDLE, CAPTURE, NETWORK, REMOTE, CURSOR)
     events = []
     with path.open(errors="replace") as log:
         for line in log:
@@ -335,10 +336,13 @@ def report_cursor(samples, events):
         stop = next((i for i, event in enumerate(session) if event.name == STOP), len(session))
         frames = frame_events(session[:stop], WRITE)
         captures = sorted(frames)
-        if captures and captures[0] <= samples[0] <= captures[-1]:
+        enqueues = sorted(e.values["enqueued_ns"] for e in session[:stop]
+                          if e.name == CURSOR and "enqueued_ns" in e.values)
+        clocks = captures + enqueues
+        if clocks and min(clocks) <= samples[0] <= max(clocks):
             break
     else:
-        raise ValueError("no host lease with written frames around the cursor exercise")
+        raise ValueError("no host lease covering the observer interval")
     estimates = []
     capture_waits = []
     for sample in samples:
@@ -355,6 +359,19 @@ def report_cursor(samples, events):
     print(f"\nCursor-only observer: {len(samples)} position changes in "
           f"{(samples[-1] - samples[0]) / 1e9:.2f} s, {len(during)} written frame IDs in span")
     print(f"  Observed pointer-change gap (ms), p50/p95/p99/max: {quantiles(intervals(samples, 1e6))}")
+    if enqueues:
+        # The two independent samplers deliberately log no coordinates. A change
+        # may already have been enqueued when the observer samples the same point.
+        # This is a temporal association, never an event-matched cursor latency.
+        next_sends = [enqueues[i] - t for t in samples
+                      if (i := bisect_left(enqueues, t)) < len(enqueues)]
+        in_span = [t for t in enqueues if samples[0] <= t <= samples[-1]]
+        print(f"  Changed positions enqueued in span: {len(in_span)}")
+        print(f"  Changed-position enqueue gaps (ms), p50/p95/p99/max: "
+              f"{quantiles(intervals(in_span, 1e6))}")
+        print(f"  Observer change to next changed-position enqueue (ms), p50/p95/p99/max: "
+              f"{quantiles([delta / 1e6 for delta in next_sends])}, "
+              f"unmatched {len(samples) - len(next_sends)}")
     print(f"  Change to write of next frame with a later capture callback (ms), p50/p95/p99/max: "
           f"{quantiles(estimates)}, unmatched {len(samples) - len(estimates)}")
     print(f"  Change to next capture callback among written frames (ms): {quantiles(capture_waits)}")
