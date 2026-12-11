@@ -6,6 +6,12 @@ if [[ $# -lt 1 || $# -gt 3 || -e "$1" ]]; then
     echo "Usage: $0 NEW_OUTPUT_DIRECTORY [MOTION_SECONDS=20] [REPEATS=3]" >&2
     exit 2
 fi
+# LaunchServices does not inherit the caller's benchmark settings.
+variant="${LOCAL_DISPLAY_CAPTURE_PROBE:-baseline}"
+case "$variant" in
+    baseline|interactive|unthrottled|depth5) ;;
+    *) echo "Unknown LOCAL_DISPLAY_CAPTURE_PROBE configuration: $variant" >&2; exit 2 ;;
+esac
 seconds="${2:-20}"
 repeats="${3:-3}"
 if ! [[ "$seconds" =~ ^[1-9][0-9]{0,2}$ && "$repeats" =~ ^[1-9][0-9]?$ ]] ||
@@ -29,7 +35,7 @@ for ((repeat=1; repeat<=repeats; repeat++)); do
         read -r width height <<< "$mode"
         prefix="$output/${height}p-run${repeat}"
         /usr/bin/open -n -g -a "$app" --stdout "$prefix.log" --stderr "$prefix.err" \
-            --args --bench-capture "$width" "$height" "$seconds"
+            --env "LOCAL_DISPLAY_CAPTURE_PROBE=$variant" --args --bench-capture "$width" "$height" "$seconds"
         deadline=$((SECONDS + 20))
         id=""
         until [[ -n "$id" ]]; do
