@@ -164,10 +164,14 @@ async fn serve_session(
     if let Some(progress) = progress {
         progress.send_replace(HostProgress::Starting);
     }
-    let (mut capture, ready) = CaptureWorker::new(kind, mode, local)?;
+    let separate_cursor = kind == SessionKind::Extend
+        && connection.supports_cursor()
+        && super::cursor::available().await;
+    let (mut capture, ready) = CaptureWorker::new(kind, mode, local, separate_cursor)?;
     // Keep the media stream open through native cleanup, so a graceful stop is
     // visible on the control stream before the receiver sees the media end.
     let mut media = None;
+    let mut cursor_stream = None;
     let mut control_output = ControlOutput::default();
     let media_result = async {
         let result = tokio::select! {
@@ -189,13 +193,21 @@ async fn serve_session(
                 return Ok(false);
             }
         };
-        tracing::info!(display_id, ?kind, ?mode, "capturing desktop display");
+        tracing::info!(display_id, ?kind, ?mode, separate_cursor, "capturing desktop display");
+        let started = if separate_cursor {
+            Control::StartedWithCursor { mode }
+        } else {
+            Control::Started { mode }
+        };
         timeout(
             CONTROL_TIMEOUT,
-            write_control(&mut control_out, &Control::Started { mode }),
+            write_control(&mut control_out, &started),
         )
         .await??;
         let video = media.insert(connection.open_video().await?);
+        if separate_cursor {
+            cursor_stream = Some(connection.open_video().await?);
+        }
         if let Some(progress) = progress {
             progress.send_replace(HostProgress::Active {
                 kind,
@@ -340,6 +352,7 @@ async fn serve_session(
             _ = connection.closed() => false,
             result = transmission => { result?; false },
             result = statistics => { result?; false },
+            result = super::cursor::send(connection, display_id, cursor_stream.as_mut()) => { result?; false },
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(graceful)
     }
@@ -440,7 +453,12 @@ fn send_queue_capacity(kind: SessionKind, mode: DisplayMode, override_size: Opti
 }
 
 impl CaptureWorker {
-    fn new(kind: SessionKind, mode: DisplayMode, local: bool) -> SessionResult<(Self, Startup)> {
+    fn new(
+        kind: SessionKind,
+        mode: DisplayMode,
+        local: bool,
+        separate_cursor: bool,
+    ) -> SessionResult<(Self, Startup)> {
         let override_size = std::env::var("LOCAL_DISPLAY_SEND_QUEUE").ok();
         let queue_capacity = send_queue_capacity(kind, mode, override_size.as_deref());
         let (frames_tx, frames) = mpsc::channel(queue_capacity);
@@ -486,6 +504,7 @@ impl CaptureWorker {
                         .clamp(2_000_000, 48_000_000) as u32,
                     exclude_own_application: local && kind == SessionKind::Mirror,
                     shorter_capture_interval,
+                    separate_cursor,
                 };
                 let capture = match Capture::start(config) {
                     Ok(capture) => Arc::new(capture),

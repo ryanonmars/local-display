@@ -1,4 +1,6 @@
 #[cfg(target_os = "macos")]
+mod cursor;
+#[cfg(target_os = "macos")]
 mod host;
 #[cfg(target_os = "macos")]
 mod lifecycle_check;
@@ -161,7 +163,7 @@ pub(crate) fn open_paired_host(
                     use display_transport::presence::{Availability, MachinePlatform, OfferReply, PresenceEndpoint};
 
                     let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
-                    let endpoint = PairedEndpoint::bind(address, &identity, &trusted)?;
+                    let endpoint = cursor::endpoint(address, &identity, &trusted)?;
                     let presence = PresenceEndpoint::bind(
                         (Ipv4Addr::UNSPECIFIED, 0).into(),
                         &identity,
@@ -249,7 +251,7 @@ fn paired_host(args: &[OsString]) -> SessionResult {
     let trusted = display_pairing::load_trusted_peer(label)?;
     let name = crate::desktop::device_name();
     runtime()?.block_on(async {
-        let endpoint = PairedEndpoint::bind(bind, &identity, &trusted)?;
+        let endpoint = cursor::endpoint(bind, &identity, &trusted)?;
         let address = endpoint.local_addr()?;
         let _advertisement = if address.ip().is_loopback() {
             None

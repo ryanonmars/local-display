@@ -105,6 +105,10 @@ pub struct SinkReport {
 pub trait Sink: Sized {
     const EVENT_INTERVAL: Option<Duration> = None;
 
+    fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
+        None
+    }
+
     fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity>;
 
     /// Poll native work when an event interval is set. Return `None` to disconnect.
@@ -221,8 +225,14 @@ async fn receive_session<S: Sink>(
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((out, input, reply))
         } => result?,
     };
+    let separate_cursor = matches!(reply, Control::StartedWithCursor { .. });
     let mode = match reply {
         Control::Started { mode } if mode == request.mode => mode,
+        Control::StartedWithCursor { mode }
+            if mode == request.mode && connection.supports_cursor() =>
+        {
+            mode
+        }
         Control::Rejected { reason } => return Ok(End::Rejected(reason)),
         _ => return Err("host returned an unexpected start response".into()),
     };
@@ -251,6 +261,17 @@ async fn receive_session<S: Sink>(
         }
     };
     status(ReceiverProgress::Connected(mode));
+    let listener = sink.cursor_listener();
+    if separate_cursor && listener.is_none() {
+        return Err("cursor sink unavailable".into());
+    }
+    let cursor = async {
+        if separate_cursor && let Some(listener) = listener {
+            return display_transport::cursor::receive(connection, listener).await;
+        }
+        std::future::pending().await
+    };
+    tokio::pin!(cursor);
     let mut started = false;
     let mut metrics = ReceiveMetrics::new(connection);
     let mut arrivals = FrameArrivals::new();
@@ -298,6 +319,7 @@ async fn receive_session<S: Sink>(
                         result?;
                         break 'media true;
                     }
+                    result = &mut cursor => { result?; break 'media false; }
                     result = &mut reports, if negotiated => { result?; break 'media false; }
                     _ = tick.tick() => {
                         let report = metrics.report(connection);

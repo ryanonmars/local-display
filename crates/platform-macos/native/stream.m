@@ -22,6 +22,7 @@ typedef struct {
     uint32_t bitrate;
     bool exclude_own_application;
     bool shorter_capture_interval;
+    bool separate_cursor;
 } LDCaptureConfig;
 
 typedef struct {
@@ -358,6 +359,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 
     SCStreamConfiguration *settings = ld_stream_settings(
         config.width, config.height, config.fps, config.shorter_capture_interval);
+    settings.showsCursor = !config.separate_cursor;
     _stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:self];
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen
          sampleHandlerQueue:_sampleQueue error:nil]) {

@@ -336,7 +336,12 @@ fn accept(
         let _ = incoming.decision.send(OfferReply::Declined);
         return None;
     };
-    let endpoint = match PairedEndpoint::bind(LOCAL.into(), identity, peer) {
+    let bind = if callbacks.cursor_shape.is_some() && callbacks.cursor_position.is_some() {
+        PairedEndpoint::bind_cursor_capable
+    } else {
+        PairedEndpoint::bind
+    };
+    let endpoint = match bind(LOCAL.into(), identity, peer) {
         Ok(endpoint) => endpoint,
         Err(error) => {
             let _ = incoming.decision.send(OfferReply::Unsupported);
@@ -603,6 +608,8 @@ mod integration {
                             stats,
                             finish_video: noop,
                             release: noop,
+                            cursor_shape: None,
+                            cursor_position: None,
                         };
                         run_with_identity(
                             Config {

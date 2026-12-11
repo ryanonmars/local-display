@@ -18,6 +18,7 @@ pub struct CaptureConfig {
     pub bitrate: u32,
     pub exclude_own_application: bool,
     pub shorter_capture_interval: bool,
+    pub separate_cursor: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

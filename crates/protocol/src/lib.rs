@@ -78,6 +78,9 @@ pub enum Control {
     Started {
         mode: DisplayMode,
     },
+    StartedWithCursor {
+        mode: DisplayMode,
+    },
     SetMode {
         mode: DisplayMode,
     },
@@ -107,9 +110,10 @@ pub enum RejectReason {
 impl Control {
     fn validate(&self) -> Result<(), ProtocolError> {
         match self {
-            Self::Start { mode, .. } | Self::Started { mode } | Self::SetMode { mode } => {
-                mode.validate()
-            }
+            Self::Start { mode, .. }
+            | Self::Started { mode }
+            | Self::StartedWithCursor { mode }
+            | Self::SetMode { mode } => mode.validate(),
             _ => Ok(()),
         }
     }
