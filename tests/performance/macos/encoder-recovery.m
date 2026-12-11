@@ -35,7 +35,7 @@ static CVPixelBufferRef picture(int width, int height, int step) {
 }
 
 // Parse the AVCC payload to distinguish real IDR slices from attachment flags.
-static bool inspect(CMSampleBufferRef sample, bool *idr, size_t *slices) {
+static bool inspect(CMSampleBufferRef sample, bool *idr, size_t *slices, size_t *maxSliceBytes) {
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
     int prefix = 0;
     if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, NULL, &prefix)
@@ -53,7 +53,10 @@ static bool inspect(CMSampleBufferRef sample, bool *idr, size_t *slices) {
         if (!count || count > length - offset) return false;
         unsigned type = header[prefix] & 31;
         if (type == 5) *idr = true;
-        if (type == 1 || type == 5) (*slices)++;
+        if (type == 1 || type == 5) {
+            (*slices)++;
+            if (count > *maxSliceBytes) *maxSliceBytes = count;
+        }
         offset += count;
     }
     return *slices > 0;
@@ -131,12 +134,14 @@ static bool restartDecoder(Packet *packets, int start) {
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc != 3 || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440")) ||
-        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-ltr"))) {
-        fprintf(stderr, "Usage: encoder-recovery 1080|1440 ordinary|lowlat|lowlat-ltr\n");
+        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "slice16k") &&
+         strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr"))) {
+        fprintf(stderr, "Usage: encoder-recovery 1080|1440 ordinary|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
         return 2;
     }
     int height = atoi(argv[1]), width = height * 16 / 9;
-    bool low = strcmp(argv[2], "ordinary") != 0, ltr = !strcmp(argv[2], "lowlat-ltr");
+    bool ltr = !strcmp(argv[2], "lowlat-ltr");
+    bool low = !strncmp(argv[2], "lowlat", 6);
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     VTCompressionSessionRef encoder = NULL;
@@ -160,6 +165,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:@1} mutableCopy];
     if (ltr) settings[(__bridge id)kVTCompressionPropertyKey_EnableLTR] = @YES;
     status = VTSessionSetProperties(encoder, (__bridge CFDictionaryRef)settings);
+    if (!status && strstr(argv[2], "slice16k")) {
+        status = VTSessionSetProperty(encoder, kVTCompressionPropertyKey_MaxH264SliceBytes,
+                                      (__bridge CFNumberRef)@(16 * 1024));
+        printf("slice_limit_bytes=16384 property_status=%d\n", status);
+    }
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(encoder);
     CVPixelBufferRef pictures[4] = {};
     Packet packets[FrameCount] = {};
@@ -180,11 +190,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     for (int i = 0; i < FrameCount; i++) {
         if (!packets[i].sample) continue;
         bool idr = false;
-        size_t slices = 0;
-        if (!inspect(packets[i].sample, &idr, &slices) || packets[i].status) status = -1;
+        size_t slices = 0, maxSliceBytes = 0;
+        if (!inspect(packets[i].sample, &idr, &slices, &maxSliceBytes) || packets[i].status) status = -1;
         if (i == ForceIDR) forcedIDR = idr;
         if (idr || (ltr && i == ForceUnacknowledgedLTR))
-            printf("frame=%d idr=%d slices=%zu bytes=%zu\n", i, idr, slices, CMSampleBufferGetTotalSampleSize(packets[i].sample));
+            printf("frame=%d idr=%d slices=%zu max_slice_bytes=%zu bytes=%zu\n", i, idr, slices, maxSliceBytes, CMSampleBufferGetTotalSampleSize(packets[i].sample));
         NSDictionary *attachment = [(__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(packets[i].sample,false) firstObject];
         if (attachment[(__bridge id)kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] ||
             CMGetAttachment(packets[i].sample,kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,NULL)) tokens++;
