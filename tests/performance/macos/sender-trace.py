@@ -163,6 +163,9 @@ def report_context(capture, network):
             (capture, "native_force_keyframe_submissions_total", "forced encoder submissions"),
             (capture, "native_output_queue_full_events_total", "native output overflows"),
             (capture, "native_output_dependency_skips_total", "native dependency skips"),
+            (capture, "preencode_replaced_total", "raw frames superseded before encode"),
+            (capture, "sender_queue_full_waits_total", "sender queue waits"),
+            (capture, "recovery_replays_total", "static recovery submissions"),
             (capture, "send_queue_full_drops_total", "full sender queue drops"),
             (capture, "send_dependency_skips_total", "sender dependency skips"),
             (network, "remote_keyframe_requests_total", "receiver keyframe requests")):
@@ -300,6 +303,11 @@ def summarize(session, receiver, phases, capture_end, trim):
         print(f"  Native report context: {capture_details}")
         print(f"  Network report rates ({len(network)} windows): {network_rates}")
         print(f"  Remote report rates ({len(remote)} windows by receipt time, FPS): {remote_rates}")
+        host_resources = report_values(network, (("cpu_one_core_millipercent", "one-core CPU %", 0.001),
+                                                 ("resident_bytes", "resident MiB", 1 / 2**20)))
+        receiver_resources = report_values(remote, (("decode_us", "mean decode ms", 0.001),
+                                                    ("resident_bytes", "resident MiB", 1 / 2**20)))
+        print(f"  Host resources: {host_resources}. Receiver: {receiver_resources}")
         print(f"  Native/transport report counts: {report_context(capture, network)}")
 
 
