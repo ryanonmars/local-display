@@ -10,3 +10,11 @@ Local Display is the temporary name of a native, offline extended-display applic
 - Keep macOS system security and Windows driver signature enforcement enabled. Privileged driver installation requires authorization.
 
 See `docs/STATUS.md`, `docs/ARCHITECTURE.md`, and `docs/BUILDING.md` for the local handoff.
+
+## Privacy and browser automation
+
+- Obtain explicit user authorization before any browser automation. Permission to develop, test, or use a service does not by itself authorize browser automation. Prefer official APIs and command-line tools where appropriate.
+- Never transmit private project information to an external service without explicit user authorization covering the information and destination. This applies to search queries, URLs, API calls, command-line tools, and uploads.
+- Never use clipboard-based browser navigation. Prefer direct navigation to validated URLs. Before submitting any navigation, verify the complete destination, including scheme, hostname, path, query, and fragment, against the intended URL. If using an address field, set it directly and verify its complete value and focus in a separate step before submission.
+- Stop browser automation immediately if clipboard contents, field values, focus, or the navigation destination differ from expectations, or if the full destination cannot be verified. Report the discrepancy and wait for user authorization before resuming.
+- Preserve incident evidence outside the repository. Never upload the evidence or include its contents in commits, issues, release notes, or other shared artifacts.
