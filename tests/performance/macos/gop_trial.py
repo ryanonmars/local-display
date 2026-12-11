@@ -1,0 +1,212 @@
+"""Join phase markers in a Mac GOP trial to the physical iPhone's per-frame CSV.
+
+Usage: python3 gop_trial.py host.log phone.csv [--trim 2]
+Timestamps are differenced on each endpoint and clock separately. Host capture
+IDs assign receiver frames to a trial and join encoder metadata. Keep all inputs
+in receiver sequence, including inputs superseded before presentation.
+"""
+import argparse
+import csv
+import math
+import re
+from bisect import bisect_right
+from collections import Counter
+from dataclasses import dataclass
+from pathlib import Path
+
+
+@dataclass
+class Phase:
+    name: str
+    start: int
+    end: int
+    gop: int
+    rate: str
+
+
+@dataclass
+class Frame:
+    sequence: int
+    capture: int
+    keyframe: bool
+    size: int
+    recording: int | None
+    times: dict
+
+
+STAGES = ("host_write", "receiver_read_elapsed_us", "decoded_us", "submit_us", "presented_us")
+LABELS = ("sync", "crossed sync", "delta +1", "delta +2", "other delta")
+
+
+def distribution(values):
+    ordered = sorted(values)
+    if not ordered:
+        return "unavailable"
+    return "/".join(f"{ordered[math.ceil(len(ordered) * q) - 1]:.2f}" for q in (.5, .95, .99, 1))
+
+
+def read_host(path):
+    starts = []
+    end = None
+    pulled = {}
+    written = {}
+    for line in path.read_text().splitlines():
+        if "gop_trial " in line:
+            values = dict(re.findall(r"(\w+)=([^\s,]+)", line.split("gop_trial ", 1)[1]))
+            if "invalid_phase" in values:
+                raise ValueError(f"encoder rejected trial phase {values['invalid_phase']} "
+                                 f"with status {values.get('status')}")
+            if "start_frame_id" in values:
+                if end is not None:
+                    raise ValueError("multiple trials in this host file")
+                starts.append((values["phase"], int(values["start_frame_id"]), int(values["gop_seconds"]), values["rate"]))
+            if "end_frame_id" in values:
+                if end is not None:
+                    raise ValueError("multiple trial end markers")
+                end = int(values["end_frame_id"])
+        elif "host pulled encoded frame " in line or "host wrote media frame " in line:
+            v = dict(re.findall(r"(\w+)=(\w+)", line))
+            fid = int(v["frame_id"])
+            if "host pulled encoded frame " in line:
+                # A static recovery can reuse a capture ID. Omit ambiguous joins.
+                pulled[fid] = None if fid in pulled else (v["keyframe"] == "true", int(v["encode_us"]))
+            else:
+                age = v.get("capture_to_write_start_us")
+                write = int(v["quic_write_us"])
+                written[fid] = None if fid in written or age is None else (fid // 1000 + int(age) + write, write)
+    if not starts or end is None:
+        raise ValueError("host trace missing phase or end marker")
+    ends = [s[1] for s in starts[1:]] + [end]
+    if any(s[1] >= e for s, e in zip(starts, ends)):
+        raise ValueError("non-increasing trial boundaries")
+    return [Phase(s[0], s[1], e, s[2], s[3]) for s, e in zip(starts, ends)], pulled, written
+
+
+def read_phone(path):
+    with path.open(newline="") as file:
+        m = re.fullmatch(r"# omitted=(\d+)", file.readline().strip())
+        if not m or int(m[1]):
+            raise ValueError("phone trace missing its completeness marker or contains omitted inputs")
+        frames = []
+        for row in csv.DictReader(file):
+            seq = int(row["sequence"])
+            if seq != len(frames) + 1:
+                raise ValueError(f"receiver input sequence is incomplete at {seq}")
+            times = {k: int(row[k]) for k in (*STAGES[1:], "decode_start_us") if row[k]}
+            key, recording = row["keyframe"], row["scene_capture_state"]
+            if key not in ("0", "1") or recording not in ("", "-1", "0", "1"):
+                raise ValueError(f"invalid keyframe or screen capture state at input {seq}")
+            frames.append(Frame(seq, int(row["host_capture_id"]), key == "1", int(row["avcc_bytes"]),
+                                int(recording) if recording else None, times))
+    return frames
+
+
+def gaps_by_keyframe(frames, stage):
+    """Classify intervals in the order the stage actually completed.
+
+    A keyframe between consecutive output IDs had no output between those two
+    timestamps. Its absence is visible even when its following delta was shown.
+    Skip non-increasing source order rather than misclassifying a reordered gap.
+    """
+    outputs = sorted((f.times[stage], f.sequence) for f in frames if stage in f.times)
+    keys = [f.sequence for f in frames if f.keyframe]
+    groups = {name: [] for name in LABELS}
+    out_of_order = 0
+    for (first, prev), (second, seq) in zip(outputs, outputs[1:]):
+        if seq <= prev:
+            out_of_order += 1
+            continue
+        i = bisect_right(keys, seq)
+        last_key = keys[i - 1] if i else None
+        if seq == last_key:
+            label = "sync"
+        elif last_key is not None and prev < last_key < seq:
+            label = "crossed sync"
+        elif last_key is not None and seq - last_key <= 2:
+            label = f"delta +{seq - last_key}"
+        else:
+            label = "other delta"
+        groups[label].append(((second - first) / 1000, second))
+    return groups, out_of_order
+
+
+def summarize(phase, frames, pulled, written, trim):
+    start, end = phase.start + round(trim * 1e9), phase.end - round(trim * 1e9)
+    rows = [f for f in frames if start <= f.capture < end]
+    if len(rows) < 2 or any(b.sequence != a.sequence + 1 for a, b in zip(rows, rows[1:])):
+        raise ValueError(f"phase {phase.name} lacks a contiguous range of receiver input")
+    left_ms = (rows[0].capture - start) / 1e6
+    right_ms = (end - rows[-1].capture) / 1e6
+    keys = [f for f in rows if f.keyframe]
+    periods = [(b.capture - a.capture) / 1e6 for a, b in zip(keys, keys[1:])]
+    submitted = [f for f in rows if "submit_us" in f.times]
+    print(f"\nPhase {phase.name}   GOP {phase.gop} s   rate {phase.rate}   "
+          f"{(end - start) / 1e9:.2f} s   {len(rows)} inputs")
+    print(f"  Phase start to first input capture {left_ms:.2f} ms; "
+          f"last input capture to phase end {right_ms:.2f} ms")
+    print(f"  Recording state at submissions: "
+          f"{dict(Counter(str(f.recording) for f in submitted))} (-1 unknown, 0 inactive, 1 active)")
+    print(f"  Sync frames {len(keys)}, capture-ID spacing ms {distribution(periods)}, "
+          f"keyframe kB {distribution([f.size / 1000 for f in keys])}")
+    print("  Outcomes: " + ", ".join(f"{k} {sum(k in f.times for f in rows)}"
+                                     for k in ("decoded_us", "submit_us", "presented_us")))
+    for key in (True, False):
+        subset = [f for f in rows if f.keyframe == key]
+        encodes, writes, decodes = [], [], []
+        for f in subset:
+            if p := pulled.get(f.capture):
+                if p[0] != key:
+                    raise ValueError(f"keyframe mismatch for host frame {f.capture}")
+                encodes.append(p[1] / 1000)
+            if w := written.get(f.capture):
+                f.times["host_write"] = w[0]
+                writes.append(w[1] / 1000)
+            if {"decoded_us", "decode_start_us"} <= f.times.keys():
+                decodes.append((f.times["decoded_us"] - f.times["decode_start_us"]) / 1000)
+        print(f"  {'Sync' if key else 'Delta'} latencies ms: encode {distribution(encodes)} (n={len(encodes)}), "
+              f"QUIC write {distribution(writes)} (n={len(writes)}), "
+              f"decode start to offer {distribution(decodes)} (n={len(decodes)})")
+    for stage in STAGES:
+        if not any(stage in f.times for f in rows):
+            continue
+        if stage == "host_write" and not all(stage in f.times for f in rows):
+            print("  Host write gap breakdown unavailable: incomplete or ambiguous per-frame joins.")
+            continue
+        groups, disorder = gaps_by_keyframe(rows, stage)
+        print(f"  {stage} gaps ms (p50/p95/p99/max). Non-increasing output IDs: {disorder}")
+        stalls = []
+        for name, observations in groups.items():
+            if not observations:
+                continue
+            gaps = [d for d, _ in observations]
+            print(f"    {name:12} {distribution(gaps):29} >=50ms {sum(d >= 50 for d in gaps)}/{len(gaps)}, "
+                  f">=80ms {sum(d >= 80 for d in gaps)}/{len(gaps)}")
+            stalls.extend(t for d, t in observations if d >= 50)
+        if stage == "presented_us":
+            stalls.sort()
+            print("    Time between >=50ms drawable gaps ms: " +
+                  distribution([(b - a) / 1000 for a, b in zip(stalls, stalls[1:])]))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("host", type=Path)
+    p.add_argument("phone", type=Path)
+    p.add_argument("--trim", type=float, default=2)
+    args = p.parse_args()
+    try:
+        phases, pulled, written = read_host(args.host)
+        rows = read_phone(args.phone)
+        if not math.isfinite(args.trim) or args.trim < 0 or any(
+                phase.end - phase.start <= 2e9 * args.trim for phase in phases):
+            raise ValueError("invalid phase trim")
+        print("Intervals and latencies in ms, nearest-rank p50/p95/p99/max. "
+              "Drawable timing uses the device compositor timestamp.")
+        for phase in phases:
+            summarize(phase, rows, pulled, written, args.trim)
+    except (OSError, ValueError, KeyError) as error:
+        p.error(str(error))
+
+
+if __name__ == "__main__":
+    main()
