@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Run from an unlocked graphical session, with other benchmarks stopped.
+# Mac: ./run.sh mac FIXTURE_DIR
+# Physical iPhone: DEVELOPMENT_TEAM=TEAM ./run.sh DEVICE_UDID FIXTURE_DIR
+# Set BENCH_HEIGHTS or BENCH_STAGES to run selected trials, e.g. BENCH_STAGES=surface.
+# Generate the three synthetic fixtures with scripts/build-receiver-bench-fixtures.sh.
+# ios uses a separate development-only application and existing provisioning.
+set -euo pipefail
+if [[ $# != 2 ]]; then
+    echo "Usage: $0 mac|DEVICE_UDID FIXTURE_DIR" >&2
+    exit 2
+fi
+
+device=$1
+fixtures=$(cd "$2" && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../../.." && pwd)
+project="$here/ReceiverBench.xcodeproj"
+build="$root/target/performance/apple-receiver-$device"
+bundle=com.ryanpoelker.localdisplay.receiverbench
+for height in 720 1080 1440; do
+    [[ -s "$fixtures/${height}p60.h264" ]] || { echo "Missing ${height}p60.h264 fixture" >&2; exit 2; }
+done
+
+xcodegen generate --spec "$here/project.yml" >&2
+build_args=(-quiet -project "$project" -configuration Release -derivedDataPath "$build")
+if [[ $device == mac ]]; then
+    xcodebuild "${build_args[@]}" -scheme MacReceiverBench -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build >&2
+else
+    : "${DEVELOPMENT_TEAM:?Set the Apple development team for local signing}"
+    xcodebuild "${build_args[@]}" -scheme PhoneReceiverBench -destination 'generic/platform=iOS' \
+        DEVELOPMENT_TEAM="$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic build >&2
+    xcrun devicectl device install app --device "$device" \
+        "$build/Build/Products/Release-iphoneos/PhoneReceiverBench.app" >&2
+    for height in 720 1080 1440; do
+        clip="${height}p60.h264"
+        xcrun devicectl device copy to --device "$device" --domain-type appDataContainer \
+            --domain-identifier "$bundle" --source "$fixtures/$clip" --destination "Documents/$clip" >&2
+    done
+fi
+
+read -r -a heights <<< "${BENCH_HEIGHTS:-720 1080 1440}"
+default_stages="decode present"
+if [[ $device != mac ]]; then default_stages+=" surface"; fi
+read -r -a stages <<< "${BENCH_STAGES:-$default_stages}"
+for height in "${heights[@]}"; do
+    for stage in "${stages[@]}"; do
+        if [[ $device == mac ]]; then
+            "$build/Build/Products/Release/MacReceiverBench.app/Contents/MacOS/MacReceiverBench" \
+                --fixtures "$fixtures" --height "$height" --stage "$stage"
+        else
+            xcrun devicectl device process launch --timeout 45 --device "$device" --terminate-existing \
+                --console "$bundle" -- --stage "$stage" --height "$height" --exit-after-report
+        fi
+    done
+done

@@ -187,6 +187,9 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
                 display.complete(drawing, dropped: command.status != .completed)
             }
         }
+        #if LOCAL_DISPLAY_RECEIVER_BENCH
+        if drawing.isNew { ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable) }
+        #endif
         command.present(drawable)
         display.submit(drawing)
         command.commit()
