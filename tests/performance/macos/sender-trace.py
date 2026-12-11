@@ -196,6 +196,80 @@ def report_write_sizes(pulled, written):
         print(f"  {label}, p50/p95/p99/max: payload kB {sizes}, QUIC write ms {writes}")
 
 
+@dataclass
+class WriteGap:
+    endpoint: str
+    gap_ms: float
+    source_gap_ms: float | None
+    encode_ms: float | None
+    write_ms: float
+
+
+def keyframe_write_gaps(session, start, end):
+    """Join pull metadata to adjacent completed writes inside one workload phase.
+
+    Keep missing/repeated IDs in the sequence as boundaries. Bridging them
+    could create a spurious stall or shift the apparent keyframe association.
+    """
+    pulls = {}
+    for event in session:
+        if event.name == PULL and (fid := event.values.get("frame_id", 0)) > 0:
+            pulls[fid] = event.values if fid not in pulls else None
+    previous = None
+    last_sync_pts = None
+    sync_intervals = []
+    gaps = []
+    skipped = 0
+    for event in session:
+        if event.name != WRITE or not start <= event.when < end:
+            continue
+        w = event.values
+        fid = w.get("frame_id")
+        p = pulls.get(fid)
+        if not p or "keyframe" not in p or not {"capture_to_write_start_us", "quic_write_us"} <= w.keys():
+            previous = last_sync_pts = None
+            skipped += 1
+            continue
+        # Both terms are measured locally. No receiver clock or log-flush timestamp.
+        finish = fid + 1000 * (w["capture_to_write_start_us"] + w["quic_write_us"])
+        pts = p.get("source_pts_ns", 0)
+        if previous is not None:
+            old_finish, old_sync, old_pts = previous
+            if finish > old_finish:
+                endpoint = "keyframe" if p["keyframe"] else ("following delta" if old_sync else "other delta")
+                gaps.append(WriteGap(endpoint, (finish - old_finish) / 1e6,
+                                     (pts - old_pts) / 1e6 if pts > old_pts > 0 else None,
+                                     p["encode_us"] / 1000 if "encode_us" in p else None,
+                                     w["quic_write_us"] / 1000))
+            else:
+                skipped += 1
+                last_sync_pts = None
+        if p["keyframe"]:
+            if last_sync_pts is not None and pts > last_sync_pts:
+                sync_intervals.append((pts - last_sync_pts) / 1e6)
+            last_sync_pts = pts or None
+        previous = finish, p["keyframe"], pts
+    return gaps, sync_intervals, skipped
+
+
+def report_keyframe_gaps(session, start, end):
+    gaps, periods, skipped = keyframe_write_gaps(session, start, end)
+    print(f"  Written keyframe source PTS intervals (ms), p50/p95/p99/max: {quantiles(periods)}")
+    print(f"  Adjacent writes classified by ending frame (host monotonic ms; "
+          f"{skipped} missing/ambiguous/nonmonotonic samples)")
+    for endpoint in ("keyframe", "following delta", "other delta"):
+        rows = [g for g in gaps if g.endpoint == endpoint]
+        if not rows:
+            continue
+        durations = [g.gap_ms for g in rows]
+        print(f"    {endpoint}: write gap p50/p95/p99/max {quantiles(durations)}; "
+              f">=50 ms {sum(v >= 50 for v in durations)}/{len(rows)}, "
+              f">=80 ms {sum(v >= 80 for v in durations)}/{len(rows)}")
+        print(f"      Written source PTS gap {quantiles([g.source_gap_ms for g in rows if g.source_gap_ms is not None])}, "
+              f"encode latency {quantiles([g.encode_ms for g in rows if g.encode_ms is not None])}, "
+              f"QUIC write duration {quantiles([g.write_ms for g in rows])}")
+
+
 def write_freshness(written, threshold_ms=50):
     """Age of the last written frame on the host clock during adjacent writes.
 
@@ -286,6 +360,7 @@ def summarize(session, receiver, phases, capture_end, trim):
             print(f"  {label}, p50/p95/p99/max: {quantiles(values)}")
         report_freshness(written)
         report_write_sizes(pulled, written)
+        report_keyframe_gaps(session, inner_start, inner_end)
         capture_rates = report_values(capture, (("capture_fps", "captured", 1), ("encoder_input_fps", "encode input", 1),
                                                 ("encode_fps", "encode output", 1), ("sc_idle_fps", "SC idle", 1),
                                                 ("sc_other_fps", "SC other", 1)))
