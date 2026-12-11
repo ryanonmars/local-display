@@ -271,13 +271,13 @@ private final class NativeHandle: @unchecked Sendable {
                     width: Int(width), height: Int(height)
                 )
             },
-            decode: { ctx, video, videoCount, sps, spsCount, pps, ppsCount, frame in
+            decode: { ctx, video, videoCount, sps, spsCount, pps, ppsCount, frame, hostID, readUs in
                 guard let ctx, let video, videoCount > 0 else { return false }
                 return Unmanaged<NativeContext>.fromOpaque(ctx).takeUnretainedValue().video.decode(
                     video: UnsafeRawBufferPointer(start: video, count: videoCount),
                     sps: UnsafeRawBufferPointer(start: sps, count: spsCount),
                     pps: UnsafeRawBufferPointer(start: pps, count: ppsCount),
-                    frameID: frame
+                    frameID: frame, hostID: hostID, readElapsedUs: readUs
                 )
             },
             stats: { ctx, includeResources, output in

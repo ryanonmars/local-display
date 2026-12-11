@@ -233,6 +233,13 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         if drawing.isNew { ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable) }
         #endif
         #if !targetEnvironment(simulator)
+        if drawing.isNew, let frameTrace = drawing.picture.frameTrace {
+            let id = drawing.picture.id
+            frameTrace.submitting(id, at: CACurrentMediaTime(), captureState: view.traitCollection.sceneCaptureState.rawValue)
+            drawable.addPresentedHandler { shown in
+                frameTrace.presented(id, at: shown.presentedTime)
+            }
+        }
         if let offeredAt = drawing.sampledOfferTime {
             // The callback captures no pixel buffer, texture or window. The age
             // is entirely in the receiver's monotonic clock domain.

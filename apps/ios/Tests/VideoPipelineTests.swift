@@ -18,6 +18,31 @@ final class VideoPipelineTests: XCTestCase {
         )
     }
 
+    func testFramePacingRetainsInputOrderAndMissingOutcomes() {
+        let trace = FramePacingTrace(capacity: 2)
+        // A recovery can reuse the same host capture. Receiver sequence
+        // distinguishes the two even when one never reaches a drawable.
+        for id in 1...3 {
+            trace.begin(UInt64(id), row: .init(hostID: 99, readUs: UInt64(id * 20),
+                                               keyframe: id == 2, bytes: id, decodeStart: Double(id)))
+        }
+        trace.decoded(1, at: 1.01)
+        trace.decoded(2, at: 2.02)
+        trace.submitting(2, at: 2.03, captureState: 0)
+        trace.presented(2, at: 0)
+        XCTAssertNil(trace.snapshot().rows[1].presented)
+        trace.presented(2, at: 2.04)
+        trace.presented(3, at: 3.04)
+        let sample = trace.snapshot()
+        XCTAssertEqual(sample.omitted, 1)
+        XCTAssertEqual(sample.rows.map(\.readUs), [20, 40])
+        XCTAssertEqual(sample.rows.map(\.keyframe), [false, true])
+        XCTAssertNil(sample.rows[0].submit)
+        XCTAssertNil(sample.rows[0].presented)
+        XCTAssertEqual(sample.rows[1].captureState, 0)
+        XCTAssertEqual(sample.rows[1].presented, 2.04)
+    }
+
     func testLatencySamplesAreBoundedAndPreserveSessionMaximum() {
         var samples = MobileLatencySamples()
         samples.append(seconds: .nan)

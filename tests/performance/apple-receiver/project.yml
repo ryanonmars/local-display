@@ -9,6 +9,7 @@ targetTemplates:
     sources:
       - Host.swift
       - ReceiverBench.swift
+      - ../../../apps/ios/LocalDisplay/Video/FramePacingTrace.swift
       - ../../../apps/ios/LocalDisplay/Video/MobileVideoPipeline.swift
       - ../../../apps/ios/LocalDisplay/Video/MobileVideo.metal
     settings:

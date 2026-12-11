@@ -30,6 +30,8 @@ pub struct Callbacks {
         *const u8,
         usize,
         u64,
+        u64,
+        u64,
     ) -> bool,
     stats: extern "C" fn(*mut c_void, bool, *mut VideoStatistics),
     finish_video: extern "C" fn(*mut c_void),

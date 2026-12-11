@@ -109,7 +109,8 @@ pub trait Sink: Sized {
         None
     }
 
-    fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity>;
+    /// `read_elapsed` is the receiver-local time since session start at complete media read.
+    fn decode(&mut self, frame: VideoFrame, read_elapsed: Duration) -> SessionResult<Activity>;
 
     /// Poll native work when an event interval is set. Return `None` to disconnect.
     fn poll(&mut self) -> SessionResult<Option<Activity>> {
@@ -364,7 +365,7 @@ async fn receive_session<S: Sink>(
             metrics.note_host_frame(&frame);
             let frame_id = frame.captured_ns;
             let handling = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
-            let activity = sink.decode(frame)?;
+            let activity = sink.decode(frame, arrived.duration_since(started_at))?;
             if let Some(handling) = handling {
                 let handled = Instant::now();
                 tracing::trace!(
@@ -599,7 +600,7 @@ mod tests {
     struct CountingSink<'a>(&'a Cell<u8>);
 
     impl Sink for CountingSink<'_> {
-        fn decode(&mut self, frame: VideoFrame) -> SessionResult<Activity> {
+        fn decode(&mut self, frame: VideoFrame, _: Duration) -> SessionResult<Activity> {
             assert!(frame.keyframe, "dependent frame arrived before a keyframe");
             self.0.set(self.0.get() + 1);
             Ok(Activity::default())
