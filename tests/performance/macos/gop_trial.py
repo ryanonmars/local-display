@@ -190,7 +190,7 @@ def summarize(phase, frames, pulled, written, trim):
 
 def pooled(phases, rows, names, trim):
     """Aggregate each block's observations. Never measure a gap across two blocks."""
-    groups = {stage: {"near sync": [], "ordinary delta": []} for stage in STAGES}
+    groups = {stage: {"at sync": [], "near sync": [], "ordinary delta": []} for stage in STAGES}
     periods, sizes, stall_intervals = [], [], []
     recording = Counter()
     outcomes = Counter()
@@ -214,6 +214,8 @@ def pooled(phases, rows, names, trim):
             for label, gaps in classified.items():
                 cohort = "ordinary delta" if label == "other delta" else "near sync"
                 cohorts[cohort].extend(d for d, _ in gaps)
+                if label == "sync":
+                    cohorts["at sync"].extend(d for d, _ in gaps)
                 if stage == "presented_us":
                     times.extend(t for d, t in gaps if d >= 80)
             times.sort()
@@ -223,7 +225,7 @@ def pooled(phases, rows, names, trim):
 
 def print_pool(phases, rows, names, trim):
     groups, periods, sizes, stalls, recording, outcomes = pooled(phases, rows, names, trim)
-    print(f"\nPool of phases {','.join(names)}. Near sync spans or ends at a keyframe, or ends within two inputs after one.")
+    print(f"\nPool of phases {','.join(names)}. At sync is a subset of near sync. Near sync spans or ends at a keyframe, or ends within two inputs after one.")
     print(f"  Actual sync periods ms {distribution(periods)}; sync kB {distribution(sizes)}")
     print(f"  Recording states {dict(recording)}; outcomes {dict(outcomes)}")
     for stage, cohorts in groups.items():
