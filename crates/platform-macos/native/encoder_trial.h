@@ -8,10 +8,19 @@
 typedef struct {
     const char *startFile;
     uint64_t start, nextCheck;
-    uint32_t fps, bitrate;
+    uint32_t fps, bitrate, windowMs, peakPercent;
     int phase, fixedGOPSeconds;
     bool capAtCreation;
 } LDEncoderTrial;
+
+// Decimal-only parameters, bounded before multiplying by a bitrate or duration.
+static uint32_t ld_trial_uint(const char *name, uint32_t fallback, uint32_t min, uint32_t max) {
+    const char *v = getenv(name);
+    if (!v) return fallback;
+    if (!*v || strspn(v, "0123456789") != strlen(v)) return 0;
+    unsigned long n = strtoul(v, NULL, 10);
+    return n >= min && n <= max ? (uint32_t)n : 0;
+}
 
 static LDEncoderTrial ld_encoder_trial(uint32_t fps, uint32_t bitrate) {
     const char *path = getenv("LOCAL_DISPLAY_GOP_TRIAL_START");
@@ -22,9 +31,14 @@ static LDEncoderTrial ld_encoder_trial(uint32_t fps, uint32_t bitrate) {
     }
     const char *cap = getenv("LOCAL_DISPLAY_GOP_SESSION_RATE");
     bool capAtCreation = cap && !strcmp(cap, "capped");
-    if (cap && (!capAtCreation || seconds <= 0)) seconds = -1;
+    uint32_t window = ld_trial_uint("LOCAL_DISPLAY_TRIAL_WINDOW_MS", 100, 20, 1000);
+    uint32_t peak = ld_trial_uint("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT", 150, 100, 400);
+    uint32_t target = ld_trial_uint("LOCAL_DISPLAY_TRIAL_TARGET_BPS", bitrate, 1000000, 150000000);
+    if (!window || !peak || !target || (cap && (!capAtCreation || seconds <= 0)) ||
+        (!capAtCreation && (getenv("LOCAL_DISPLAY_TRIAL_WINDOW_MS") || getenv("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT"))) ||
+        (getenv("LOCAL_DISPLAY_TRIAL_TARGET_BPS") && seconds <= 0)) seconds = -1;
     return (LDEncoderTrial){.startFile = path && path[0] == '/' ? path : NULL,
-                            .fps = fps, .bitrate = bitrate, .phase = -1, .fixedGOPSeconds = seconds,
+                            .fps = fps, .bitrate = target, .windowMs = window, .peakPercent = peak, .phase = -1, .fixedGOPSeconds = seconds,
                             .capAtCreation = capAtCreation};
 }
 

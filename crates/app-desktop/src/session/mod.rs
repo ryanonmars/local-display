@@ -56,6 +56,8 @@ pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
         "--verify-receiver-lifecycle" => verify_receiver_lifecycle(rest),
         #[cfg(target_os = "macos")]
         "--host" => paired_host(rest),
+        #[cfg(all(target_os = "macos", debug_assertions))]
+        "--trial-offer" => trial_offer(rest),
         "--receive" => paired_receiver(rest),
         "--bench-transport" => transport_probe::command(rest),
         _ => return None,
@@ -234,6 +236,54 @@ fn loopback_worker_with_progress(
             receiver_result
         })
     }
+}
+
+/// Drive the normal pinned offer/accept path from a signed diagnostic bundle.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn trial_offer(args: &[OsString]) -> SessionResult {
+    let [route, label, rest @ ..] = args else {
+        return Err("usage: --trial-offer PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
+    };
+    let route = parse_address(route)?;
+    let label = checked_text(label)?;
+    let request = parse_request(rest)?;
+    let expected = display_pairing::load_trusted_peer(label)?.fingerprint();
+    let (progress, _status) = watch::channel(HostProgress::Waiting);
+    let rt = runtime()?;
+    let (mut done, stop) = open_paired_host(label, expected, &[route], request, progress)?;
+    let (result, mut received) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("local-display-trial-control".into())
+        .spawn(move || {
+            rt.block_on(async move {
+                let run: SessionResult = async {
+                    let mut terminate =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+                    tokio::select! {
+                        completed = &mut done => return completed?,
+                        _ = tokio::signal::ctrl_c() => {},
+                        _ = terminate.recv() => {},
+                    }
+                    stop.send_replace(true);
+                    done.await?
+                }
+                .await;
+                let _ = result.send(run);
+            })
+        })?;
+    // Keep AppKit's main queue available for cursor shape sampling just like the GUI host.
+    let outcome = std::rc::Rc::new(std::cell::RefCell::new(None));
+    let output = outcome.clone();
+    gpui::Application::new().run(move |cx: &mut gpui::App| {
+        cx.spawn(async move |cx| {
+            output.replace(Some((&mut received).await));
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+    outcome
+        .take()
+        .ok_or("Host event loop ended before the trial finished")??
 }
 
 #[cfg(target_os = "macos")]

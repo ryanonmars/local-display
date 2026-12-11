@@ -286,8 +286,10 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         return false;
     }
     const uint32_t keyframeSeconds = _trial.fixedGOPSeconds ?: 1;
+    const uint32_t averageBitrate = _trial.bitrate;
 #else
     const uint32_t keyframeSeconds = 1;
+    const uint32_t averageBitrate = config.bitrate;
 #endif
     NSDictionary *encoderSpec = @{
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES
@@ -307,7 +309,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @YES,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(config.fps),
-        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(config.bitrate),
+        (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(averageBitrate),
         (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(config.fps * keyframeSeconds),
         (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(keyframeSeconds),
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
@@ -317,8 +319,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     };
     if (VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) != noErr) return false;
 #ifdef LD_ENCODER_TRIAL
+    if (_trial.fixedGOPSeconds) fprintf(stderr, "gop_trial configured target_bps=%u window_ms=%u peak_percent=%u\n",
+                                         averageBitrate, _trial.capAtCreation ? _trial.windowMs : 0,
+                                         _trial.capAtCreation ? _trial.peakPercent : 0);
     if (_trial.capAtCreation) {
-        NSArray *limit = @[@((uint64_t)config.bitrate * 3 / 160), @0.1];
+        uint64_t bytes = (uint64_t)averageBitrate * _trial.windowMs * _trial.peakPercent / 800000;
+        NSArray *limit = @[@(bytes), @(_trial.windowMs / 1000.0)];
         if (VTSessionSetProperty(_encoder, kVTCompressionPropertyKey_DataRateLimits,
                                  (__bridge CFArrayRef)limit) != noErr) return false;
     }
