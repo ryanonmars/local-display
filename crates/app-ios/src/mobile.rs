@@ -564,6 +564,8 @@ mod integration {
         _: *const u8,
         _: usize,
         _: u64,
+        _: u64,
+        _: u64,
     ) -> bool {
         false
     }
