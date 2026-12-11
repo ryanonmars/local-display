@@ -21,6 +21,7 @@ typedef struct {
     uint64_t call_ns;
     uint64_t output;
     size_t bytes;
+    bool keyframe;
     uint32_t in_flight;
 } FrameSample;
 
@@ -45,6 +46,9 @@ static void encoded(void *context, void *source, OSStatus status,
     if (status == noErr && (flags & kVTEncodeInfo_FrameDropped) == 0 &&
         sample != NULL && CMSampleBufferDataIsReady(sample)) {
         frame->bytes = CMSampleBufferGetTotalSampleSize(sample);
+        CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
+        NSDictionary *attachment = [(__bridge NSArray *)attachments firstObject];
+        frame->keyframe = ![attachment[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
     }
     state->callback_failed |= status != noErr;
     state->in_flight--;
@@ -61,7 +65,20 @@ static NSDictionary *source_attributes(void) {
 
 // Immutable synthetic motion. Preparing it before measurement avoids timing source generation,
 // disk I/O, and a decoder. The pixels are identical across depth runs at a given resolution.
-static CVPixelBufferRef make_source(int width, int height, int step) {
+static uint8_t textured_luma(int x, int y, int step) {
+    // Stationary, high-detail background and a moving strip. A sync sample
+    // must represent the whole textured surface, while deltas can reuse it.
+    uint32_t v = (uint32_t)x * 0x9e3779b9u ^ (uint32_t)y * 0x85ebca6bu;
+    v ^= v >> 16;
+    v *= 0x7feb352du;
+    v ^= v >> 15;
+    if ((x + step * 11) % 512 < 28) {
+        return (uint8_t)(210 + ((x ^ y) & 15));
+    }
+    return (uint8_t)(48 + ((v >> 25) & 95) + (x / 64 + y / 32) % 5 * 10);
+}
+
+static CVPixelBufferRef make_source(int width, int height, int step, bool textured) {
     CVPixelBufferRef buffer = NULL;
     CVReturn result = CVPixelBufferCreate(kCFAllocatorDefault, (size_t)width, (size_t)height,
         kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -83,6 +100,10 @@ static CVPixelBufferRef make_source(int width, int height, int step) {
             for (int x = 0; x < width; x++) {
                 int position = x + 11 * step + y / 2;
                 if (plane == 0) {
+                    if (textured) {
+                        row[x] = textured_luma(x, y, step);
+                        continue;
+                    }
                     int background = 34 + (x / 63 + y / 31) % 6 * 27;
                     int moving = 38 + (position % 241) * 3 / 4;
                     row[x] = (uint8_t)((position / 123 % 5 < 2 ? moving : background) +
@@ -97,7 +118,7 @@ static CVPixelBufferRef make_source(int width, int height, int step) {
     return buffer;
 }
 
-static OSStatus make_encoder(int width, int height, int bitrate, OutputState *state,
+static OSStatus make_encoder(int width, int height, int bitrate, int gop, bool limit_rate, OutputState *state,
                              VTCompressionSessionRef *session) {
     NSDictionary *spec = @{
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
@@ -113,14 +134,21 @@ static OSStatus make_encoder(int width, int height, int bitrate, OutputState *st
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(FPS),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(bitrate),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(FPS),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @1,
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(gop),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(gop / (double)FPS),
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
         (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries: (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
         (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction: (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
         (__bridge NSString *)kVTCompressionPropertyKey_YCbCrMatrix: (__bridge NSString *)kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2,
     };
     status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)settings);
+    if (status == noErr && limit_rate) {
+        // Request 150% of the target average over 100 ms of decode time.
+        // Inspect measured sizes to see whether the encoder honored the request.
+        NSArray *limit = @[@(bitrate * 3 / 160), @0.1];
+        status = VTSessionSetProperty(*session, kVTCompressionPropertyKey_DataRateLimits,
+                                      (__bridge CFArrayRef)limit);
+    }
     if (status == noErr) {
         status = VTCompressionSessionPrepareToEncodeFrames(*session);
     }
@@ -275,7 +303,24 @@ static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end
     return success;
 }
 
-static bool run(int width, int height, uint32_t depth, size_t count, bool paced) {
+// Write after the run so tracing does not introduce per-frame disk I/O.
+static bool save_trace(const char *path, const FrameSample *samples, size_t count) {
+    FILE *file = fopen(path, "wx");
+    if (file == NULL) {
+        perror(path);
+        return false;
+    }
+    bool ok = fprintf(file, "input_index,warmup,deadline_ns,start_ns,output_ns,bytes,keyframe\n") > 0;
+    for (size_t i = 0; ok && i < count; i++) {
+        const FrameSample *f = &samples[i];
+        ok = fprintf(file, "%zu,%d,%llu,%llu,%llu,%zu,%d\n", i, i < WarmupFrames,
+                     f->deadline, f->start, f->output, f->bytes, f->keyframe) > 0;
+    }
+    return fclose(file) == 0 && ok;
+}
+
+static bool run(int width, int height, uint32_t depth, size_t count, bool paced,
+                int gop, bool limit_rate, const char *trace, bool textured) {
     int bitrate = MIN(48000000, MAX(2000000, width * height * FPS / 10));
     OutputState state = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
     CVPixelBufferRef sources[SourceCount] = {0};
@@ -286,21 +331,25 @@ static bool run(int width, int height, uint32_t depth, size_t count, bool paced)
         goto cleanup;
     }
     for (int i = 0; i < SourceCount; i++) {
-        sources[i] = make_source(width, height, i);
+        sources[i] = make_source(width, height, i, textured);
         if (sources[i] == NULL) {
             fprintf(stderr, "Could not allocate IOSurface-backed NV12 inputs.\n");
             goto cleanup;
         }
     }
-    OSStatus status = make_encoder(width, height, bitrate, &state, &session);
+    OSStatus status = make_encoder(width, height, bitrate, gop, limit_rate, &state, &session);
     if (status != noErr) {
         fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);
         goto cleanup;
     }
     if (submit(session, sources, samples, count + WarmupFrames, depth, paced, &state)) {
-        printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u ",
-               width, height, FPS, bitrate, depth);
+        printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u gop_frames=%d rate=%s texture=%s ",
+               width, height, FPS, bitrate, depth, gop, limit_rate ? "cap100ms" : "average",
+               textured ? "detailed" : "original");
         success = report(samples + WarmupFrames, count, samples[WarmupFrames - 1].output);
+        if (success && trace != NULL) {
+            success = save_trace(trace, samples, count + WarmupFrames);
+        }
     }
 cleanup:
     if (session != NULL) {
@@ -330,12 +379,19 @@ int main(int argc, const char *argv[]) {
         int height = argc > 1 ? (int)option(argv[1], 720, 1440) : 0;
         uint32_t depth = argc > 2 ? (uint32_t)option(argv[2], 1, 8) : 0;
         size_t count = argc > 3 ? (size_t)option(argv[3], 120, 3600) : 240;
-        if (argc < 3 || argc > 5 || (argc == 5 && strcmp(argv[4], "paced") != 0) ||
+        int gop = argc > 5 ? (int)option(argv[5], 1, 600) : FPS;
+        const char *rate = argc > 6 ? argv[6] : "average";
+        bool limit_rate = strcmp(rate, "cap100ms") == 0;
+        bool textured = argc > 4 && strcmp(argv[4], "paced-texture") == 0;
+        if (argc < 3 || argc > 8 || (argc > 4 && !textured && strcmp(argv[4], "paced") != 0) ||
+            gop == 0 || (!limit_rate && strcmp(rate, "average") != 0) ||
             (height != 720 && height != 1080 && height != 1440) ||
             depth == 0 || count == 0) {
-            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES [paced]]\n");
+            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES [paced|paced-texture [GOP_FRAMES [average|cap100ms [TRACE.csv]]]]]\n");
             return 2;
         }
-        return run(height * 16 / 9, height, depth, count, argc == 5) ? 0 : 1;
+        const char *trace = argc > 7 ? argv[7] : NULL;
+        bool success = run(height * 16 / 9, height, depth, count, argc > 4, gop, limit_rate, trace, textured);
+        return success ? 0 : 1;
     }
 }
