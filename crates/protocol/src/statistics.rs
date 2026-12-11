@@ -19,6 +19,8 @@ pub struct HostStatistics {
     pub encoder_input_millifps: Option<u32>,
     pub encoder_output_millifps: Option<u32>,
     pub transmitted_millifps: u32,
+    /// Mean positive callback-minus-display offset among encoded frames pulled by the host.
+    /// Ahead-of-callback, equal, and unavailable timestamps are excluded.
     pub capture_delivery_us: Option<u32>,
     pub encode_us: Option<u32>,
     pub send_write_us: Option<u32>,

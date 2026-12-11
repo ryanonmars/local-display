@@ -36,6 +36,12 @@ pub struct CaptureMetrics {
     pub complete_gap_ns: u64,
     pub complete_gap_count: u64,
     pub complete_gaps_over_24_ms: u64,
+    pub display_time_missing: u64,
+    pub display_time_ahead: u64,
+    pub display_time_at_or_before_callback: u64,
+    pub force_keyframe_submissions: u64,
+    pub output_queue_full_events: u64,
+    pub output_dependency_skips: u64,
 }
 
 #[derive(Debug)]
@@ -47,7 +53,8 @@ pub struct EncodedFrame {
     pub captured_ns: u64,
     /// ScreenCaptureKit presentation timestamp on the host.
     pub source_pts_ns: u64,
-    /// ScreenCaptureKit display time to buffer delivery, or zero when unavailable.
+    /// Positive callback time minus ScreenCaptureKit display time.
+    /// Zero also represents unavailable, equal, and ahead-of-callback timestamps.
     pub capture_delay_ns: u64,
     /// VideoToolbox submission to the encoder callback.
     pub encode_ns: u64,
@@ -296,5 +303,33 @@ impl Drop for Decoder {
     fn drop(&mut self) {
         // SAFETY: Release the uniquely owned decoder after its synchronous operations.
         unsafe { ld_decoder_free(self.0.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod capture_time_tests {
+    use super::CaptureMetrics;
+
+    unsafe extern "C" {
+        fn ld_capture_record_display_time(
+            metrics: *mut CaptureMetrics,
+            display_ns: u64,
+            callback_ns: u64,
+        ) -> u64;
+    }
+
+    #[test]
+    fn counts_each_complete_timestamp_and_preserves_unsigned_wire_delays() {
+        let mut metrics = CaptureMetrics::default();
+        for (display, callback, expected_delay) in
+            [(0, 10, 0), (10, 0, 0), (12, 10, 0), (10, 10, 0), (8, 10, 2)]
+        {
+            // SAFETY: The native accumulator writes only to this live metrics value.
+            let delay = unsafe { ld_capture_record_display_time(&mut metrics, display, callback) };
+            assert_eq!(delay, expected_delay);
+        }
+        assert_eq!(metrics.display_time_missing, 2);
+        assert_eq!(metrics.display_time_ahead, 1);
+        assert_eq!(metrics.display_time_at_or_before_callback, 2);
     }
 }

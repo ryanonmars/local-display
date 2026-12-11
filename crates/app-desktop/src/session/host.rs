@@ -207,13 +207,17 @@ async fn serve_session(
         let negotiated = connection.supports_session_statistics();
         let keyframe = capture.keyframe.clone();
         let latest_receiver = Cell::new(None::<ReceiverStatistics>);
+        let remote_keyframe_requests = Cell::new(0_u64);
         let controls = async {
             loop {
                 match read_control(&mut control_in).await? {
                     Control::Stop {} => {
                         return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
                     }
-                    Control::RequestKeyframe {} => keyframe.store(true, Ordering::Release),
+                    Control::RequestKeyframe {} => {
+                        remote_keyframe_requests.set(remote_keyframe_requests.get() + 1);
+                        keyframe.store(true, Ordering::Release);
+                    }
                     Control::ReceiverStatistics { statistics } if negotiated => {
                         latest_receiver.set(Some(statistics))
                     }
@@ -290,6 +294,7 @@ async fn serve_session(
                     resident_bytes = host.resident_bytes,
                     rtt_ms = f64::from(path.rtt_us) / 1e3,
                     interval_rtt_delta_ms = f64::from(path.rtt_sample_delta_us) / 1e3,
+                    remote_keyframe_requests_total = remote_keyframe_requests.get(),
                     path_sent_packets = path.sent_packets,
                     path_lost_packets = path.lost_packets,
                     congestion_window_bytes = path.congestion_window_bytes,
@@ -556,7 +561,8 @@ fn send_frames(
     keyframe: &AtomicBool,
 ) {
     let mut wait_for_idr = true;
-    let mut send_drops = 0_u64;
+    let mut send_queue_full_drops = 0_u64;
+    let mut send_dependency_skips = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
     let mut delivery_ns = 0u64;
@@ -586,24 +592,24 @@ fn send_frames(
                     "host pulled encoded frame"
                 );
                 if wait_for_idr && !frame.keyframe {
-                    send_drops += 1;
-                    continue;
-                }
-                let frame = VideoFrame {
-                    keyframe: frame.keyframe,
-                    captured_ns: frame.captured_ns,
-                    capture_delay_ns: frame.capture_delay_ns,
-                    encode_ns: frame.encode_ns,
-                    bytes: frame.bytes,
-                };
-                match output.try_send(frame) {
-                    Ok(()) => wait_for_idr = false,
-                    Err(mpsc::error::TrySendError::Full(_)) => {
-                        send_drops += 1;
-                        wait_for_idr = true;
-                        capture.request_keyframe();
+                    send_dependency_skips += 1;
+                } else {
+                    let frame = VideoFrame {
+                        keyframe: frame.keyframe,
+                        captured_ns: frame.captured_ns,
+                        capture_delay_ns: frame.capture_delay_ns,
+                        encode_ns: frame.encode_ns,
+                        bytes: frame.bytes,
+                    };
+                    match output.try_send(frame) {
+                        Ok(()) => wait_for_idr = false,
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            send_queue_full_drops += 1;
+                            wait_for_idr = true;
+                            capture.request_keyframe();
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
-                    Err(mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
             Ok(None) => {}
@@ -634,6 +640,7 @@ fn send_frames(
                     .saturating_sub(previous.complete_gap_count),
             );
             let send_queue_depth = (output.max_capacity() - output.capacity()) as u32;
+            let send_drops = send_queue_full_drops + send_dependency_skips;
             reports.send_replace(HostStatistics {
                 capture_millifps: Some(capture_fps),
                 encoder_input_millifps: Some(encoder_input_fps),
@@ -652,7 +659,17 @@ fn send_frames(
                 capture_fps = f64::from(capture_fps) / 1e3,
                 encoder_input_fps = f64::from(encoder_input_fps) / 1e3,
                 encode_fps = f64::from(encoder_output_fps) / 1e3,
-                capture_delivery_us,
+                pulled_positive_display_to_callback_mean_us = capture_delivery_us,
+                pulled_positive_display_to_callback_samples = delivery_samples,
+                sc_complete_display_time_ahead = metrics
+                    .display_time_ahead
+                    .saturating_sub(previous.display_time_ahead),
+                sc_complete_display_time_missing = metrics
+                    .display_time_missing
+                    .saturating_sub(previous.display_time_missing),
+                sc_complete_display_time_at_or_before_callback = metrics
+                    .display_time_at_or_before_callback
+                    .saturating_sub(previous.display_time_at_or_before_callback),
                 encode_us,
                 sc_idle_fps = f64::from(milli_rate(
                     metrics.idle_samples.saturating_sub(previous.idle_samples),
@@ -669,9 +686,14 @@ fn send_frames(
                 capture_dropped = metrics.capture_dropped,
                 encoder_dropped = metrics.encoder_dropped,
                 encoder_queue_depth = metrics.encoder_pending,
+                native_force_keyframe_submissions_total = metrics.force_keyframe_submissions,
+                native_output_queue_full_events_total = metrics.output_queue_full_events,
+                native_output_dependency_skips_total = metrics.output_dependency_skips,
                 native_queue_dropped = metrics.queue_dropped,
                 native_queue_depth = metrics.queue_depth,
                 send_queue_depth,
+                send_queue_full_drops_total = send_queue_full_drops,
+                send_dependency_skips_total = send_dependency_skips,
                 send_drops,
                 "host performance"
             );

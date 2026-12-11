@@ -39,6 +39,12 @@ typedef struct {
     uint64_t complete_gap_ns;
     uint64_t complete_gap_count;
     uint64_t complete_gaps_over_24_ms;
+    uint64_t display_time_missing;
+    uint64_t display_time_ahead;
+    uint64_t display_time_at_or_before_callback;
+    uint64_t force_keyframe_submissions;
+    uint64_t output_queue_full_events;
+    uint64_t output_dependency_skips;
 } LDCaptureMetrics;
 
 unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
@@ -101,6 +107,21 @@ uint64_t ld_media_monotonic_ns(void) {
 
 static uint64_t elapsed_ns(uint64_t from, uint64_t to) {
     return from != 0 && to >= from ? to - from : 0;
+}
+
+// Count complete callbacks before any frame drops. The wire format can express
+// only positive offsets. Keep its zero sentinel for the other cases.
+uint64_t ld_capture_record_display_time(LDCaptureMetrics *metrics, uint64_t display_ns, uint64_t callback_ns) {
+    if (display_ns == 0 || callback_ns == 0) {
+        metrics->display_time_missing++;
+        return 0;
+    }
+    if (display_ns > callback_ns) {
+        metrics->display_time_ahead++;
+        return 0;
+    }
+    metrics->display_time_at_or_before_callback++;
+    return callback_ns - display_ns;
 }
 
 static bool hardware_active(VTSessionRef session, CFStringRef key) {
@@ -485,6 +506,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             return;
         }
         _metrics.captured++;
+        uint64_t captureDelayNs = ld_capture_record_display_time(&_metrics, displayNs, captured);
         uint64_t frameGapNs = elapsed_ns(_previousCompletePtsNs, ptsNs);
         _previousCompletePtsNs = ptsNs;
         if (frameGapNs != 0) {
@@ -509,11 +531,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             .token = token,
             .capturedNs = captured,
             .sourcePtsNs = ptsNs,
-            .captureDelayNs = elapsed_ns(displayNs, captured),
+            .captureDelayNs = captureDelayNs,
             .encodeStartedNs = ld_media_monotonic_ns(),
         };
         _metrics.submitted++;
         bool forceIDR = _forceIDR;
+        _metrics.force_keyframe_submissions += forceIDR;
         _forceIDR = false;
         [_lock unlock];
 
@@ -556,9 +579,11 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     _metrics.encoded++;
     bool keyframe = keyframe_sample(sample);
     if (_frames.count == MaxOutputFrames) {
+        _metrics.output_queue_full_events++;
         [self discardDependencies];
     }
     if (_waitingForIDR && !keyframe) {
+        _metrics.output_dependency_skips++;
         _metrics.queue_dropped++;
         [_lock unlock];
         return;
