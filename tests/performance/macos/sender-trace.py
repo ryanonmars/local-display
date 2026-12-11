@@ -117,7 +117,7 @@ def quantiles(values):
     values = sorted(values)
     if not values:
         return "unavailable"
-    ranks = (math.ceil(q * len(values)) - 1 for q in (0.50, 0.95, 0.99))
+    ranks = (math.ceil(q * len(values)) - 1 for q in (0.50, 0.95, 0.99, 1.0))
     return "/".join(f"{values[rank]:.2f}" for rank in ranks) + f" (n={len(values)})"
 
 
@@ -189,7 +189,7 @@ def report_write_sizes(pulled, written):
             continue
         sizes = quantiles(frame_values(frames, "media_bytes"))
         writes = quantiles(frame_values(frames, "quic_write_us"))
-        print(f"  {label}, p50/p95/p99: payload kB {sizes}, QUIC write ms {writes}")
+        print(f"  {label}, p50/p95/p99/max: payload kB {sizes}, QUIC write ms {writes}")
 
 
 def write_freshness(written, threshold_ms=50):
@@ -231,8 +231,8 @@ def report_freshness(written):
     if worst is None:
         return
     gap, callbacks, age, write, frame_id = worst
-    print(f"  Previous frame age immediately before next host write (ms), p50/p95/p99: "
-          f"{quantiles(peaks)}, max {max(peaks):.2f}")
+    print(f"  Previous frame age immediately before next host write (ms), p50/p95/p99/max: "
+          f"{quantiles(peaks)}")
     print(f"  Last written frame older than 50 ms: {100 * stale / observed:.1f}% "
           f"of {observed / 1000:.2f} observed seconds")
     print(f"  Longest host write gap {gap:.2f} ms: callback gap between the two written "
@@ -279,7 +279,7 @@ def summarize(session, receiver, phases, capture_end, trim):
                                "media_handled_elapsed_us"),
         ]
         for label, values in distributions:
-            print(f"  {label}, p50/p95/p99: {quantiles(values)}")
+            print(f"  {label}, p50/p95/p99/max: {quantiles(values)}")
         report_freshness(written)
         report_write_sizes(pulled, written)
         capture_rates = report_values(capture, (("capture_fps", "captured", 1), ("encoder_input_fps", "encode input", 1),
@@ -346,8 +346,8 @@ def report_cursor(samples, events):
     during = [t for t in captures if samples[0] <= t <= samples[-1]]
     print(f"\nCursor-only observer: {len(samples)} position changes in "
           f"{(samples[-1] - samples[0]) / 1e9:.2f} s, {len(during)} written frame IDs in span")
-    print(f"  Observed pointer-change gap (ms), p50/p95/p99: {quantiles(intervals(samples, 1e6))}")
-    print(f"  Change to write of next frame with a later capture callback (ms), p50/p95/p99: "
+    print(f"  Observed pointer-change gap (ms), p50/p95/p99/max: {quantiles(intervals(samples, 1e6))}")
+    print(f"  Change to write of next frame with a later capture callback (ms), p50/p95/p99/max: "
           f"{quantiles(estimates)}, unmatched {len(samples) - len(estimates)}")
     print(f"  Change to next capture callback among written frames (ms): {quantiles(capture_waits)}")
     matched = [frames[t] for t in during]

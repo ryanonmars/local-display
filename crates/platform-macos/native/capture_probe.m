@@ -7,6 +7,7 @@ typedef struct {
     double arrival;
     double pts;
     double display;
+    size_t idleBefore;
 } CaptureTime;
 
 static double host_seconds(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
@@ -52,7 +53,7 @@ API_AVAILABLE(macos(12.3))
     NSNumber *display = metadata[SCStreamFrameInfoDisplayTime];
     samples[count++] = (CaptureTime){
         arrival, CMTimeGetSeconds(pts),
-        display ? CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(display.unsignedLongLongValue)) : NAN};
+        display ? CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(display.unsignedLongLongValue)) : NAN, idle};
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     self.error = error;
@@ -106,12 +107,26 @@ static BOOL measure_phase(LDCaptureProbe *sink, dispatch_queue_t queue, const ch
     size_t n = sink->count, k = 0, overTwo = 0, overThree = 0;
     printf("phase=%s seconds=%.3f complete=%zu idle=%zu other=%zu omitted=%zu complete_fps=%.2f", phase,
            end - start, n, sink->idle, sink->other, sink->omitted, n / (end - start));
+    // Compare intervals on each clock separately. A delivery stall can coincide
+    // with a long source PTS gap or with late delivery of regularly timed samples.
+    size_t sourceStalls = 0, callbackOnlyStalls = 0, withIdle = 0;
     for (size_t i = 1; i < n; ++i) {
-        double gap = (sink->samples[i].arrival - sink->samples[i - 1].arrival) * 1000;
+        CaptureTime a = sink->samples[i - 1], b = sink->samples[i];
+        double gap = (b.arrival - a.arrival) * 1000;
         values[k++] = gap;
         overTwo += gap > 2000.0 / 60;
-        overThree += gap > 3000.0 / 60;
+        if (gap > 3000.0 / 60) {
+            overThree++;
+            if (b.pts - a.pts > 0.050) {
+                sourceStalls++;
+            } else {
+                callbackOnlyStalls++;
+            }
+            withIdle += b.idleBefore != a.idleBefore;
+        }
     }
+    printf(" delivery_gaps_over_50ms_with_source_gap=%zu without_source_gap=%zu with_idle=%zu",
+           sourceStalls, callbackOnlyStalls, withIdle);
     // Include silence at either edge: an extended freeze can contain no callback.
     double leading = n ? sink->samples[0].arrival - start : end - start;
     double trailing = n ? end - sink->samples[n - 1].arrival : end - start;
@@ -208,10 +223,23 @@ static int run_capture_probe(uint32_t displayID, uint32_t width, uint32_t height
         return 4;
     }
     SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-    SCStream *stream = [[SCStream alloc] initWithFilter:filter
-                                          configuration:ld_stream_settings(width, height, 60, false)
-                                               delegate:sink];
-    dispatch_queue_t queue = dispatch_queue_create("local-display.capture-probe", DISPATCH_QUEUE_SERIAL);
+    SCStreamConfiguration *settings = ld_stream_settings(width, height, 60, false);
+    NSString *variant = NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_CAPTURE_PROBE"] ?: @"baseline";
+    dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
+    if ([variant isEqualToString:@"unthrottled"]) {
+        settings.minimumFrameInterval = kCMTimeZero;
+    } else if ([variant isEqualToString:@"interactive"]) {
+        attr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    } else if ([variant isEqualToString:@"depth5"]) {
+        settings.queueDepth = 5;
+    } else if (![variant isEqualToString:@"baseline"]) {
+        fprintf(stderr, "Unknown capture benchmark configuration.\n");
+        [window close];
+        return 5;
+    }
+    printf("capture_variant=%s depth=%ld\n", variant.UTF8String, (long)settings.queueDepth);
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:sink];
+    dispatch_queue_t queue = dispatch_queue_create("local-display.capture-probe", attr);
     NSError *error = nil;
     if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
         fprintf(stderr, "SCStream output: %s\n", error.localizedDescription.UTF8String);
