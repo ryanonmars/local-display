@@ -175,7 +175,7 @@ async fn serve_session(
             _ = connection.closed() => return Ok(false),
             result = timeout(START_TIMEOUT, ready) => result??,
         };
-        let display_id = match result {
+        let (display_id, native_capture) = match result {
             Ok(display_id) => display_id,
             Err(error) => {
                 tracing::warn!(%error, "could not start native capture");
@@ -237,6 +237,9 @@ async fn serve_session(
                 let start = Instant::now();
                 timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
                 let elapsed = start.elapsed();
+                if let Some(capture) = native_capture.upgrade() {
+                    capture.write_completed(frame.keyframe);
+                }
                 sent.set(
                     sent.get()
                         .record(frame.bytes.len(), elapsed, capture_age_ns),
@@ -419,14 +422,14 @@ struct CaptureWorker {
     thread: Option<JoinHandle<Result<(), VirtualDisplayError>>>,
 }
 
-type Startup = oneshot::Receiver<Result<u32, String>>;
+type Startup = oneshot::Receiver<Result<(u32, std::sync::Weak<Capture>), String>>;
 
 fn send_queue_capacity(kind: SessionKind, mode: DisplayMode, override_size: Option<&str>) -> usize {
     match override_size {
         Some("1") => 1,
         Some("2") => 2,
-        // One extra slot absorbs short writes of large 1440p keyframes. This
-        // avoids immediately discarding a reference and forcing another IDR.
+        // Preserve the tested handoff capacity. Encoder, handoff and writer
+        // share one native admission budget regardless of this capacity.
         _ if kind == SessionKind::Extend
             && (mode.width, mode.height, mode.refresh_millihertz) == (2560, 1440, 60_000) =>
         {
@@ -485,13 +488,16 @@ impl CaptureWorker {
                     shorter_capture_interval,
                 };
                 let capture = match Capture::start(config) {
-                    Ok(capture) => capture,
+                    Ok(capture) => Arc::new(capture),
                     Err(error) => {
                         let _ = ready_tx.send(Err(error.to_string()));
                         return close_display(display);
                     }
                 };
-                if ready_tx.send(Ok(display_id)).is_ok() {
+                if ready_tx
+                    .send(Ok((display_id, Arc::downgrade(&capture))))
+                    .is_ok()
+                {
                     tracing::info!(
                         interval_percent = if shorter_capture_interval { 90 } else { 100 },
                         send_queue_capacity = queue_capacity,
@@ -524,6 +530,7 @@ impl CaptureWorker {
 
     async fn shutdown(&mut self) -> SessionResult {
         self.stop.store(true, Ordering::Release);
+        self.frames.close();
         if let Some(worker) = self.thread.take() {
             tokio::task::spawn_blocking(move || worker.join())
                 .await?
@@ -536,6 +543,7 @@ impl CaptureWorker {
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        self.frames.close();
         if let Some(worker) = self.thread.take() {
             match worker.join() {
                 Ok(Ok(())) => {}
@@ -560,9 +568,7 @@ fn send_frames(
     stop: &AtomicBool,
     keyframe: &AtomicBool,
 ) {
-    let mut wait_for_idr = true;
-    let mut send_queue_full_drops = 0_u64;
-    let mut send_dependency_skips = 0_u64;
+    let mut send_queue_waits = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
     let mut delivery_ns = 0u64;
@@ -591,25 +597,18 @@ fn send_frames(
                     keyframe = frame.keyframe,
                     "host pulled encoded frame"
                 );
-                if wait_for_idr && !frame.keyframe {
-                    send_dependency_skips += 1;
-                } else {
-                    let frame = VideoFrame {
-                        keyframe: frame.keyframe,
-                        captured_ns: frame.captured_ns,
-                        capture_delay_ns: frame.capture_delay_ns,
-                        encode_ns: frame.encode_ns,
-                        bytes: frame.bytes,
-                    };
-                    match output.try_send(frame) {
-                        Ok(()) => wait_for_idr = false,
-                        Err(mpsc::error::TrySendError::Full(_)) => {
-                            send_queue_full_drops += 1;
-                            wait_for_idr = true;
-                            capture.request_keyframe();
-                        }
-                        Err(mpsc::error::TrySendError::Closed(_)) => break,
-                    }
+                let frame = VideoFrame {
+                    keyframe: frame.keyframe,
+                    captured_ns: frame.captured_ns,
+                    capture_delay_ns: frame.capture_delay_ns,
+                    encode_ns: frame.encode_ns,
+                    bytes: frame.bytes,
+                };
+                if output.capacity() == 0 {
+                    send_queue_waits += 1;
+                }
+                if output.blocking_send(frame).is_err() {
+                    break;
                 }
             }
             Ok(None) => {}
@@ -640,7 +639,6 @@ fn send_frames(
                     .saturating_sub(previous.complete_gap_count),
             );
             let send_queue_depth = (output.max_capacity() - output.capacity()) as u32;
-            let send_drops = send_queue_full_drops + send_dependency_skips;
             reports.send_replace(HostStatistics {
                 capture_millifps: Some(capture_fps),
                 encoder_input_millifps: Some(encoder_input_fps),
@@ -652,7 +650,7 @@ fn send_frames(
                 capture_dropped: Some(metrics.capture_dropped),
                 encoder_dropped: Some(metrics.encoder_dropped),
                 encoded_queue_dropped: Some(metrics.queue_dropped),
-                transport_dropped: Some(send_drops),
+                transport_dropped: Some(0),
                 ..HostStatistics::default()
             });
             tracing::info!(
@@ -692,9 +690,9 @@ fn send_frames(
                 native_queue_dropped = metrics.queue_dropped,
                 native_queue_depth = metrics.queue_depth,
                 send_queue_depth,
-                send_queue_full_drops_total = send_queue_full_drops,
-                send_dependency_skips_total = send_dependency_skips,
-                send_drops,
+                sender_queue_full_waits_total = send_queue_waits,
+                preencode_replaced_total = metrics.raw_replaced,
+                recovery_replays_total = metrics.recovery_replays,
                 "host performance"
             );
             previous = metrics;
