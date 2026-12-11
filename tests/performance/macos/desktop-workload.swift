@@ -6,13 +6,15 @@ import QuartzCore
 // same WindowServer content it would see from any desktop application.
 let arguments = CommandLine.arguments
 let screenKey = NSDeviceDescriptionKey("NSScreenNumber")
-guard arguments.count == 4,
+let workloads = ["static", "scroll", "movement", "video"]
+let selected = arguments.count == 5 ? [arguments[4]] : workloads
+guard (4...5).contains(arguments.count), selected.allSatisfy(workloads.contains),
       let target = UInt32(arguments[1]),
       let phaseSeconds = Double(arguments[2]), (10...600).contains(phaseSeconds),
       let screen = NSScreen.screens.first(where: { $0.deviceDescription[screenKey] as? UInt32 == target }),
       screen.localizedName == "Local Display", target != CGMainDisplayID(),
       FileManager.default.isReadableFile(atPath: arguments[3]) else {
-    fputs("Supply a Local Display virtual display ID, phase duration from 10 to 600 seconds, and a readable movie.\n", stderr)
+    fputs("Supply a Local Display virtual display ID, phase duration from 10 to 600 seconds, a readable movie and optionally one workload (static, scroll, movement, video).\n", stderr)
     exit(1)
 }
 
@@ -54,8 +56,7 @@ holder.autoresizingMask = [.width, .height]
 holder.wantsLayer = true
 holder.layer = video
 let start = ProcessInfo.processInfo.systemUptime
-var phase = -1
-let names = ["static", "scroll", "movement", "video"]
+var phase: String?
 let formatter = ISO8601DateFormatter()
 formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
 func report(_ event: String) {
@@ -66,28 +67,28 @@ report("workload window=\(window.windowNumber) target=\(target) screen=\(window.
 let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     let next = Int(elapsed / phaseSeconds)
-    guard next < names.count else {
+    guard next < selected.count else {
         player.pause()
         window.close()
         report("complete")
         exit(0)
     }
     let localTime = elapsed - Double(next) * phaseSeconds
-    if phase != next {
-        phase = next
-        report("phase=\(names[phase])")
-        if phase == 3 {
+    if phase != selected[next] {
+        phase = selected[next]
+        report("phase=\(selected[next])")
+        if phase == "video" {
             window.setFrameOrigin(origin)
             scroll.removeFromSuperview()
             content.addSubview(holder)
             player.play()
         }
     }
-    if phase == 1 {
+    if phase == "scroll" {
         let offset = (230 * localTime).truncatingRemainder(dividingBy: 4300)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
         scroll.reflectScrolledClipView(scroll.contentView)
-    } else if phase == 2 {
+    } else if phase == "movement" {
         let extentX = area.width * 0.07
         let extentY = area.height * 0.07
         window.setFrameOrigin(NSPoint(x: origin.x + extentX * sin(localTime * 2.1),
