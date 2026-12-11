@@ -3,6 +3,8 @@
 //! Identity storage and the out-of-band exchange belong to the application. mDNS
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
+#[cfg(feature = "media-probe")]
+pub mod media_probe;
 pub mod pairing;
 pub mod presence;
 pub mod video;
@@ -141,6 +143,16 @@ impl PairedEndpoint {
         peer: &TrustedPeer,
         protocols: &[&[u8]],
     ) -> Result<Self, TransportError> {
+        Self::bind_with_transport(local, identity, peer, protocols, |_| {})
+    }
+
+    fn bind_with_transport(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        protocols: &[&[u8]],
+        configure: impl FnOnce(&mut TransportConfig),
+    ) -> Result<Self, TransportError> {
         let mut roots = RootCertStore::empty();
         roots.add(peer.0.clone())?;
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -170,6 +182,7 @@ impl PairedEndpoint {
             .send_window(1024 * 1024)
             .keep_alive_interval(Some(Duration::from_secs(2)))
             .datagram_receive_buffer_size(None);
+        configure(&mut transport);
         let transport = Arc::new(transport);
         let server_crypto = quinn::crypto::rustls::QuicServerConfig::try_from(server_tls)
             .map_err(|_| TransportError::Config)?;

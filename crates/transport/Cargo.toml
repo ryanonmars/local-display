@@ -14,3 +14,15 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 zeroize = "1.8.2"
+
+[features]
+media-probe = []
+
+[[example]]
+name = "phone-network-bench"
+required-features = ["media-probe"]
+
+[[example]]
+name = "phone-network-bench-ios"
+crate-type = ["staticlib"]
+required-features = ["media-probe"]
