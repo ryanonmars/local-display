@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import receiver_trial as runner
+from trial_summary import geometry_times, receiver_hold
 from test_keyframe_stages import fixture
 from trial_summary import MotionPool, document_times, check_matched, probes, resources, settings, span_gaps
 
@@ -65,6 +66,34 @@ class ReceiverTrials(unittest.TestCase):
             tags[rows[0].capture] = (invalid,0,0)
             with self.assertRaisesRegex(ValueError, "marker"):
                 measure()
+
+    def test_geometry_timing_separates_timer_from_actual_changes(self):
+        trace = ("geometry_clock=display\nupdates_ns=1,2,3,4,5,6\n"
+                 "geometry_ns=1,2,4,6")
+        stats = geometry_times(trace, 2, 6)
+        self.assertEqual((stats["clock"], stats["updates"], stats["geometry"]),
+                         ("display", 4, 2))
+        with self.assertRaisesRegex(ValueError, "unknown geometry"):
+            geometry_times(trace + ",7", 2, 6)
+        with self.assertRaisesRegex(ValueError, "unordered"):
+            geometry_times(trace + ",5", 2, 6)
+        with self.assertRaisesRegex(ValueError, "insufficient"):
+            geometry_times(trace, 3, 6)
+        with self.assertRaisesRegex(ValueError, "clock"):
+            geometry_times(trace.replace("display", "unknown"), 2, 6)
+
+    def test_downstream_pause_does_not_claim_the_first_stale_picture_as_recovery(self):
+        rows, _, _ = fixture([0, 16, 33, 348, 365, 382, 399, 416], [0])
+        with self.assertRaisesRegex(ValueError, "missing"):
+            receiver_hold(rows, ordinal=2)
+        rows[1].times["decoded_us"] += 300000
+        rows[1].times["presented_us"] += 300000
+        rows[2].times.pop("presented_us")
+        report = receiver_hold(rows, ordinal=2)
+        self.assertEqual(report["inputs_in_300ms_source_window"], 2)
+        self.assertEqual(report["stale_presentations"], 1)
+        self.assertEqual(report["after_held_decode_ms"], 39)
+        self.assertIsNone(receiver_hold(rows[:-1], ordinal=2)["after_held_decode_ms"])
 
     def test_repair_probe_requires_recovery_and_a_new_draw(self):
         rows, _, _ = fixture(range(0, 170, 17), [0, 2])
