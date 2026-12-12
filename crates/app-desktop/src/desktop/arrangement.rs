@@ -141,66 +141,10 @@ pub(super) enum PreviewLayout {
     TwoRemotes,
 }
 
-/// Desktop coordinates stay in OS points. Only a single extension beside a
-/// single host can change scale without changing the topology of other edges.
-#[derive(Clone, Copy)]
-struct Diagram {
-    adjusted: Option<(usize, f32)>,
-    travel: (f32, f32),
-}
-
-impl Diagram {
-    fn new(screens: &[Screen]) -> Self {
-        let actual = Self {
-            adjusted: None,
-            travel: (1., 1.),
-        };
-        let [a, b] = screens else { return actual };
-        let (main, remote, index) = if a.main { (a, b, 1) } else { (b, a, 0) };
-        if !main.main
-            || main.remote
-            || remote.main
-            || !remote.remote
-            || main.mirrors.is_some()
-            || remote.mirrors.is_some()
-            || main.rect().shared_edge(remote.rect()).is_none()
-        {
-            return actual;
-        }
-        let factor = (main.width / remote.width).min(main.height / remote.height);
-        if factor >= 1. {
-            return actual;
-        }
-        // When edges touch, the distance between centres equals half the sum
-        // of the two extents. Map that distance onto the new sum on each axis.
-        // Inverting the same map for pointer travel preserves partial offsets.
-        let travel = |a: f32, b: f32| (a + b * factor) / (a + b);
-        Self {
-            adjusted: Some((index, factor)),
-            travel: (
-                travel(main.width, remote.width),
-                travel(main.height, remote.height),
-            ),
-        }
-    }
-
-    fn rect(self, index: usize, r: Rect) -> Rect {
-        let Some((remote, factor)) = self.adjusted else {
-            return r;
-        };
-        let size = if index == remote { factor } else { 1. };
-        Rect {
-            x: r.x * self.travel.0 + r.width * (self.travel.0 - size) * 0.5,
-            y: r.y * self.travel.1 + r.height * (self.travel.1 - size) * 0.5,
-            width: r.width * size,
-            height: r.height * size,
-        }
-    }
-}
-
+/// One transform for the whole logical desktop keeps shared edges coincident.
+/// Backing pixels are display details, never canvas coordinates.
 #[derive(Clone, Copy)]
 struct Fit {
-    diagram: Diagram,
     scale: f32,
     offset_x: f32,
     offset_y: f32,
@@ -214,8 +158,7 @@ impl Fit {
         )
     }
 
-    fn project(self, index: usize, rect: Rect) -> Rect {
-        let rect = self.diagram.rect(index, rect);
+    fn project(self, rect: Rect) -> Rect {
         let (x, y) = self.point((rect.x, rect.y));
         Rect {
             x,
@@ -225,34 +168,12 @@ impl Fit {
         }
     }
 
-    // Each rail shows the actual fraction of *that screen's* edge the
-    // pointer can cross. A scaled pair can have different fractions.
-    fn crossing(self, index: usize, raw: Rect, seam: Seam) -> Seam {
-        let tile = self.project(index, raw);
-        let vertical = seam.0.0 == seam.1.0;
-        let endpoint = |(x, y): (f32, f32)| {
-            let mut px = tile.x + (x - raw.x) * tile.width / raw.width;
-            let mut py = tile.y + (y - raw.y) * tile.height / raw.height;
-            if vertical {
-                px += if x == raw.x { 4. } else { -4. };
-            } else {
-                py += if y == raw.y { 4. } else { -4. };
-            }
-            (px, py)
-        };
-        (endpoint(seam.0), endpoint(seam.1))
-    }
-
     fn desktop_delta(self, dx: f32, dy: f32) -> (f32, f32) {
-        (
-            dx / (self.scale * self.diagram.travel.0),
-            dy / (self.scale * self.diagram.travel.1),
-        )
+        (dx / self.scale, dy / self.scale)
     }
 
     fn interpolate(self, target: Self, t: f32) -> Self {
         Self {
-            diagram: target.diagram,
             scale: lerp(self.scale, target.scale, t),
             offset_x: lerp(self.offset_x, target.offset_x, t),
             offset_y: lerp(self.offset_y, target.offset_y, t),
@@ -502,8 +423,7 @@ impl Arrangement {
             return Some(drag.fit);
         }
         self.screens.first()?;
-        let diagram = Diagram::new(&self.screens);
-        let first = diagram.rect(0, self.visible_rect(0));
+        let first = self.visible_rect(0);
         let (mut left, mut top, mut right, mut bottom) = (
             first.x,
             first.y,
@@ -511,7 +431,7 @@ impl Arrangement {
             first.y + first.height,
         );
         for index in 1..self.screens.len() {
-            let screen = diagram.rect(index, self.visible_rect(index));
+            let screen = self.visible_rect(index);
             left = left.min(screen.x);
             top = top.min(screen.y);
             right = right.max(screen.x + screen.width);
@@ -520,7 +440,6 @@ impl Arrangement {
         let scale = ((width - CANVAS_MARGIN * 2.) / (right - left))
             .min((height - CANVAS_MARGIN * 2.) / (bottom - top));
         Some(Fit {
-            diagram,
             scale,
             offset_x: (width - (left + right) * scale) * 0.5,
             offset_y: (height - (top + bottom) * scale) * 0.5,
@@ -569,8 +488,8 @@ impl Arrangement {
         let fit = self.fit((410., 280.))?;
         let start = self.screens[index].rect();
         self.begin_drag(index, (0., 0.), fit);
-        let from = fit.project(index, start);
-        let to = fit.project(index, Rect { x, y, ..start });
+        let from = fit.project(start);
+        let to = fit.project(Rect { x, y, ..start });
         self.drag_to((to.x - from.x, to.y - from.y));
         self.end_drag();
         let target = self.proposal?.snap.rect;
@@ -732,9 +651,7 @@ impl Desktop {
         } else if layout.live_mirror {
             "The receiver mirrors a host display."
         } else if layout.screens.iter().any(|screen| layout.can_move(screen)) {
-            if Diagram::new(&layout.screens).adjusted.is_some() {
-                "Drag to arrange. Marks show cursor crossings."
-            } else if preview {
+            if preview {
                 "Drag a display to arrange your workspace."
             } else {
                 "Drag the extension. Sizes use desktop points."
@@ -982,38 +899,24 @@ impl Desktop {
                     .filter(|(_, screen)| layout.coincident_mirror_source(screen).is_none())
                     .map(|(index, screen)| {
                         let target = layout.visible_rect(index);
-                        let mut rect = drawing_fit.project(index, target);
+                        let mut rect = drawing_fit.project(target);
                         if let Some((settle, t)) = transition
                             && let Some((id, from)) = settle.from_screen
                             && id == screen.id
                         {
-                            let from = drawing_fit.project(index, from);
+                            let from = drawing_fit.project(from);
                             rect.x = lerp(from.x, rect.x, t);
                             rect.y = lerp(from.y, rect.y, t);
                         }
                         self.arrangement_tile(index, rect, drawing_fit, p, cx)
                     }),
             )
-            .map(|canvas| {
-                if drawing_fit.diagram.adjusted.is_none() {
-                    return canvas.when_some(guide, |canvas, ((a, b), opacity)| {
-                        canvas.child(alignment_guide(
-                            (drawing_fit.point(a), drawing_fit.point(b)),
-                            p,
-                            opacity,
-                        ))
-                    });
-                }
-                if transition.is_some_and(|(settle, _)| settle.from_screen.is_some()) {
-                    return canvas;
-                }
-                let pair = [layout.visible_rect(0), layout.visible_rect(1)];
-                canvas.when_some(pair[0].shared_edge(pair[1]), |canvas, seam| {
-                    let opacity = guide.map_or(0.58, |(_, opacity)| 0.58 + opacity * 0.45);
-                    canvas.children(pair.into_iter().enumerate().map(|(index, rect)| {
-                        alignment_guide(drawing_fit.crossing(index, rect, seam), p, opacity)
-                    }))
-                })
+            .when_some(guide, |canvas, ((a, b), opacity)| {
+                canvas.child(alignment_guide(
+                    (drawing_fit.point(a), drawing_fit.point(b)),
+                    p,
+                    opacity,
+                ))
             })
             .when(
                 layout.screens.iter().any(|screen| layout.can_move(screen)),
@@ -1221,8 +1124,8 @@ mod tests {
     fn fitting_preserves_negative_positions_and_aspect_ratios() {
         let arrangement = Arrangement::preview(PreviewLayout::Left);
         let fit = arrangement.fit(CANVAS).unwrap();
-        let main = fit.project(0, arrangement.screens[0].rect());
-        let remote = fit.project(1, arrangement.screens[1].rect());
+        let main = fit.project(arrangement.screens[0].rect());
+        let remote = fit.project(arrangement.screens[1].rect());
 
         assert!((remote.x + remote.width - main.x).abs() < 0.01);
         assert!((main.width / main.height - 1512. / 982.).abs() < 0.01);
@@ -1398,8 +1301,8 @@ mod tests {
             let fit = live.fit((410., 280.)).unwrap();
             let start = live.screens[1].rect();
             live.begin_drag(1, (0., 0.), fit);
-            let a = fit.project(1, start);
-            let b = fit.project(1, Rect { x, y, ..start });
+            let a = fit.project(start);
+            let b = fit.project(Rect { x, y, ..start });
             assert!(live.drag_to((b.x - a.x, b.y - a.y)));
             assert!(live.end_drag());
             let proposal = live.visible_rect(1);
@@ -1413,25 +1316,33 @@ mod tests {
     }
 
     #[test]
-    fn oversized_extension_is_balanced_without_changing_desktop_points_or_pixels() {
-        let mut screens = Arrangement::preview(PreviewLayout::Right).screens;
-        screens[1].width = 2560.;
-        screens[1].height = 1440.;
-        screens[1].pixel_width = 2560;
-        screens[1].pixel_height = 1440;
-        let live = Arrangement::production(screens, false);
-        let main = &live.screens[0];
-        let extension = &live.screens[1];
-        assert_eq!(main.logical_size(), "1512 × 982 pt");
-        assert_eq!(main.mode_label(), "3024 × 1964 px · 120 Hz");
-        assert_eq!(extension.logical_size(), "2560 × 1440 pt");
-        assert_eq!(extension.mode_label(), "2560 × 1440 px · 60 Hz");
+    fn native_ipad_uses_os_bounds_even_when_backing_pixels_change() {
+        let mut screens = leased(PreviewLayout::Left);
+        let remote = &mut screens[1];
+        (remote.x, remote.y) = (-1366., 0.);
+        (remote.width, remote.height) = (1366., 1024.);
+        (remote.pixel_width, remote.pixel_height) = (2732, 2048);
+        let mut live = Arrangement::production(screens, false);
         let fit = live.fit(CANVAS).unwrap();
-        let a = fit.project(0, main.rect());
-        let b = fit.project(1, extension.rect());
-        assert!((b.width - a.width).abs() < 0.001);
-        assert!((b.width / b.height - 2560. / 1440.).abs() < 0.001);
-        assert!((a.x + a.width - b.x).abs() < 0.001);
+        let main = fit.project(live.screens[0].rect());
+        let ipad = fit.project(live.screens[1].rect());
+        assert_eq!(live.screens[0].logical_size(), "1512 × 982 pt");
+        assert_eq!(live.screens[0].mode_label(), "3024 × 1964 px · 120 Hz");
+        assert_eq!(live.screens[1].logical_size(), "1366 × 1024 pt");
+        assert_eq!(live.screens[1].mode_label(), "2732 × 2048 px · 60 Hz");
+        assert!((ipad.width / main.width - 1366. / 1512.).abs() < 0.001);
+        assert!((ipad.height / main.height - 1024. / 982.).abs() < 0.001);
+        assert!((ipad.x + ipad.width - main.x).abs() < 0.001);
+        assert_eq!(ipad.y, main.y);
+
+        let mut snapshot = live.screens.clone();
+        snapshot[1].pixel_width = 1366;
+        snapshot[1].pixel_height = 1024;
+        assert!(live.update_production(snapshot, false));
+        let updated = live.fit(CANVAS).unwrap();
+        assert_eq!(live.screens[1].resolution(), "1366 × 1024");
+        assert_eq!(updated.project(live.screens[0].rect()), main);
+        assert_eq!(updated.project(live.screens[1].rect()), ipad);
     }
 
     #[test]
@@ -1455,9 +1366,12 @@ mod tests {
             assert_eq!(layout.preview_remote_resolution(), Some((width, height)));
             for bounds in [CANVAS, (410., 280.)] {
                 let fit = layout.fit(bounds).unwrap();
-                let a = fit.project(0, layout.screens[0].rect());
-                let b = fit.project(1, remote.rect());
-                assert!(b.width <= a.width + 0.01 && b.height <= a.height + 0.01);
+                let a = fit.project(layout.screens[0].rect());
+                let b = fit.project(remote.rect());
+                assert!((b.width / a.width - remote.width / 1512.).abs() < 0.001);
+                assert!((b.height / a.height - remote.height / 982.).abs() < 0.001);
+                assert!(a.x >= CANVAS_MARGIN - 0.01);
+                assert!(b.x + b.width <= bounds.0 - CANVAS_MARGIN + 0.01);
                 assert!((b.width / b.height - remote.width / remote.height).abs() < 0.001);
                 assert!((a.x + a.width - b.x).abs() < 0.01);
                 assert!((a.y + a.height / 2. - b.y - b.height / 2.).abs() < 0.01);
@@ -1466,7 +1380,7 @@ mod tests {
     }
 
     #[test]
-    fn dragging_half_the_visible_span_preserves_native_offsets_and_crossing_ranges() {
+    fn dragging_in_canvas_points_preserves_desktop_offsets_and_crossing_ranges() {
         let mut screens = leased(PreviewLayout::Right);
         screens[1].width = 2560.;
         screens[1].height = 1440.;
@@ -1475,35 +1389,44 @@ mod tests {
         let mut layout = Arrangement::production(screens, false);
         let fit = layout.fit(CANVAS).unwrap();
         let host = layout.visible_rect(1);
-        let main = fit.project(1, host);
-        let remote = fit.project(0, layout.visible_rect(0));
-        // Move down by half the range from centred to corner-only contact.
+        let main = fit.project(host);
+        let remote = fit.project(layout.visible_rect(0));
+        // Use the host scale to drag a differently sized extension 606 desktop points.
         layout.begin_drag(0, (0., 0.), fit);
-        assert!(layout.drag_to((0., (main.height + remote.height) / 4.)));
+        assert!(layout.drag_to((0., main.height * 606. / host.height)));
         let target = layout.visible_rect(0);
         assert_eq!((target.x, target.y), (1512., 377.));
-        let seam = host.shared_edge(target).unwrap();
-        let ((_, start), (_, end)) = fit.crossing(1, host, seam);
-        assert!(((end - start) / main.height - 605. / 982.).abs() < 0.001);
-        let ((_, start), (_, end)) = fit.crossing(0, target, seam);
-        assert!(((end - start) / remote.height - 605. / 1440.).abs() < 0.001);
+        let (start, end) = layout.proposal.unwrap().snap.seam;
+        let (x, y) = fit.point(start);
+        let (right, bottom) = fit.point(end);
+        assert!((x - remote.x).abs() < 0.001);
+        assert!((right - main.x - main.width).abs() < 0.001);
+        assert!((y - fit.project(target).y).abs() < 0.001);
+        assert!((bottom - main.y - main.height).abs() < 0.001);
+        assert!(((bottom - y) / main.height - 605. / 982.).abs() < 0.001);
+        assert!(((bottom - y) / remote.height - 605. / 1440.).abs() < 0.001);
         assert_eq!(layout.screens[0].y, -229.);
     }
 
     #[test]
-    fn complex_or_disconnected_topology_uses_one_desktop_scale() {
-        for layout in [
+    fn complex_topologies_preserve_origins_and_sizes_relative_to_the_main_display() {
+        for fixture in [
             PreviewLayout::Multiple,
             PreviewLayout::TwoRemotes,
             PreviewLayout::SystemMirror,
         ] {
-            let screens = Arrangement::preview(layout).screens;
-            assert!(Diagram::new(&screens).adjusted.is_none());
+            let layout = Arrangement::preview(fixture);
+            let fit = layout.fit(CANVAS).unwrap();
+            let main = fit.project(layout.screens[0].rect());
+            let scale = main.width / layout.screens[0].width;
+            for screen in &layout.screens[1..] {
+                let tile = fit.project(screen.rect());
+                assert!((tile.x - main.x - screen.x * scale).abs() < 0.001);
+                assert!((tile.y - main.y - screen.y * scale).abs() < 0.001);
+                assert!((tile.width - screen.width * scale).abs() < 0.001);
+                assert!((tile.height - screen.height * scale).abs() < 0.001);
+            }
         }
-        let mut screens = leased(PreviewLayout::Right);
-        screens[1].width = 2560.;
-        screens[1].x += 1.;
-        assert!(Diagram::new(&screens).adjusted.is_none());
     }
 
     #[test]
