@@ -454,6 +454,25 @@ struct CaptureWorker {
 
 type Startup = oneshot::Receiver<Result<(u32, std::sync::Weak<Capture>), String>>;
 
+// A strict 1/60 gate misses real updates on a 60 Hz virtual display when
+// adjacent delivery times straddle the interval. Give SCK 10% timing slack
+// only on measured modes. The display and encoder still run at the requested
+// cadence and SCK still suppresses idle samples. Never uncap a ProMotion mirror.
+fn shorter_capture_interval(kind: SessionKind, mode: DisplayMode, trial: Option<&str>) -> bool {
+    kind == SessionKind::Extend
+        && match trial {
+            Some("90") => true,
+            Some("100") => false,
+            _ => {
+                mode.refresh_millihertz == 60_000
+                    && matches!(
+                        (mode.width, mode.height),
+                        (1280, 720) | (1920, 1080) | (2560, 1440)
+                    )
+            }
+        }
+}
+
 fn send_queue_capacity(kind: SessionKind, mode: DisplayMode, override_size: Option<&str>) -> usize {
     match override_size {
         Some("1") => 1,
@@ -508,10 +527,13 @@ impl CaptureWorker {
                 let display_id = display
                     .as_ref()
                     .map_or_else(main_display_id, VirtualDisplay::id);
-                // Isolate a possible alias between a strict interval and the
-                // compositor's refresh. Keep the encoder and virtual display modes fixed.
-                let shorter_capture_interval = kind == SessionKind::Extend
-                    && std::env::var("LOCAL_DISPLAY_CAPTURE_INTERVAL").as_deref() == Ok("90");
+                let shorter_capture_interval = shorter_capture_interval(
+                    kind,
+                    mode,
+                    std::env::var("LOCAL_DISPLAY_CAPTURE_INTERVAL")
+                        .ok()
+                        .as_deref(),
+                );
                 let config = CaptureConfig {
                     display_id,
                     width,
@@ -744,6 +766,47 @@ fn send_frames(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_slack_is_scoped_to_measured_extended_modes() {
+        for (width, height, enabled) in [
+            (1280, 720, true),
+            (1920, 1080, true),
+            (2560, 1440, true),
+            (2048, 1536, false),
+            (2732, 2048, false),
+            (3840, 2160, false),
+        ] {
+            let mode = DisplayMode {
+                width,
+                height,
+                refresh_millihertz: 60_000,
+            };
+            assert_eq!(
+                shorter_capture_interval(SessionKind::Extend, mode, None),
+                enabled
+            );
+            assert!(!shorter_capture_interval(SessionKind::Mirror, mode, None));
+            assert!(!shorter_capture_interval(
+                SessionKind::Mirror,
+                mode,
+                Some("90")
+            ));
+            assert!(!shorter_capture_interval(
+                SessionKind::Extend,
+                mode,
+                Some("100")
+            ));
+            assert!(!shorter_capture_interval(
+                SessionKind::Extend,
+                DisplayMode {
+                    refresh_millihertz: 30_000,
+                    ..mode
+                },
+                None
+            ));
+        }
+    }
 
     #[test]
     fn adds_a_send_slot_only_for_the_tested_default_mode() {
