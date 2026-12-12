@@ -70,19 +70,22 @@ pub fn command(command: &OsStr, rest: &[OsString]) -> Option<SessionResult> {
 
 #[cfg(target_os = "macos")]
 fn verify_receiver_lifecycle(args: &[OsString]) -> SessionResult {
-    let [count] = args else {
-        return Err("usage: --verify-receiver-lifecycle CYCLES".into());
+    let (count, request) = match args {
+        [count] => (
+            count,
+            Request {
+                kind: SessionKind::Extend,
+                mode: DEFAULT_MODE,
+            },
+        ),
+        #[cfg(debug_assertions)]
+        [count, mode @ ..] => (count, parse_request(mode)?),
+        _ => return Err("usage: --verify-receiver-lifecycle CYCLES".into()),
     };
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
-    lifecycle_check::run(
-        checked_text(count)?.parse()?,
-        Request {
-            kind: SessionKind::Extend,
-            mode: DEFAULT_MODE,
-        },
-    )
+    lifecycle_check::run(checked_text(count)?.parse()?, request)
 }
 
 #[cfg(target_os = "macos")]
@@ -252,7 +255,7 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
     let label = checked_text(label)?;
     let request = parse_request(rest)?;
     let expected = display_pairing::load_trusted_peer(label)?.fingerprint();
-    let (progress, _status) = watch::channel(HostProgress::Waiting);
+    let (progress, status) = watch::channel(HostProgress::Waiting);
     let rt = runtime()?;
     // DNS-SD supplies hints only. open_paired_host reloads the pin and runs
     // the normal mutually authenticated offer and receiver approval flow.
@@ -282,6 +285,15 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
         vec![parse_address(route)?]
     };
     let (mut done, stop) = open_paired_host(label, expected, &routes, request, progress)?;
+    if let Some(store) = std::env::var_os("LOCAL_DISPLAY_TRIAL_LAYOUT") {
+        std::thread::Builder::new()
+            .name("placement-trial".into())
+            .spawn(move || {
+                if let Err(reason) = crate::desktop::probe_placement(status, expected, store) {
+                    tracing::error!(reason, "placement trial failed");
+                }
+            })?;
+    }
     let (result, mut received) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("local-display-trial-control".into())

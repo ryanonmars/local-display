@@ -41,11 +41,11 @@ impl Rect {
     }
 
     fn touches(self, other: Self) -> bool {
-        let horizontal = overlap(self.x, self.right(), other.x, other.right())
-            >= minimum_contact(self.width, other.width) - EDGE_EPSILON
+        // Respect existing monitor arrangements with short pointer crossings.
+        // The larger snap target is for the new docking edge only.
+        let horizontal = overlap(self.x, self.right(), other.x, other.right()) >= 1. - EDGE_EPSILON
             && (same_edge(self.y, other.bottom()) || same_edge(self.bottom(), other.y));
-        let vertical = overlap(self.y, self.bottom(), other.y, other.bottom())
-            >= minimum_contact(self.height, other.height) - EDGE_EPSILON
+        let vertical = overlap(self.y, self.bottom(), other.y, other.bottom()) >= 1. - EDGE_EPSILON
             && (same_edge(self.x, other.right()) || same_edge(self.right(), other.x));
         horizontal || vertical
     }
@@ -126,19 +126,20 @@ pub(super) fn nearest_snap(
             }
             // A candidate can become legal where it clears a blocker or
             // touches another group. Both occur at an edge or contact limit.
-            let offsets =
-                [target.clamp(min, max), min, max]
-                    .into_iter()
-                    .chain(stationary.iter().flat_map(|&other| {
-                        let (other_start, other_end) = other.edge_span(edge);
-                        let contact = minimum_contact(length, other_end - other_start);
-                        [
-                            other_start - length,
-                            other_end,
-                            other_start - (length - contact),
-                            other_end - contact,
-                        ]
-                    }));
+            // Native desktop origins are integer points. Validate the snapped
+            // position the OS will actually receive, including negative offsets.
+            let offsets = [target.round().clamp(min, max), min, max]
+                .into_iter()
+                .chain(stationary.iter().flat_map(|&other| {
+                    let (other_start, other_end) = other.edge_span(edge);
+                    let contact = minimum_contact(length, other_end - other_start);
+                    [
+                        other_start - length,
+                        other_end,
+                        other_start - (length - contact),
+                        other_end - contact,
+                    ]
+                }));
 
             for offset in offsets.filter(|offset| (min..=max).contains(offset)) {
                 let (x, y) = if edge.vertical() {
@@ -202,7 +203,7 @@ fn overlap(start: f32, end: f32, other_start: f32, other_end: f32) -> f32 {
 }
 
 fn minimum_contact(a: f32, b: f32) -> f32 {
-    (a.min(b) * CONTACT_FRACTION).max(1.)
+    (a.min(b) * CONTACT_FRACTION - EDGE_EPSILON).ceil().max(1.)
 }
 
 fn same_edge(a: f32, b: f32) -> bool {
@@ -229,6 +230,27 @@ mod tests {
 
         assert_eq!(snap.rect, rect(200., 31., 80., 60.));
         assert_eq!(snap.seam, ((200., 31.), (200., 91.)));
+    }
+
+    #[test]
+    fn snaps_in_whole_desktop_points_even_at_minimum_contact_and_negative_origins() {
+        let displays = [rect(0., 0., 1512., 982.), rect(1512., 0., 2732., 2048.)];
+        let snap = nearest_snap(&displays, 1, (-2728.4, -32.7), None).unwrap();
+        assert_eq!((snap.rect.x, snap.rect.y), (-2732., -33.));
+        let snap = nearest_snap(&displays, 1, (-2732., 982.), Some(Edge::Left)).unwrap();
+        assert_eq!(snap.rect.y, 834.);
+        assert!(snap.rect.touches(displays[0]));
+    }
+
+    #[test]
+    fn existing_short_host_seam_does_not_force_the_extension_to_bridge_monitors() {
+        let displays = [
+            rect(0., 0., 200., 100.),
+            rect(-100., 95., 100., 100.),
+            rect(200., 0., 80., 60.),
+        ];
+        let snap = nearest_snap(&displays, 2, (205., 30.), None).unwrap();
+        assert_eq!(snap.rect, rect(200., 30., 80., 60.));
     }
 
     #[test]

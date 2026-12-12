@@ -1,4 +1,8 @@
 mod arrangement;
+#[cfg(target_os = "macos")]
+mod arrangement_sync;
+#[cfg(all(target_os = "macos", debug_assertions))]
+pub(crate) use arrangement_sync::probe_placement;
 mod design;
 mod design_preview;
 #[cfg(target_os = "macos")]
@@ -77,7 +81,7 @@ struct Desktop {
     illustration_peer: Option<Pin>,
     arrangement: arrangement::Arrangement,
     #[cfg(target_os = "macos")]
-    arrangement_task: Option<gpui::Task<()>>,
+    display_watch: Option<arrangement_sync::Watch>,
     kind: SessionKind,
     receive_session: bool,
     incoming: Option<(DisplayOffer, tokio::sync::oneshot::Sender<OfferReply>)>,
@@ -145,7 +149,7 @@ impl Desktop {
             illustration_peer: None,
             arrangement: arrangement::Arrangement::default(),
             #[cfg(target_os = "macos")]
-            arrangement_task: None,
+            display_watch: None,
             kind: config.default_kind,
             receive_session: cfg!(windows),
             incoming: None,
@@ -187,6 +191,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             if let Some(hosting) = this.hosting() {
                 cx.observe(&hosting, |view, _, cx| {
+                    view.sync_displays(cx);
                     view.record_latest_report(cx);
                     cx.notify();
                 })
@@ -332,7 +337,7 @@ impl Desktop {
             self.arrangement.cancel_interaction();
             #[cfg(target_os = "macos")]
             {
-                self.arrangement_task = None;
+                self.display_watch = None;
             }
         }
         self.page = Page::Displays;
@@ -557,7 +562,7 @@ impl Desktop {
             self.arrangement.cancel_interaction();
             #[cfg(target_os = "macos")]
             {
-                self.arrangement_task = None;
+                self.sync_displays(cx);
             }
         }
         if page == Page::Arrangement && previous != Page::Arrangement {
@@ -565,36 +570,9 @@ impl Desktop {
                 self.prepare_preview_arrangement();
             } else {
                 #[cfg(target_os = "macos")]
-                self.read_native_arrangement(cx);
+                self.sync_displays(cx);
             }
         }
-        cx.notify();
-    }
-
-    #[cfg(target_os = "macos")]
-    fn read_native_arrangement(&mut self, cx: &mut Context<Self>) {
-        self.arrangement.mark_pending();
-        self.arrangement_task = Some(cx.spawn(async move |view, cx| {
-            let background = cx.background_executor().clone();
-            loop {
-                let snapshot = background
-                    .spawn(async { display_platform_macos::display_topology::snapshot() })
-                    .await;
-                if !view
-                    .update(cx, |view, cx| {
-                        if view.page != Page::Arrangement {
-                            return false;
-                        }
-                        view.update_arrangement(snapshot.unwrap_or_default(), cx);
-                        true
-                    })
-                    .unwrap_or(false)
-                {
-                    break;
-                }
-                background.timer(Duration::from_secs(2)).await;
-            }
-        }));
         cx.notify();
     }
 
@@ -607,11 +585,31 @@ impl Desktop {
         let captured = self
             .hosting()
             .and_then(|host| host.read(cx).captured_display());
-        let remote_name = self
-            .destination
+        let active = self
+            .hosting()
+            .and_then(|host| host.read(cx).active_extension());
+        let remote_name = active
+            .map(|(_, pin)| pin)
             .and_then(|pin| self.trusted.get(&pin))
             .map_or("Local Display", |device| &device.name);
-        let displays = snapshot
+        let displays =
+            Self::canvas_displays(snapshot, captured, active.map(|(id, _)| id), remote_name);
+        if self.arrangement.update_production(
+            displays,
+            captured.is_some_and(|(kind, _, _)| kind == SessionKind::Mirror),
+        ) {
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn canvas_displays(
+        snapshot: Vec<display_platform_macos::display_topology::Display>,
+        captured: Option<(SessionKind, DisplayMode, u32)>,
+        active: Option<u32>,
+        remote_name: &str,
+    ) -> Vec<arrangement::Screen> {
+        snapshot
             .into_iter()
             .map(|display| {
                 let mode = captured.and_then(|(kind, mode, id)| {
@@ -624,6 +622,7 @@ impl Desktop {
                     .map_or(dimensions, |mode| (mode.width.into(), mode.height.into()));
                 arrangement::Screen {
                     id: display.id,
+                    lease_id: display.lease_id.filter(|_| active == Some(display.id)),
                     name: if remote {
                         remote_name.to_owned()
                     } else {
@@ -641,13 +640,7 @@ impl Desktop {
                     mirrors: display.mirrors,
                 }
             })
-            .collect();
-        if self.arrangement.update_production(
-            displays,
-            captured.is_some_and(|(kind, _, _)| kind == SessionKind::Mirror),
-        ) {
-            cx.notify();
-        }
+            .collect()
     }
 
     fn connect(&mut self, pin: Pin, cx: &mut Context<Self>) {
@@ -756,6 +749,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             if let Some(host) = self.hosting() {
                 host.update(cx, |host, cx| host.forget_receiver(pin, cx));
+                self.sync_displays(cx);
             }
             #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
             if let Some(view) = self.receiver() {
@@ -765,6 +759,13 @@ impl Desktop {
                 self.notice = Some((error.to_string(), true));
                 cx.notify();
                 return;
+            }
+            #[cfg(target_os = "macos")]
+            if arrangement_sync::forget(pin).is_err() {
+                self.notice = Some((
+                    "Device forgotten. Its display position could not be removed.".into(),
+                    true,
+                ));
             }
         }
         self.available.remove(&pin);
