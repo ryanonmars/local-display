@@ -4,6 +4,7 @@
 //! names and IP addresses are routing hints and never add peers to this trust set.
 
 pub mod cursor;
+pub mod feedback;
 #[cfg(feature = "media-probe")]
 pub mod media_probe;
 pub mod pairing;
@@ -32,6 +33,7 @@ const TLS_NAME: &str = "local-display.invalid";
 const ALPN: &[u8] = b"local-display/1";
 const STATISTICS_ALPN: &[u8] = b"local-display/1+stats";
 const CURSOR_ALPN: &[u8] = b"local-display/1+stats+cursor1";
+const RECEIPT_ALPN: &[u8] = b"local-display/1+stats+cursor1+decode1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Identity {
@@ -146,11 +148,33 @@ impl PairedEndpoint {
         peer: &TrustedPeer,
         full_credit: bool,
     ) -> Result<Self, TransportError> {
+        Self::bind_media(local, identity, peer, full_credit, false)
+    }
+
+    /// Both peers must opt in. A receiver must provide one synchronous
+    /// decode result per complete access unit. Old clients keep their ALPN.
+    pub fn bind_with_receipts(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        full_credit: bool,
+    ) -> Result<Self, TransportError> {
+        Self::bind_media(local, identity, peer, full_credit, true)
+    }
+
+    fn bind_media(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        full_credit: bool,
+        receipts: bool,
+    ) -> Result<Self, TransportError> {
+        let protocols = [RECEIPT_ALPN, CURSOR_ALPN, STATISTICS_ALPN, ALPN];
         Self::bind_with_transport(
             local,
             identity,
             peer,
-            &[CURSOR_ALPN, STATISTICS_ALPN, ALPN],
+            &protocols[usize::from(!receipts)..],
             |transport| {
                 if full_credit {
                     transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
@@ -304,11 +328,16 @@ impl PeerConnection {
     }
 
     pub fn supports_session_statistics(&self) -> bool {
-        self.negotiated(STATISTICS_ALPN) || self.negotiated(CURSOR_ALPN)
+        self.negotiated(STATISTICS_ALPN) || self.negotiated(CURSOR_ALPN) || self.supports_receipts()
+    }
+
+    pub fn supports_receipts(&self) -> bool {
+        self.negotiated(RECEIPT_ALPN)
     }
 
     pub fn supports_cursor(&self) -> bool {
-        self.negotiated(CURSOR_ALPN) && self.0.max_datagram_size().is_some_and(|size| size >= 17)
+        (self.negotiated(CURSOR_ALPN) || self.supports_receipts())
+            && self.0.max_datagram_size().is_some_and(|size| size >= 17)
     }
 
     pub async fn open_control(&self) -> Result<(SendStream, RecvStream), TransportError> {

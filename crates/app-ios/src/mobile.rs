@@ -353,7 +353,7 @@ fn accept(
     };
     let endpoint = if callbacks.cursor_shape.is_some() && callbacks.cursor_position.is_some() {
         let full_credit = std::env::var("LOCAL_DISPLAY_TRIAL_FULL_CREDIT").as_deref() == Ok("1");
-        PairedEndpoint::bind_cursor_with_credit(LOCAL.into(), identity, peer, full_credit)
+        PairedEndpoint::bind_with_receipts(LOCAL.into(), identity, peer, full_credit)
     } else {
         PairedEndpoint::bind(LOCAL.into(), identity, peer)
     };
