@@ -17,6 +17,10 @@ mod windows_startup;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = display_platform_macos::display_topology::run_move_helper() {
+        std::process::exit(code);
+    }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(all(windows, not(debug_assertions)))]
     let startup = windows_startup::Startup::init(&args);

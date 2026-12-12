@@ -170,6 +170,7 @@ impl VirtualDisplay {
             status = create();
         }
         if let (0, Some(owner)) = (status, NonNull::new(owner)) {
+            crate::display_topology::register_lease(info.display_id, mode.serial());
             return Ok(Self {
                 _lease: lease,
                 owner: Some(owner),
@@ -212,6 +213,7 @@ impl VirtualDisplay {
         let Some(owner) = self.owner.take() else {
             return Ok(());
         };
+        crate::display_topology::retire_lease(self.info.display_id);
         // SAFETY: Taking ownership consumes the native reference exactly once.
         unsafe { display_virtual_release(owner.as_ptr()) };
         // SAFETY: This function reads public WindowServer topology using a value ID.

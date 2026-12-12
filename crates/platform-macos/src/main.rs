@@ -10,8 +10,17 @@ unsafe extern "C" {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    if let Some(code) = display_platform_macos::display_topology::run_move_helper() {
+        std::process::exit(code);
+    }
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     match arguments.as_slice() {
+        #[cfg(target_os = "macos")]
+        [command] if command == "verify-placement" => {
+            verify_placement();
+            ExitCode::SUCCESS
+        }
         [command] if command == "virtual-display" => virtual_display(1280, 720, 60, 0),
         [command, hold, seconds] if command == "virtual-display" && hold == "--hold-seconds" => {
             match seconds.parse::<u32>() {
@@ -54,7 +63,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: macos-probe virtual-display [--mode WIDTH HEIGHT HZ | --hold-seconds 1..60]\n       macos-probe window-on-display ID [--hold-seconds 1..60]\n       macos-probe inspect-display ID\n       macos-probe h264 [--render] | capture-access"
+        "Usage: macos-probe virtual-display [--mode WIDTH HEIGHT HZ | --hold-seconds 1..60]\n       macos-probe window-on-display ID [--hold-seconds 1..60]\n       macos-probe inspect-display ID\n       macos-probe verify-placement\n       macos-probe h264 [--render] | capture-access"
     );
     ExitCode::from(2)
 }
@@ -182,4 +191,74 @@ fn capture_access() -> ExitCode {
 fn capture_access() -> ExitCode {
     eprintln!("This probe requires macOS.");
     ExitCode::FAILURE
+}
+
+#[cfg(target_os = "macos")]
+fn verify_placement() {
+    use display_platform_macos::display_topology::{
+        MoveError, generation, move_extension, snapshot,
+    };
+    let baseline = snapshot().expect("physical topology");
+    assert_eq!(baseline.len(), 1, "requires one physical display");
+    let main = &baseline[0];
+    let right = main.width as i32;
+    let bottom = main.height as i32;
+    let generation_before = generation();
+    let display = VirtualDisplay::create(1280, 720, 60).expect("create display");
+    let id = display.id();
+    let mut live = snapshot().expect("layout with extension");
+    assert_ne!(generation(), generation_before);
+    assert_eq!(live.len(), 2);
+    assert_eq!(live[0], *main);
+    assert!(live[1].lease_id.is_some());
+    assert_eq!(
+        move_extension(&live, main.id, 10, 10),
+        Err(MoveError::NotOwned)
+    );
+    assert_eq!(
+        move_extension(&live, id, 0, 0),
+        Err(MoveError::InvalidLayout)
+    );
+    for (x, y) in [(-1280, -60), (150, -720), (right, 96), (-120, bottom)] {
+        let before = live;
+        live = move_extension(&before, id, x, y).expect("move leased display");
+        assert_eq!(live[0], *main);
+        assert_eq!((live[1].x, live[1].y), (x as f32, y as f32));
+        let inspect = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["inspect-display", &id.to_string()])
+            .output()
+            .unwrap();
+        let report = String::from_utf8_lossy(&inspect.stdout);
+        assert!(
+            inspect.status.success() && report.contains(&format!("({x}, {y})")),
+            "{report}"
+        );
+        if live != before {
+            assert_eq!(move_extension(&before, id, x, y), Err(MoveError::Changed));
+        }
+    }
+    display.close().expect("release after origin changes");
+    assert_eq!(
+        move_extension(&live, id, right, 0),
+        Err(MoveError::NotOwned)
+    );
+    assert_eq!(snapshot().unwrap(), baseline);
+
+    // Reuse the same stable identity in this process. Stale moves remain
+    // invalid even when Quartz assigns a previously seen numeric display ID.
+    let next = VirtualDisplay::create(1280, 720, 60).expect("recreate display");
+    let mut current = snapshot().expect("layout on reconnect");
+    assert_eq!(current.len(), 2);
+    assert_eq!(current[1].stable_id, live[1].stable_id);
+    assert_ne!(current[1].lease_id, live[1].lease_id);
+    let lease = current[1].lease_id;
+    current[1].lease_id = live[1].lease_id;
+    assert_eq!(
+        move_extension(&current, next.id(), right, 55),
+        Err(MoveError::NotOwned)
+    );
+    current[1].lease_id = lease;
+    move_extension(&current, next.id(), right, 55).expect("move after reconnect");
+    next.close().expect("release second lease");
+    assert_eq!(snapshot().unwrap(), baseline);
 }

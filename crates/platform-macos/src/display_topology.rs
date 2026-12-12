@@ -1,8 +1,20 @@
-//! Read-only Quartz display geometry in the host's coordinate system.
+//! Quartz display geometry and leased-display placement in desktop points.
+
+mod mover;
+mod placement;
+pub use mover::run_move_helper;
+pub use placement::{MoveError, generation, move_extension, snapshot};
+pub(crate) use placement::{register_lease, retire_lease};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
     pub id: u32,
+    /// Local preference key from the built-in flag and monitor descriptors.
+    /// Serial-less external monitors have no safe key. Check for duplicates
+    /// before persisting, and never treat this as a peer identity.
+    pub stable_id: Option<u128>,
+    /// Only editable for this generation of the current process's own lease.
+    pub lease_id: Option<u64>,
     pub name: String,
     pub x: f32,
     pub y: f32,
@@ -31,6 +43,10 @@ struct NativeDisplay {
     height: f32,
     main: bool,
     built_in: bool,
+    independent: bool,
+    vendor: u32,
+    model: u32,
+    serial: u32,
 }
 
 unsafe extern "C" {
@@ -44,14 +60,23 @@ pub fn open_display_settings() -> bool {
     unsafe { ld_open_display_settings() }
 }
 
-/// Reads online displays without accessing screen content or changing the layout.
-/// Call off the UI thread so a WindowServer query cannot stall the interface.
-pub fn snapshot() -> Option<Vec<Display>> {
+fn read_displays(lease: Option<&placement::Lease>) -> Option<Vec<Display>> {
     let mut entries = [NativeDisplay::default(); 64];
     // SAFETY: The writable buffer holds the stated number of C-layout entries.
     let count = unsafe { ld_display_topology(entries.as_mut_ptr(), entries.len() as u32) };
     let entries = entries.get_mut(..count as usize)?;
-    (!entries.is_empty()).then(|| observations(entries))
+    if entries.is_empty() {
+        return None;
+    }
+    let mut displays = observations(entries);
+    if let Some(lease) = lease
+        && entries.iter().all(|entry| entry.independent)
+    {
+        for (entry, display) in entries.iter().zip(&mut displays) {
+            display.lease_id = lease.editable_generation(entry);
+        }
+    }
+    Some(displays)
 }
 
 fn observations(entries: &mut [NativeDisplay]) -> Vec<Display> {
@@ -61,6 +86,13 @@ fn observations(entries: &mut [NativeDisplay]) -> Vec<Display> {
         .enumerate()
         .map(|(index, entry)| Display {
             id: entry.id,
+            stable_id: (entry.built_in || (entry.vendor != 0 && entry.serial != 0)).then_some(
+                u128::from(entry.built_in) << 96
+                    | u128::from(entry.vendor) << 64
+                    | u128::from(entry.model) << 32
+                    | u128::from(entry.serial),
+            ),
+            lease_id: None,
             // Quartz provides display geometry and built-in status without
             // synchronously enumerating NSScreen or using a private naming API.
             name: if entry.built_in {
@@ -186,6 +218,38 @@ mod tests {
     }
 
     #[test]
+    fn persistence_keys_exclude_transient_display_ids_and_ambiguous_monitors() {
+        let monitor = NativeDisplay {
+            id: 4,
+            model: 3,
+            vendor: 5,
+            serial: 27,
+            ..Default::default()
+        };
+        let mut raw = [
+            monitor,
+            NativeDisplay { id: 7, ..monitor },
+            NativeDisplay {
+                id: 8,
+                serial: 0,
+                ..monitor
+            },
+            NativeDisplay {
+                id: 9,
+                built_in: true,
+                serial: 0,
+                ..monitor
+            },
+        ];
+        let displays = observations(&mut raw);
+        assert!(displays[0].stable_id.is_some());
+        assert_eq!(displays[0].stable_id, displays[1].stable_id);
+        assert_eq!(displays[2].stable_id, None);
+        assert!(displays[3].stable_id.is_some());
+        assert!(displays.iter().all(|d| d.lease_id.is_none()));
+    }
+
+    #[test]
     #[ignore = "requires a native macOS desktop"]
     fn reads_live_quartz_topology_off_the_ui_thread() {
         let displays = std::thread::spawn(snapshot)
@@ -201,7 +265,16 @@ mod tests {
             source != d.id && displays.iter().any(|other| other.id == source)
         })));
         for display in displays {
-            println!("{display:?}");
+            println!(
+                "{} at ({}, {}), {} × {} points, {} × {} pixels",
+                display.name,
+                display.x,
+                display.y,
+                display.width,
+                display.height,
+                display.pixel_width,
+                display.pixel_height
+            );
         }
     }
 }

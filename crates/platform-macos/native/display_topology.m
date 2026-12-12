@@ -3,6 +3,11 @@
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdatomic.h>
+#include <libproc.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 
 typedef struct {
     uint32_t id;
@@ -16,7 +21,33 @@ typedef struct {
     float height;
     bool main;
     bool built_in;
+    bool independent;
+    uint32_t vendor;
+    uint32_t model;
+    uint32_t serial;
 } DisplayTopologyEntry;
+
+// Quartz can call back synchronously from a configuration transaction. Never
+// take a lock or dispatch back to the app from this callback.
+static _Atomic(uint64_t) generation;
+static void display_changed(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags,
+                            void *context) {
+    (void)display;
+    (void)context;
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) {
+        atomic_fetch_add_explicit(&generation, 1, memory_order_relaxed);
+    }
+}
+
+bool ld_display_generation(uint64_t *value) {
+    static dispatch_once_t once;
+    static bool registered;
+    dispatch_once(&once, ^{
+        registered = CGDisplayRegisterReconfigurationCallback(display_changed, NULL) == kCGErrorSuccess;
+    });
+    *value = atomic_load_explicit(&generation, memory_order_relaxed);
+    return registered;
+}
 
 static bool contains_display(const CGDirectDisplayID *ids, uint32_t count,
                              CGDirectDisplayID display) {
@@ -60,6 +91,10 @@ uint32_t ld_display_topology(DisplayTopologyEntry *entries, uint32_t capacity) {
             .height = bounds.size.height,
             .main = id == main,
             .built_in = CGDisplayIsBuiltin(id) == 1,
+            .independent = CGDisplayIsActive(id) && !CGDisplayIsInMirrorSet(id),
+            .vendor = CGDisplayVendorNumber(id),
+            .model = CGDisplayModelNumber(id),
+            .serial = CGDisplaySerialNumber(id),
         };
         // A newly added display may have live bounds before this process can
         // obtain its mode. Do not substitute logical bounds for backing pixels.
@@ -77,6 +112,52 @@ uint32_t ld_display_topology(DisplayTopologyEntry *entries, uint32_t capacity) {
         entries[index] = entry;
     }
     return main == CGMainDisplayID() ? count : 0;
+}
+
+// A helper invocation from a shell, other process or redirected input cannot
+// move a display. Check the socketpair's creator as well as our current parent.
+bool ld_move_parent(void) {
+    pid_t parent = getppid();
+    pid_t creator = 0;
+    socklen_t len = sizeof(creator);
+    char owner[PROC_PIDPATHINFO_MAXSIZE];
+    char child[PROC_PIDPATHINFO_MAXSIZE];
+    return parent > 1 &&
+           getsockopt(STDIN_FILENO, SOL_LOCAL, LOCAL_PEERPID, &creator, &len) == 0 &&
+           creator == parent &&
+           proc_pidpath(parent, owner, sizeof(owner)) > 0 &&
+           proc_pidpath(getpid(), child, sizeof(child)) > 0 &&
+           strcmp(owner, child) == 0;
+}
+
+// Only the process's own single-mode extension can be moved. Never configure
+// physical monitors, mirroring, modes, or permanent display preferences.
+static int32_t move_extension(CGDirectDisplayID display, uint32_t serial, int32_t x, int32_t y) {
+    CGDisplayConfigRef config = NULL;
+    CGError result = CGBeginDisplayConfiguration(&config);
+    if (result != kCGErrorSuccess) {
+        return result;
+    }
+    if (!ld_move_parent() || !CGDisplayIsActive(display) || CGDisplayIsMain(display) ||
+        CGDisplayIsBuiltin(display) || CGDisplayIsInMirrorSet(display) ||
+        CGDisplayVendorNumber(display) != 0xF405 || CGDisplayModelNumber(display) != 1 ||
+        CGDisplaySerialNumber(display) != serial) {
+        CGCancelDisplayConfiguration(config);
+        return kCGErrorInvalidOperation;
+    }
+    result = CGConfigureDisplayOrigin(config, display, x, y);
+    if (result != kCGErrorSuccess) {
+        CGCancelDisplayConfiguration(config);
+        return result;
+    }
+    // App-only changes would be rolled back as soon as the helper exits.
+    return CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
+}
+
+int32_t ld_move_extension(CGDirectDisplayID display, uint32_t serial, int32_t x, int32_t y) {
+    @autoreleasepool {
+        return move_extension(display, serial, x, y);
+    }
 }
 
 bool ld_open_display_settings(void) {
