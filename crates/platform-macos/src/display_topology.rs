@@ -29,6 +29,12 @@ pub struct Display {
     pub mirrors: Option<u32>,
 }
 
+impl Display {
+    pub fn is_built_in(&self) -> bool {
+        self.stable_id.is_some_and(|id| id >> 96 == 1)
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct NativeDisplay {

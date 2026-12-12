@@ -295,6 +295,13 @@ impl Hosting {
         self.onboarding.prefs.pending.is_some()
     }
 
+    pub(super) fn active_extension(&self) -> Option<(u32, super::Pin)> {
+        let (kind, _, id) = self.captured_display()?;
+        let receiver = self.receiver.as_ref()?;
+        (kind == SessionKind::Extend && !*self.host.as_ref()?.borrow())
+            .then_some((id, receiver.pin))
+    }
+
     pub(super) fn captured_display(&self) -> Option<(SessionKind, DisplayMode, u32)> {
         match self.session.as_ref()? {
             crate::session::HostProgress::Active {

@@ -20,6 +20,8 @@ const PREVIEW_REMOTE: u32 = 2;
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Screen {
     pub id: u32,
+    /// Distinguishes successive extensions even when the OS reuses an ID.
+    pub lease_id: Option<u64>,
     pub name: String,
     pub x: f32,
     pub y: f32,
@@ -54,6 +56,22 @@ impl Screen {
         } else {
             format!("{} × {}", self.pixel_width, self.pixel_height)
         }
+    }
+
+    fn logical_size(&self) -> String {
+        format!("{} × {} pt", self.width, self.height)
+    }
+
+    fn mode_label(&self) -> String {
+        let mut label = self.resolution();
+        if self.pixel_width != 0 && self.pixel_height != 0 {
+            label.push_str(" px");
+        }
+        if let Some(rate) = self.refresh() {
+            label.push_str(" · ");
+            label.push_str(&rate);
+        }
+        label
     }
 
     fn canvas_role(&self, width: f32) -> &'static str {
@@ -108,12 +126,16 @@ impl Screen {
 
 #[derive(Default)]
 pub(super) struct Arrangement {
+    // In production only a native snapshot may change these positions.
     screens: Vec<Screen>,
     selected: Option<u32>,
     fixture: Option<PreviewLayout>,
     pending: bool,
     live_mirror: bool,
     drag: Option<Drag>,
+    proposal: Option<Proposal>,
+    applying: bool,
+    error: Option<String>,
     settle: Option<Settle>,
 }
 
@@ -175,7 +197,12 @@ struct Drag {
     pointer: (f32, f32),
     source: Rect,
     fit: Fit,
-    guide: Option<Seam>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Proposal {
+    index: usize,
+    snap: placement::Snap,
 }
 
 struct Settle {
@@ -224,7 +251,8 @@ impl Arrangement {
 
     #[cfg(target_os = "macos")]
     pub(super) fn mark_pending(&mut self) {
-        self.pending = self.screens.is_empty();
+        // A cached snapshot can belong to a previous session.
+        self.pending = true;
     }
 
     #[cfg(any(target_os = "macos", test))]
@@ -243,7 +271,7 @@ impl Arrangement {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     pub(super) fn update_production(&mut self, screens: Vec<Screen>, live_mirror: bool) -> bool {
         let mut next = Self::production(screens, live_mirror);
         if self.screens == next.screens && self.live_mirror == next.live_mirror && !self.pending {
@@ -255,13 +283,25 @@ impl Arrangement {
         {
             next.selected = Some(selected);
         }
+        // Discard any in-progress drag when geometry changes, even if the OS
+        // reused a display ID. Never submit stale coordinates on mouse-up.
+        next.applying = self.applying;
+        next.error = self.error.take();
         *self = next;
         true
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub(super) fn finish_apply(&mut self, error: Option<String>) {
+        self.applying = false;
+        self.proposal = None;
+        self.error = error;
     }
 
     pub(super) fn preview(layout: PreviewLayout) -> Self {
         let mut screens = vec![Screen {
             id: 1,
+            lease_id: None,
             name: "Built-in Display".into(),
             x: 0.,
             y: 0.,
@@ -276,6 +316,7 @@ impl Arrangement {
         }];
         let mut remote = Screen {
             id: PREVIEW_REMOTE,
+            lease_id: None,
             name: "Studio PC".into(),
             x: 1512.,
             y: 131.,
@@ -302,6 +343,7 @@ impl Arrangement {
             PreviewLayout::Multiple => {
                 screens.push(Screen {
                     id: 3,
+                    lease_id: None,
                     name: "Studio Monitor".into(),
                     x: -1920.,
                     y: -98.,
@@ -332,6 +374,7 @@ impl Arrangement {
             }
             PreviewLayout::TwoRemotes => screens.push(Screen {
                 id: 4,
+                lease_id: None,
                 name: "Office Mac".into(),
                 x: 300.,
                 y: -900.,
@@ -375,18 +418,26 @@ impl Arrangement {
         }
     }
 
+    fn visible_rect(&self, index: usize) -> Rect {
+        self.proposal
+            .filter(|proposal| proposal.index == index)
+            .map_or_else(|| self.screens[index].rect(), |proposal| proposal.snap.rect)
+    }
+
     fn fit(&self, (width, height): (f32, f32)) -> Option<Fit> {
         if let Some(drag) = self.drag {
             return Some(drag.fit);
         }
-        let first = self.screens.first()?;
+        self.screens.first()?;
+        let first = self.visible_rect(0);
         let (mut left, mut top, mut right, mut bottom) = (
             first.x,
             first.y,
             first.x + first.width,
             first.y + first.height,
         );
-        for screen in &self.screens[1..] {
+        for index in 1..self.screens.len() {
+            let screen = self.visible_rect(index);
             left = left.min(screen.x);
             top = top.min(screen.y);
             right = right.max(screen.x + screen.width);
@@ -402,14 +453,29 @@ impl Arrangement {
     }
 
     fn can_move(&self, screen: &Screen) -> bool {
-        self.fixture.is_some()
-            && self.screens.len() > 1
-            && !self.live_mirror
-            && screen.mirrors.is_none()
-            && !self
-                .screens
-                .iter()
-                .any(|other| other.mirrors == Some(screen.id))
+        if self.pending || self.applying || self.live_mirror || self.screens.len() < 2 {
+            return false;
+        }
+        if self.fixture.is_some() {
+            return screen.mirrors.is_none()
+                && !self
+                    .screens
+                    .iter()
+                    .any(|other| other.mirrors == Some(screen.id));
+        }
+        // Only the host's current, independent extension can be moved.
+        // Retain the main display as the origin of the desktop coordinate space.
+        screen.remote
+            && !screen.main
+            && screen.lease_id.is_some()
+            && self.screens.iter().any(|other| other.main)
+            && self.screens.iter().all(|other| {
+                other.mirrors.is_none()
+                    && (!other.remote || other.id == screen.id)
+                    && [other.x, other.y, other.width, other.height]
+                        .into_iter()
+                        .all(|n| n.fract() == 0.)
+            })
     }
 
     fn coincident_mirror_source(&self, screen: &Screen) -> Option<u32> {
@@ -420,9 +486,25 @@ impl Arrangement {
         })
     }
 
+    // Exercise the same GPUI model as a mouse gesture without posting
+    // synthetic input to another application or moving the user's pointer.
+    #[cfg(all(debug_assertions, target_os = "macos"))]
+    pub(super) fn probe_drag(&mut self, id: u32, x: f32, y: f32) -> Option<(i32, i32)> {
+        let index = self.screens.iter().position(|s| s.id == id)?;
+        let fit = self.fit((410., 280.))?;
+        let start = self.screens[index].rect();
+        self.begin_drag(index, (0., 0.), fit);
+        self.drag_to(((x - start.x) * fit.scale, (y - start.y) * fit.scale));
+        self.end_drag();
+        let target = self.proposal?.snap.rect;
+        self.applying.then_some((target.x as i32, target.y as i32))
+    }
+
     fn begin_drag(&mut self, index: usize, pointer: (f32, f32), fit: Fit) {
-        let screen = &self.screens[index];
-        if self.can_move(screen) {
+        if let Some(screen) = self.screens.get(index)
+            && self.drag.is_none()
+            && self.can_move(screen)
+        {
             self.selected = Some(screen.id);
             self.settle = None;
             self.drag = Some(Drag {
@@ -430,7 +512,6 @@ impl Arrangement {
                 pointer,
                 source: screen.rect(),
                 fit,
-                guide: None,
             });
         }
     }
@@ -453,7 +534,7 @@ impl Arrangement {
             drag.source.x + (pointer.0 - drag.pointer.0) / drag.fit.scale,
             drag.source.y + (pointer.1 - drag.pointer.1) / drag.fit.scale,
         );
-        if drag.guide.is_none()
+        if self.proposal.is_none()
             && (pointer.0 - drag.pointer.0).hypot(pointer.1 - drag.pointer.1) < 3.
         {
             return false;
@@ -461,44 +542,60 @@ impl Arrangement {
         let Some(snap) = self.snap(drag.index, desired, None) else {
             return false;
         };
-        let screen = &mut self.screens[drag.index];
-        let changed =
-            (screen.x, screen.y) != (snap.rect.x, snap.rect.y) || drag.guide != Some(snap.seam);
-        (screen.x, screen.y) = (snap.rect.x, snap.rect.y);
-        self.drag = Some(Drag {
-            guide: Some(snap.seam),
-            ..drag
+        let proposal = Proposal {
+            index: drag.index,
+            snap,
+        };
+        self.proposal.replace(proposal) != Some(proposal)
+    }
+
+    fn commit_proposal(&mut self, fit: Fit, keyboard: bool) -> bool {
+        let Some(proposal) = self.proposal.take() else {
+            return false;
+        };
+        let screen = &mut self.screens[proposal.index];
+        let target = proposal.snap.rect;
+        if screen.rect() == target {
+            return false;
+        }
+        self.error = None;
+        self.selected = Some(screen.id);
+        self.settle = Some(Settle {
+            start: Instant::now(),
+            from_fit: fit,
+            from_screen: keyboard.then_some((screen.id, screen.rect())),
+            guide: (!keyboard).then_some(proposal.snap.seam),
         });
-        changed
+        if self.fixture.is_some() {
+            (screen.x, screen.y) = (target.x, target.y);
+        } else {
+            self.applying = true;
+            self.proposal = Some(proposal);
+        }
+        true
     }
 
     fn end_drag(&mut self) -> bool {
         let Some(drag) = self.drag.take() else {
             return false;
         };
-        if drag.guide.is_some() {
-            self.settle = Some(Settle {
-                start: Instant::now(),
-                from_fit: drag.fit,
-                from_screen: None,
-                guide: drag.guide,
-            });
-        }
+        self.commit_proposal(drag.fit, false);
         true
     }
 
     pub(super) fn cancel_interaction(&mut self) -> bool {
-        if let Some(drag) = self.drag.take() {
-            let screen = &mut self.screens[drag.index];
-            (screen.x, screen.y) = (drag.source.x, drag.source.y);
+        if self.drag.take().is_some() {
+            self.proposal = None;
             return true;
         }
         self.settle.take().is_some()
     }
 
     fn move_with_key(&mut self, index: usize, edge: Edge, nudge: bool, fit: Fit) -> bool {
-        let screen = &self.screens[index];
-        if !self.can_move(screen) {
+        let Some(screen) = self.screens.get(index) else {
+            return false;
+        };
+        if self.drag.is_some() || !self.can_move(screen) {
             return false;
         }
         let step = 6. / fit.scale;
@@ -519,22 +616,25 @@ impl Arrangement {
         ) else {
             return false;
         };
-        if (screen.x, screen.y) == (snap.rect.x, snap.rect.y) {
-            return false;
-        }
-        self.selected = Some(screen.id);
-        self.settle = Some(Settle {
-            start: Instant::now(),
-            from_fit: fit,
-            from_screen: Some((screen.id, screen.rect())),
-            guide: None,
-        });
-        (self.screens[index].x, self.screens[index].y) = (snap.rect.x, snap.rect.y);
-        true
+        self.proposal = Some(Proposal { index, snap });
+        self.commit_proposal(fit, true)
     }
 }
 
 impl Desktop {
+    fn submit_arrangement(&mut self, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if self.preview.is_none()
+            && self.arrangement.applying
+            && let Some(proposal) = self.arrangement.proposal
+        {
+            let id = self.arrangement.screens[proposal.index].id;
+            let target = proposal.snap.rect;
+            self.apply_arrangement(id, target.x as i32, target.y as i32, cx);
+        }
+        cx.notify();
+    }
+
     pub(super) fn arrangement_page(
         &self,
         p: Palette,
@@ -548,16 +648,48 @@ impl Desktop {
             .iter()
             .find(|screen| Some(screen.id) == layout.selected);
         let preview = self.preview.is_some();
-        let subtitle = if layout.live_mirror {
+        let subtitle = if layout.applying {
+            "Applying display arrangement…"
+        } else if layout.pending {
+            "Reading display arrangement…"
+        } else if layout.live_mirror {
             "The receiver mirrors a host display."
         } else if layout.screens.iter().any(|screen| layout.can_move(screen)) {
-            "Drag a display to arrange your workspace."
+            if preview {
+                "Drag a display to arrange your workspace."
+            } else {
+                "Drag the extension. Sizes use desktop points."
+            }
         } else if preview {
             "Select a display to see its details."
+        } else if layout
+            .screens
+            .iter()
+            .any(|screen| screen.remote && screen.main)
+        {
+            "Choose a different main display to move this one."
+        } else if layout.screens.iter().any(|screen| screen.mirrors.is_some()) {
+            "Turn off mirroring to arrange displays."
+        } else if layout.screens.iter().any(|screen| screen.remote) {
+            "This layout needs Display Settings."
         } else if cfg!(target_os = "macos") {
-            "Current macOS display layout."
+            "Extend your desktop to arrange a display."
         } else {
             "Display geometry is unavailable in this build."
+        };
+        let message = if layout.applying || layout.pending {
+            detail(subtitle, p)
+        } else if let Some(error) = &layout.error {
+            detail(error.clone(), p).text_color(p.error)
+        } else {
+            detail(
+                self.notice
+                    .as_ref()
+                    .map_or(subtitle, |(message, _)| message)
+                    .to_owned(),
+                p,
+            )
+            .truncate()
         };
         let header = div()
             .h(px(46.))
@@ -568,11 +700,9 @@ impl Desktop {
             .child(
                 div()
                     .min_w_0()
+                    .flex_1()
                     .child(title("Arrangement"))
-                    .child(detail(
-                        self.notice.as_ref().map_or(subtitle, |(message, _)| message).to_owned(),
-                        p,
-                    ).truncate()),
+                    .child(message),
             )
             .child(
                 div()
@@ -580,13 +710,13 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .child(
-                        detail(if preview { "Design preview" } else { "Read only" }, p)
+                    .when(preview, |header| header.child(
+                        detail("Design preview", p)
                             .px_2()
                             .py_1()
                             .rounded(px(design::RADIUS))
                             .bg(p.elevated),
-                    )
+                    ))
                     .when(cfg!(target_os = "macos") && !preview, |header| {
                         #[cfg(target_os = "macos")]
                         let header = header.child(design::button(
@@ -652,10 +782,8 @@ impl Desktop {
                             div()
                                 .flex_shrink_0()
                                 .text_right()
-                                .child(detail(screen.resolution(), p))
-                                .when_some(screen.refresh(), |details, rate| {
-                                    details.child(detail(rate, p))
-                                }),
+                                .child(detail(screen.logical_size(), p).text_color(p.text))
+                                .child(detail(screen.mode_label(), p)),
                         )],
                     p,
                 ))
@@ -671,9 +799,33 @@ impl Desktop {
         cx: &Context<Self>,
     ) -> Stateful<Div> {
         let layout = &self.arrangement;
+        // A large extension may need to travel farther than the canvas width
+        // to dock on the opposite side. Track that gesture until mouse-up,
+        // even if the pointer crosses the canvas edge.
+        let drag = layout.drag.map(|_| {
+            cx.listener(|view, event: &MouseMoveEvent, window, cx| {
+                let changed = if event.dragging() && window.is_window_active() {
+                    view.arrangement
+                        .drag_to((event.position.x.into(), event.position.y.into()))
+                } else {
+                    // An interrupted gesture may never send a mouse-up.
+                    view.arrangement.drag.is_some() && view.arrangement.cancel_interaction()
+                };
+                if changed {
+                    cx.notify();
+                }
+            })
+        });
         let grid = canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
+                if let Some(drag) = drag {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                        if phase.capture() {
+                            drag(event, window, cx);
+                        }
+                    });
+                }
                 let grid = gpui::Rgba {
                     a: 0.55,
                     ..p.border
@@ -736,8 +888,9 @@ impl Desktop {
         });
         let drawing_fit = transition.map_or(fit, |(settle, t)| settle.from_fit.interpolate(fit, t));
         let guide = layout
-            .drag
-            .and_then(|drag| drag.guide.map(|seam| (seam, 0.86)))
+            .proposal
+            .filter(|_| layout.drag.is_some())
+            .map(|proposal| (proposal.snap.seam, 0.86))
             .or_else(|| {
                 transition.and_then(|(settle, t)| settle.guide.map(|seam| (seam, 0.86 * (1. - t))))
             });
@@ -749,13 +902,14 @@ impl Desktop {
                     .enumerate()
                     .filter(|(_, screen)| layout.coincident_mirror_source(screen).is_none())
                     .map(|(index, screen)| {
-                        let mut rect = drawing_fit.project(screen.rect());
+                        let target = layout.visible_rect(index);
+                        let mut rect = drawing_fit.project(target);
                         if let Some((settle, t)) = transition
                             && let Some((id, from)) = settle.from_screen
                             && id == screen.id
                         {
                             let (x, y) = drawing_fit
-                                .point((lerp(from.x, screen.x, t), lerp(from.y, screen.y, t)));
+                                .point((lerp(from.x, target.x, t), lerp(from.y, target.y, t)));
                             (rect.x, rect.y) = (x, y);
                         }
                         self.arrangement_tile(index, rect, drawing_fit, p, cx)
@@ -768,23 +922,22 @@ impl Desktop {
                 layout.screens.iter().any(|screen| layout.can_move(screen)),
                 |canvas| {
                     let end = |view: &mut Self,
-                               _: &MouseUpEvent,
-                               _: &mut Window,
+                               event: &MouseUpEvent,
+                               window: &mut Window,
                                cx: &mut Context<Self>| {
+                        if !window.is_window_active() {
+                            if view.arrangement.cancel_interaction() {
+                                cx.notify();
+                            }
+                            return;
+                        }
+                        view.arrangement
+                            .drag_to((event.position.x.into(), event.position.y.into()));
                         if view.arrangement.end_drag() {
-                            cx.notify();
+                            view.submit_arrangement(cx);
                         }
                     };
                     canvas
-                        .on_mouse_move(cx.listener(|view, event: &MouseMoveEvent, _, cx| {
-                            if event.dragging()
-                                && view
-                                    .arrangement
-                                    .drag_to((event.position.x.into(), event.position.y.into()))
-                            {
-                                cx.notify();
-                            }
-                        }))
                         .on_mouse_up(MouseButton::Left, cx.listener(end))
                         .on_mouse_up_out(MouseButton::Left, cx.listener(end))
                 },
@@ -801,6 +954,13 @@ impl Desktop {
     ) -> Stateful<Div> {
         let screen = &self.arrangement.screens[index];
         let id = screen.id;
+        let lease = screen.lease_id;
+        let current = move |view: &Desktop| {
+            view.arrangement
+                .screens
+                .get(index)
+                .is_some_and(|screen| screen.id == id && screen.lease_id == lease)
+        };
         let mirrors =
             self.arrangement.screens.iter().filter(|candidate| {
                 self.arrangement.coincident_mirror_source(candidate) == Some(id)
@@ -856,6 +1016,10 @@ impl Desktop {
                             .max_w_full(),
                     )
                 })
+                .when(
+                    rect.width >= 124. && rect.height >= 76. && mirrors.clone().next().is_none(),
+                    |tile| tile.child(detail(screen.logical_size(), p).truncate().max_w_full()),
+                )
                 .children(mirrors.map(|mirror| {
                     let id = mirror.id;
                     design::button(
@@ -877,38 +1041,54 @@ impl Desktop {
                 })),
             cx,
             move |view, _, cx| {
-                view.arrangement.selected = Some(id);
-                cx.notify();
+                if current(view) {
+                    view.arrangement.selected = Some(id);
+                    cx.notify();
+                }
             },
         )
         .when(can_drag, |tile| {
-            tile.on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |view, event: &MouseDownEvent, _, cx| {
-                    view.arrangement.begin_drag(
-                        index,
-                        (event.position.x.into(), event.position.y.into()),
-                        fit,
-                    );
-                    cx.notify();
-                }),
-            )
-            .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
-                let edge = match event.keystroke.key.as_str() {
-                    "left" => Edge::Left,
-                    "right" => Edge::Right,
-                    "up" => Edge::Top,
-                    "down" => Edge::Bottom,
-                    _ => return,
-                };
-                cx.stop_propagation();
-                if view
-                    .arrangement
-                    .move_with_key(index, edge, event.keystroke.modifiers.shift, fit)
-                {
-                    cx.notify();
-                }
-            }))
+            tile.cursor_grab()
+                .when(
+                    self.arrangement
+                        .drag
+                        .is_some_and(|drag| drag.index == index),
+                    |tile| tile.cursor_grabbing(),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, event: &MouseDownEvent, _, cx| {
+                        if !current(view) {
+                            return;
+                        }
+                        view.arrangement.begin_drag(
+                            index,
+                            (event.position.x.into(), event.position.y.into()),
+                            fit,
+                        );
+                        cx.notify();
+                    }),
+                )
+                .on_key_down(cx.listener(move |view, event: &KeyDownEvent, _, cx| {
+                    let edge = match event.keystroke.key.as_str() {
+                        "left" => Edge::Left,
+                        "right" => Edge::Right,
+                        "up" => Edge::Top,
+                        "down" => Edge::Bottom,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    if current(view)
+                        && view.arrangement.move_with_key(
+                            index,
+                            edge,
+                            event.keystroke.modifiers.shift,
+                            fit,
+                        )
+                    {
+                        view.submit_arrangement(cx);
+                    }
+                }))
         })
     }
 }
@@ -945,6 +1125,14 @@ mod tests {
 
     const CANVAS: (f32, f32) = (590., 365.);
 
+    fn leased(layout: PreviewLayout) -> Vec<Screen> {
+        let mut screens = Arrangement::preview(layout).screens;
+        for screen in screens.iter_mut().filter(|screen| screen.remote) {
+            screen.lease_id = Some(1);
+        }
+        screens
+    }
+
     #[test]
     fn fitting_preserves_negative_positions_and_aspect_ratios() {
         let arrangement = Arrangement::preview(PreviewLayout::Left);
@@ -965,17 +1153,19 @@ mod tests {
         let fit = arrangement.fit(CANVAS).unwrap();
         arrangement.begin_drag(1, (0., 0.), fit);
         assert!(arrangement.drag_to((0., 40.)));
-        assert!(arrangement.drag.unwrap().guide.is_some());
+        assert!(arrangement.proposal.is_some());
         assert_eq!(arrangement.fit((410., 280.)).unwrap().scale, fit.scale);
         assert_eq!(arrangement.screens[0].rect(), initial_main);
-        assert_eq!(arrangement.screens[1].x, initial_main.width);
-        assert!(arrangement.screens[1].y > 131.);
+        assert_eq!(arrangement.visible_rect(1).x, initial_main.width);
+        assert!(arrangement.visible_rect(1).y > 131.);
         assert!(arrangement.end_drag());
         assert!(arrangement.settle.is_some());
+        assert!(!arrangement.applying);
+        assert!(arrangement.screens[1].y > 131.);
     }
 
     #[test]
-    fn cancel_restores_the_origin_and_production_cannot_move() {
+    fn escape_and_click_without_drag_never_submit_a_change() {
         let mut arrangement = Arrangement::preview(PreviewLayout::Right);
         let initial = arrangement.screens[1].rect();
         let fit = arrangement.fit(CANVAS).unwrap();
@@ -984,11 +1174,177 @@ mod tests {
         assert!(arrangement.cancel_interaction());
         assert_eq!(arrangement.screens[1].rect(), initial);
 
-        let mut production = Arrangement::production(arrangement.screens, false);
-        let fit = production.fit(CANVAS).unwrap();
-        production.begin_drag(1, (0., 0.), fit);
-        assert!(!production.drag_to((50., 60.)));
-        assert!(!production.move_with_key(1, Edge::Top, false, fit));
+        let mut live = Arrangement::production(leased(PreviewLayout::Right), false);
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(!live.drag_to((2., 1.)));
+        assert!(live.end_drag());
+        assert!(!live.applying);
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(live.drag_to((0., 50.)));
+        assert!(live.cancel_interaction());
+        assert!(!live.end_drag());
+        assert!(!live.applying);
+        assert_eq!(live.visible_rect(1), initial);
+    }
+
+    #[test]
+    fn only_the_active_independent_extension_is_movable() {
+        let screens = leased(PreviewLayout::Multiple);
+        let mut live = Arrangement::production(screens.clone(), false);
+        let fit = live.fit(CANVAS).unwrap();
+        assert!(!live.move_with_key(0, Edge::Bottom, false, fit));
+        assert!(!live.move_with_key(1, Edge::Bottom, false, fit));
+        live.selected = Some(screens[0].id);
+        live.begin_drag(2, (0., 0.), fit);
+        assert_eq!(live.selected, Some(screens[2].id));
+        assert!(live.drag_to((0., 30.)));
+        assert!(live.end_drag());
+        assert!(live.applying);
+        assert_eq!(live.screens, screens);
+        assert_eq!(live.visible_rect(2).x, screens[0].width);
+        assert!(live.visible_rect(2).y > screens[2].y);
+        assert!(!live.move_with_key(2, Edge::Top, false, fit));
+        assert!(!live.end_drag());
+
+        for layout in [
+            PreviewLayout::SystemMirror,
+            PreviewLayout::TwoRemotes,
+            PreviewLayout::Offline,
+        ] {
+            let blocked = Arrangement::production(leased(layout), false);
+            assert!(
+                blocked
+                    .screens
+                    .iter()
+                    .all(|screen| !blocked.can_move(screen))
+            );
+        }
+        let mut blocked = Arrangement::production(screens, true);
+        assert!(!blocked.can_move(&blocked.screens[2]));
+        blocked.live_mirror = false;
+        blocked.screens[0].main = false;
+        blocked.screens[2].main = true;
+        assert!(!blocked.can_move(&blocked.screens[2]));
+    }
+
+    #[test]
+    fn unchanged_poll_retains_drag_but_external_changes_cancel_it() {
+        let mut screens = leased(PreviewLayout::Right);
+        let mut live = Arrangement::production(screens.clone(), false);
+        let fit = live.fit(CANVAS).unwrap();
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(live.drag_to((0., 40.)));
+        assert!(!live.update_production(screens.clone(), false));
+        assert!(live.drag.is_some());
+        assert!(live.proposal.is_some());
+        screens[1].y = -300.;
+        assert!(live.update_production(screens.clone(), false));
+        assert!(live.proposal.is_none());
+        assert!(!live.end_drag());
+        assert!(!live.applying);
+        assert_eq!(live.visible_rect(1), screens[1].rect());
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(live.drag_to((0., 20.)));
+        screens[1].lease_id = Some(2);
+        assert!(live.update_production(screens.clone(), false));
+        assert!(!live.end_drag());
+        assert!(!live.applying);
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(live.drag_to((0., 20.)));
+        screens.pop();
+        assert!(live.update_production(screens, false));
+        assert!(!live.end_drag());
+        assert!(!live.applying);
+    }
+
+    #[test]
+    fn verified_snapshot_controls_real_placement_and_errors_survive_polling() {
+        let mut screens = leased(PreviewLayout::Right);
+        let mut live = Arrangement::production(screens.clone(), false);
+        let fit = live.fit(CANVAS).unwrap();
+        let initial = screens[1].rect();
+        assert!(live.move_with_key(1, Edge::Left, false, fit));
+        assert_eq!(live.screens[1].rect(), initial);
+        assert!(live.applying);
+        assert!(!live.update_production(screens.clone(), false));
+        assert_eq!(live.visible_rect(1).x, -initial.width);
+        live.finish_apply(Some("macOS rejected this layout.".into()));
+        assert_eq!(live.visible_rect(1), initial);
+        assert!(!live.update_production(screens.clone(), false));
+        assert!(live.error.is_some());
+        assert!(live.move_with_key(1, Edge::Top, false, fit));
+        assert!(live.error.is_none());
+        let target = live.visible_rect(1);
+        assert_eq!(target.y, -initial.height);
+        (screens[1].x, screens[1].y) = (target.x, target.y);
+        assert!(live.update_production(screens, false));
+        assert!(!live.can_move(&live.screens[1]));
+        live.finish_apply(None);
+        assert!(live.can_move(&live.screens[1]));
+        assert_eq!(live.visible_rect(1), target);
+    }
+
+    #[test]
+    fn unrelated_or_retired_displays_keep_their_identity_but_cannot_move() {
+        let mut live =
+            Arrangement::production(Arrangement::preview(PreviewLayout::Right).screens, false);
+        let fit = live.fit(CANVAS).unwrap();
+        assert!(live.screens[1].remote);
+        live.begin_drag(1, (0., 0.), fit);
+        assert!(!live.drag_to((-250., 10.)));
+        assert!(!live.move_with_key(1, Edge::Left, false, fit));
+        assert!(!live.applying);
+        live.screens[1].lease_id = Some(1);
+        live.screens[0].width = 1512.25;
+        assert!(!live.can_move(&live.screens[1]));
+    }
+
+    #[test]
+    fn compact_canvas_reaches_all_edges_with_large_extension_and_partial_offsets() {
+        let mut screens = leased(PreviewLayout::Right);
+        screens[1].width = 2732.;
+        screens[1].height = 2048.;
+        let mut live = Arrangement::production(screens, false);
+        for (x, y) in [
+            (-2732., -210.),
+            (117., -2048.),
+            (1512., 382.),
+            (-300., 982.),
+        ] {
+            let fit = live.fit((410., 280.)).unwrap();
+            let start = live.screens[1].rect();
+            live.begin_drag(1, (0., 0.), fit);
+            assert!(live.drag_to(((x - start.x) * fit.scale, (y - start.y) * fit.scale)));
+            assert!(live.end_drag());
+            let proposal = live.visible_rect(1);
+            assert_eq!((proposal.x, proposal.y), (x, y));
+            let mut snapshot = live.screens.clone();
+            snapshot[1].x = x;
+            snapshot[1].y = y;
+            live.finish_apply(None);
+            assert!(live.update_production(snapshot, false));
+        }
+    }
+
+    #[test]
+    fn desktop_points_determine_proportions_independently_of_backing_pixels() {
+        let mut screens = Arrangement::preview(PreviewLayout::Right).screens;
+        screens[1].width = 2560.;
+        screens[1].height = 1440.;
+        screens[1].pixel_width = 2560;
+        screens[1].pixel_height = 1440;
+        let live = Arrangement::production(screens, false);
+        let main = &live.screens[0];
+        let extension = &live.screens[1];
+        assert_eq!(main.logical_size(), "1512 × 982 pt");
+        assert_eq!(main.mode_label(), "3024 × 1964 px · 120 Hz");
+        assert_eq!(extension.logical_size(), "2560 × 1440 pt");
+        assert_eq!(extension.mode_label(), "2560 × 1440 px · 60 Hz");
+        let fit = live.fit(CANVAS).unwrap();
+        let a = fit.project(main.rect());
+        let b = fit.project(extension.rect());
+        assert!((b.width / a.width - 2560. / 1512.).abs() < 0.001);
+        assert!((a.x + a.width - b.x).abs() < 0.001);
     }
 
     #[test]

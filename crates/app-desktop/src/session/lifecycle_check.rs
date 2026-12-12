@@ -1,6 +1,8 @@
 //! Opt-in native regression. Use the signed development bundle with capture consent.
 
-use super::{Request, SessionResult, loopback_worker, window};
+#[cfg(not(debug_assertions))]
+use super::loopback_worker;
+use super::{Request, SessionResult, window};
 use display_platform_macos::{display_topology, receiver_view};
 use display_protocol::SessionKind;
 use gpui::{
@@ -64,7 +66,16 @@ async fn verify_cycle(
 ) -> SessionResult {
     let baseline = read_topology(cx).await?;
     let (paint_tx, paint_rx) = oneshot::channel();
+    #[cfg(not(debug_assertions))]
     let worker = loopback_worker(request);
+    #[cfg(debug_assertions)]
+    let (worker, status) = {
+        let (progress, status) = tokio::sync::watch::channel(super::HostProgress::Waiting);
+        (
+            super::loopback_worker_with_progress(request, Some(progress)),
+            status,
+        )
+    };
     let (mut completion, stop) = cx.update(|cx| {
         window::open(cx, request, true, move |stop, state, paint| {
             let _ = paint_tx.send(paint.clone());
@@ -102,6 +113,26 @@ async fn verify_cycle(
             "lifecycle Quartz arrangement"
         );
         tracing::info!(cycle, "lifecycle streaming");
+        #[cfg(debug_assertions)]
+        if let Some(directory) = std::env::var_os("LOCAL_DISPLAY_TRIAL_LAYOUT") {
+            // Exercise real capture, pinned local media, desktop decode and
+            // release without requiring a LAN receiver or touching trust.
+            cx.background_executor()
+                .spawn(async move { crate::desktop::probe_placement(status, [0; 32], directory) })
+                .await?;
+            let before = paint.painted.load(Ordering::Relaxed);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while paint.painted.load(Ordering::Relaxed) == before {
+                check_deadline(
+                    deadline,
+                    "no new rendered scene after movement (requires a moving workload)",
+                )?;
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+            tracing::info!(cycle, "verified new scene after placement");
+        }
         let dwell = if cycle == 1 {
             Duration::from_secs(4)
         } else {
