@@ -86,7 +86,10 @@ def arm(path, host_path, workload, bounds=None):
     phases, pulled, written = trial.read_host(host_path)
     if len(phases) != 1:
         raise ValueError("expected exactly one measured phase per trace")
-    phase = phases[0]
+    return measure_phase(path, workload, phases[0], pulled, written, bounds)
+
+
+def measure_phase(path, workload, phase, pulled, written, bounds=None, config=None):
     if bounds and (phase.start, phase.end) != bounds:
         raise ValueError("annotated phase differs from manual bounds")
     start, end = phase.start + 2_000_000_000, phase.end - 2_000_000_000
@@ -101,7 +104,8 @@ def arm(path, host_path, workload, bounds=None):
         raise ValueError("missing negotiated display mode")
     if not any("capture and display lease released" in l for l in lines):
         raise ValueError("missing capture teardown")
-    config = next((fields(l) for l in lines if "gop_trial configured " in l), {})
+    if config is None:
+        config = next((fields(l) for l in lines if "gop_trial configured " in l), {})
     keys = [f for f in rows if f.keyframe]
     payload = sum(f.size for f in rows)
     selected = {f.capture for f in (rows[0], rows[-1])}
@@ -146,7 +150,8 @@ def arm(path, host_path, workload, bounds=None):
         describe(report, name + "_encode_ms", [pulled[f.capture][1] / 1000 for f in group])
         describe(report, name + "_write_ms", [written[f.capture][1] / 1000 for f in group])
         for label, a, b in (("decode", "decode_start_us", "decoded_us"),
-                            ("offer_to_drawable", "decoded_us", "presented_us")):
+                            ("decode_end_to_drawable", "decoded_us", "presented_us"),
+                            ("offer_to_drawable", "offered_us", "presented_us")):
             describe(report, f"{name}_{label}_ms",
                      [(f.times[b] - f.times[a]) / 1000 for f in group if a in f.times and b in f.times])
     pts = [pulled[f.capture][2] for f in rows]
@@ -178,6 +183,22 @@ def arm(path, host_path, workload, bounds=None):
     submitted = [f for f in rows if "submit_us" in f.times]
     report["recording_active_frames"] = sum(f.recording == 1 for f in submitted)
     report["recording_unknown_frames"] = sum(f.recording not in (0,1) for f in submitted)
+    for name, first, last in (("offer_to_draw", "offered_us", "draw_start_us"),
+                              ("acquire", "acquire_start_us", "acquired_us"),
+                              ("submit_to_gpu", "submit_us", "gpu_start_us"),
+                              ("gpu", "gpu_start_us", "gpu_end_us"),
+                              ("gpu_to_drawable", "gpu_end_us", "presented_us"),
+                              ("offer_to_drawable", "offered_us", "presented_us"),
+                              ("decode_start_to_drawable", "decode_start_us", "presented_us")):
+        values = [(f.times[last] - f.times[first]) / 1000 for f in rows
+                  if first in f.times and last in f.times and f.times[last] >= f.times[first]]
+        report[name + "_count"] = len(values)
+        describe(report, name + "_ms", values)
+    for event in ("skipped", "replaced_us", "render_failed_us"):
+        report[event + "_count"] = sum(event in f.times for f in rows)
+    report["missing_present_outcomes"] = sum(
+        "presented_us" not in f.times and "skipped" not in f.times for f in submitted
+    )
     return report
 
 

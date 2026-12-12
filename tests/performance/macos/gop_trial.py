@@ -35,6 +35,8 @@ class Frame:
 
 
 STAGES = ("host_write", "receiver_read_elapsed_us", "decoded_us", "submit_us", "presented_us")
+METAL_TIMES = ("offered_us", "draw_start_us", "acquire_start_us", "acquired_us",
+               "gpu_start_us", "gpu_end_us", "completion_us", "replaced_us", "render_failed_us")
 LABELS = ("sync", "crossed sync", "delta +1", "delta +2", "other delta")
 
 
@@ -94,7 +96,10 @@ def read_phone(path):
             seq = int(row["sequence"])
             if seq != len(frames) + 1:
                 raise ValueError(f"receiver input sequence is incomplete at {seq}")
-            times = {k: int(row[k]) for k in (*STAGES[1:], "decode_start_us") if row[k]}
+            times = {k: int(row[k]) for k in (*STAGES[1:], "decode_start_us", *METAL_TIMES)
+                     if row.get(k)}
+            if row.get("presentation_skipped") == "1":
+                times["skipped"] = 1
             key, recording = row["keyframe"], row["scene_capture_state"]
             if key not in ("0", "1") or recording not in ("", "-1", "0", "1"):
                 raise ValueError(f"invalid keyframe or screen capture state at input {seq}")

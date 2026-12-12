@@ -135,12 +135,26 @@ impl PairedEndpoint {
         identity: &Identity,
         peer: &TrustedPeer,
     ) -> Result<Self, TransportError> {
+        Self::bind_cursor_with_credit(local, identity, peer, false)
+    }
+
+    /// Diagnostic comparison of single-stream credit. Both policies keep
+    /// the same connection receive limit and the same sender queue bounds.
+    pub fn bind_cursor_with_credit(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        full_credit: bool,
+    ) -> Result<Self, TransportError> {
         Self::bind_with_transport(
             local,
             identity,
             peer,
             &[CURSOR_ALPN, STATISTICS_ALPN, ALPN],
             |transport| {
+                if full_credit {
+                    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+                }
                 transport
                     .max_concurrent_uni_streams(2_u8.into())
                     .datagram_receive_buffer_size(Some(64))
@@ -315,6 +329,16 @@ impl PeerConnection {
 
     pub fn rtt(&self) -> Duration {
         self.0.rtt()
+    }
+
+    /// Connection-wide cumulative counters for diagnostic keyframe traces.
+    pub fn flow_control_counts(&self) -> (u64, u64, u64) {
+        let stats = self.0.stats();
+        (
+            stats.frame_tx.stream_data_blocked,
+            stats.frame_tx.data_blocked,
+            stats.frame_rx.max_stream_data,
+        )
     }
 
     pub fn path_metrics(&self) -> PathMetrics {

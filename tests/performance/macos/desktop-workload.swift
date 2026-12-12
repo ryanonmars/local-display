@@ -64,6 +64,12 @@ func report(_ event: String) {
     fflush(stdout)
 }
 report("workload window=\(window.windowNumber) target=\(target) screen=\(window.screen?.localizedName ?? "unknown")")
+// Record application updates on the same Mac host clock as capture. These
+// timestamps prove when mutations ran, not when WindowServer composited them.
+// Defer all additional I/O until the measurement is over.
+let traceUpdates = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
+var updates: [Int64] = []
+if traceUpdates { updates.reserveCapacity(Int(phaseSeconds * Double(selected.count) * 60) + 1) }
 let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     let next = Int(elapsed / phaseSeconds)
@@ -71,6 +77,9 @@ let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
         player.pause()
         window.close()
         report("complete")
+        if traceUpdates {
+            print("updates_ns=" + updates.map(String.init).joined(separator: ","))
+        }
         exit(0)
     }
     let localTime = elapsed - Double(next) * phaseSeconds
@@ -93,6 +102,10 @@ let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
         let extentY = area.height * 0.07
         window.setFrameOrigin(NSPoint(x: origin.x + extentX * sin(localTime * 2.1),
                                       y: origin.y + extentY * cos(localTime * 2.6)))
+    }
+    if traceUpdates {
+        let time = CMClockGetTime(CMClockGetHostTimeClock())
+        updates.append(CMTimeConvertScale(time, timescale: 1_000_000_000, method: .default).value)
     }
 }
 RunLoop.main.add(timer, forMode: .common)
