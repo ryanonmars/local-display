@@ -1,6 +1,7 @@
 //! Local-only, ignored experiment. Run with:
 //! cargo test --locked -p display-transport wireless_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_ack_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport wireless_read_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -11,12 +12,14 @@
 //! budget also affects control streams, which this experiment doesn't time.
 //! AckGate keeps stock QUIC settings and delays releasing a writer slot
 //! during sustained ACK silence, allowing late raw captures to supersede.
+//! Receipts and ReadGate return one sequence number per complete frame on
+//! a test-only reverse QUIC stream. Only ReadGate budgets unread frames.
 
 use super::*;
 use std::{cell::Cell, collections::VecDeque};
 use tokio::{
     net::UdpSocket,
-    sync::mpsc,
+    sync::{Semaphore, mpsc},
     time::{Instant, sleep_until},
 };
 
@@ -31,6 +34,16 @@ enum Window {
     Tight,
     Relief,
     AckGate,
+    Receipts,
+    ReadGate,
+}
+
+const READ_BUDGET: usize = 4;
+
+impl Window {
+    fn receipts(self) -> bool {
+        matches!(self, Self::Receipts | Self::ReadGate)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -39,12 +52,13 @@ enum Fault {
     Burst,
     LoseOne,
     Blackout(u32),
+    ReaderPause(u32),
 }
 
 impl Fault {
     fn duration(self) -> Duration {
         match self {
-            Self::Blackout(ms) => MS * ms,
+            Self::Blackout(ms) | Self::ReaderPause(ms) => MS * ms,
             _ => Duration::ZERO,
         }
     }
@@ -96,7 +110,7 @@ async fn relay(
         let now = Instant::now();
         if let Some(t) = onset.get()
             && now >= t
-            && (now < t + fault.duration()
+            && ((matches!(fault, Fault::Blackout(_)) && now < t + fault.duration())
                 || matches!(fault, Fault::LoseOne)
                     && source == host
                     && count > 512
@@ -143,11 +157,21 @@ fn burst_conserves_the_offered_bytes() {
 
 // Model the native three reservations including the writer. Encoding takes
 // zero simulated time. Coalesce only *raw* work when admission resumes.
-async fn admit(start: Instant, last: u64, tx: mpsc::Sender<u64>) -> Vec<(u64, Instant)> {
+async fn admit(
+    start: Instant,
+    last: u64,
+    tx: mpsc::Sender<u64>,
+    credit: Option<&Semaphore>,
+) -> Vec<(u64, Instant)> {
     let mut admitted = Vec::new();
     let mut next = 0;
     while next <= last {
         sleep_until(start + due(next)).await;
+        // Reserve *before* choosing the source image. The codec never
+        // sees the obsolete captures, and no encoded picture is abandoned.
+        if let Some(s) = credit {
+            s.acquire().await.unwrap().forget();
+        }
         let permit = tx.reserve().await.unwrap();
         let now = Instant::now();
         let raw = latest(now - start, last);
@@ -292,19 +316,68 @@ async fn write(
     metrics
 }
 
-async fn read(receiver: &PeerConnection, fault: Fault, last: u64) -> Vec<(Duration, Instant)> {
+// This stream is local to the fixture and has one writer. Validate the
+// complete sequence before returning each credit, including the last one.
+async fn receipts(host: &PeerConnection, window: Window, credit: &Semaphore) -> usize {
+    if !window.receipts() {
+        return 0;
+    }
+    let mut input = host.0.accept_uni().await.unwrap();
+    let mut count = 0;
+    let mut buf = [0; 8];
+    loop {
+        let Some(n) = input.read(&mut buf).await.unwrap() else {
+            return count;
+        };
+        if n < buf.len() {
+            input.read_exact(&mut buf[n..]).await.unwrap();
+        }
+        assert_eq!(u64::from_be_bytes(buf), count as u64);
+        count += 1;
+        if matches!(window, Window::ReadGate) {
+            assert!(credit.available_permits() < READ_BUDGET);
+            credit.add_permits(1);
+        }
+    }
+}
+
+async fn read(
+    receiver: &PeerConnection,
+    fault: Fault,
+    last: u64,
+    start: Instant,
+    window: Window,
+) -> Vec<(Duration, Instant)> {
     let mut media = receiver.accept_video().await.unwrap();
+    let mut feedback = if window.receipts() {
+        Some(receiver.0.open_uni().await.unwrap())
+    } else {
+        None
+    };
     let mut samples = Vec::new();
+    let mut paused = false;
     loop {
         let picture = video::read_frame(&mut media).await.unwrap();
+        if !paused && matches!(fault, Fault::ReaderPause(_)) && start.elapsed() >= WARMUP {
+            // Model a reader that cannot hand off its completed frame.
+            // Packet transport continues during this pause.
+            paused = true;
+            sleep_until(start + WARMUP + fault.duration()).await;
+        }
         let at = Instant::now();
         let captured = Duration::from_nanos(picture.captured_ns);
         let expected = fault.marker(latest(captured, last));
         assert_eq!((picture.keyframe, picture.bytes.len()), expected);
         assert_eq!(picture.bytes[..8], (samples.len() as u64).to_be_bytes());
+        if let Some(output) = feedback.as_mut() {
+            output.write_all(&picture.bytes[..8]).await.unwrap();
+        }
         samples.push((captured, at));
         if captured == due(last) {
             assert!(media.read(&mut [0]).await.unwrap().is_none());
+            if let Some(mut output) = feedback {
+                output.finish().unwrap();
+            }
             return samples;
         }
     }
@@ -340,13 +413,16 @@ fn report(
         ages.push(*at - (start + *capture));
     }
     match fault {
-        Fault::Clean => assert_eq!(dropped, 0),
+        Fault::Clean | Fault::ReaderPause(_) => assert_eq!(dropped, 0),
         Fault::Burst => {
             assert_eq!(dropped, 0);
             assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
         }
         Fault::LoseOne => assert_eq!(dropped, 1),
         Fault::Blackout(_) => assert!(dropped > 0),
+    }
+    if matches!(window, Window::ReadGate) {
+        assert!(backlog <= READ_BUDGET);
     }
     let onset = start + WARMUP;
     let end = onset + fault.duration();
@@ -426,11 +502,16 @@ async fn trial(fault: Fault, window: Window) {
         onset.set(Some(start + WARMUP));
         let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
         let (tx, rx) = mpsc::channel(2);
-        let (admitted, writer, samples) = tokio::join!(
-            admit(start, last, tx),
+        let credit = Semaphore::new(READ_BUDGET);
+        let gate = matches!(window, Window::ReadGate).then_some(&credit);
+        let (admitted, writer, samples, received) = tokio::join!(
+            admit(start, last, tx, gate),
             write(&h, fault, window, rx),
-            read(&r, fault, last)
+            read(&r, fault, last, start, window),
+            receipts(&h, window, &credit),
         );
+        assert_eq!(received, if window.receipts() { samples.len() } else { 0 });
+        assert_eq!(credit.available_permits(), READ_BUDGET);
         report(
             start,
             fault,
@@ -460,6 +541,12 @@ async fn wireless_ack_recovery() {
     compare(&[Window::Stock, Window::AckGate]).await;
 }
 
+#[tokio::test]
+#[ignore = "local-only complete-read feedback experiment"]
+async fn wireless_read_recovery() {
+    compare(&[Window::Stock, Window::Receipts, Window::ReadGate]).await;
+}
+
 async fn compare(policies: &[Window]) {
     println!(
         "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms,waits,held_ms,timeouts"
@@ -471,7 +558,11 @@ async fn compare(policies: &[Window]) {
         Fault::Blackout(100),
         Fault::Blackout(300),
         Fault::Blackout(600),
+        Fault::ReaderPause(300),
     ] {
+        if matches!(fault, Fault::ReaderPause(_)) && !policies.iter().any(|w| w.receipts()) {
+            continue;
+        }
         for &window in policies.iter().chain(policies.iter().rev()) {
             // Relief and Tight are identical whenever no large keyframe is sent.
             if matches!(window, Window::Relief) && !matches!(fault, Fault::Burst) {
