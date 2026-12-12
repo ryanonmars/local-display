@@ -13,6 +13,7 @@ use display_receiver::statistics::{
 };
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,
+    feedback::{Outcome, Sequence},
     video::{VideoFrame, write_frame},
 };
 use std::{
@@ -240,6 +241,33 @@ async fn serve_session(
         };
         let sent = Cell::new(CompletedWrites::default());
         let reports = &capture.reports;
+        // When negotiated, keep the capture reservation until the receiver
+        // has consumed that access unit. Only ordinal metadata crosses this
+        // channel. Backpressure reaches the latest raw surface, never a delta.
+        let feedback = connection.supports_receipts();
+        let (tickets, mut pending) = mpsc::channel::<(u64, bool)>(8);
+        let acknowledgements = async {
+            let mut input = None;
+            let mut sequence = Sequence::default();
+            while let Some((frame_id, sync)) = pending.recv().await {
+                let outcome = timeout(VIDEO_TIMEOUT, async {
+                    let stream = match input.as_mut() {
+                        Some(stream) => stream,
+                        None => input.insert(connection.accept_video().await?),
+                    };
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(sequence.read(stream).await?)
+                }).await??;
+                tracing::trace!(frame_id, sync, ?outcome, receipt_ns = monotonic_ns(), "host decoder receipt");
+                if let Some(capture) = native_capture.upgrade() {
+                    capture.write_completed(sync);
+                    if outcome == Outcome::RequestSync {
+                        remote_keyframe_requests.set(remote_keyframe_requests.get() + 1);
+                        capture.request_keyframe();
+                    }
+                }
+            }
+            Err::<(), Box<dyn std::error::Error + Send + Sync>>("media sender closed".into())
+        };
         #[cfg(debug_assertions)]
         let mut trial = super::burst_trial::BurstTrial::from_environment();
         let transmission = async {
@@ -265,7 +293,9 @@ async fn serve_session(
                         "keyframe write credit"
                     );
                 }
-                if let Some(capture) = native_capture.upgrade() {
+                if feedback {
+                    tickets.try_send((frame.captured_ns,frame.keyframe))?;
+                } else if let Some(capture) = native_capture.upgrade() {
                     capture.write_completed(frame.keyframe);
                 }
                 sent.set(
@@ -371,6 +401,7 @@ async fn serve_session(
             _ = wait_for_stop(stop) => true,
             result = controls => { result?; true },
             _ = connection.closed() => false,
+            result = acknowledgements, if feedback => { result?; false },
             result = transmission => { result?; false },
             result = statistics => { result?; false },
             result = super::cursor::send(connection, display_id, cursor_stream.as_mut()) => { result?; false },

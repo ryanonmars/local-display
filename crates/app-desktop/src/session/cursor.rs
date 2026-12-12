@@ -18,6 +18,13 @@ pub(super) fn endpoint(
     trusted: &TrustedPeer,
 ) -> SessionResult<PairedEndpoint> {
     let bind = if std::env::var("LOCAL_DISPLAY_INDEPENDENT_CURSOR").as_deref() == Ok("1") {
+        if cfg!(debug_assertions)
+            && std::env::var("LOCAL_DISPLAY_TRIAL_RECEIPTS").as_deref() == Ok("1")
+        {
+            return Ok(PairedEndpoint::bind_with_receipts(
+                address, identity, trusted, false,
+            )?);
+        }
         PairedEndpoint::bind_cursor_capable
     } else {
         PairedEndpoint::bind

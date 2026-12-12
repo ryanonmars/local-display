@@ -314,3 +314,49 @@ async fn cursor_filters_reordered_positions_and_expires_a_lost_hide() {
     server.close();
     timeout(TIMEOUT, listener).await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn receipts_require_both_peers_and_preserve_older_media_sessions() {
+    use feedback::{Outcome, Sequence};
+    let host = Identity::generate().unwrap();
+    let receiver = Identity::generate().unwrap();
+    let bind = |own: &Identity, peer: &Identity, enable| {
+        let cert = peer.certificate_der();
+        PairedEndpoint::bind_media(
+            ([127, 0, 0, 1], 0).into(),
+            own,
+            &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
+            true,
+            enable,
+        )
+        .unwrap()
+    };
+    for (h, r) in [(true, false), (false, true), (true, true)] {
+        let a = bind(&host, &receiver, h);
+        let b = bind(&receiver, &host, r);
+        let (server, client) = tokio::join!(a.accept(), b.connect(a.local_addr().unwrap()));
+        let (server, client) = (server.unwrap(), client.unwrap());
+        for peer in [&server, &client] {
+            assert_eq!(peer.supports_receipts(), h && r);
+            assert!(peer.supports_cursor() && peer.supports_session_statistics());
+        }
+        if h && r {
+            let mut out = client.open_video().await.unwrap();
+            let mut sending = Sequence::default();
+            let cases = [
+                Outcome::Decoded,
+                Outcome::RequestSync,
+                Outcome::WaitingForSync,
+                Outcome::Decoded,
+            ];
+            for outcome in cases {
+                sending.write(&mut out, outcome).await.unwrap();
+            }
+            let mut input = server.accept_video().await.unwrap();
+            let mut reading = Sequence::default();
+            for expected in cases {
+                assert_eq!(reading.read(&mut input).await.unwrap(), expected);
+            }
+        }
+    }
+}

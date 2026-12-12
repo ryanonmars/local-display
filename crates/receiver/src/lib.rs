@@ -8,11 +8,12 @@ use display_protocol::{
 };
 use display_transport::{
     PairedEndpoint, PeerConnection,
+    feedback::{ReferenceChain, Sequence},
     video::{VideoFrame, read_frame},
 };
 use statistics::{
-    ControlOutput, FrameArrivalSample, FrameArrivals, REPORT_INTERVAL, average_us, milli_rate,
-    path_sample,
+    CONTROL_TIMEOUT, ControlOutput, FrameArrivalSample, FrameArrivals, REPORT_INTERVAL, average_us,
+    milli_rate, path_sample,
 };
 use std::{
     cell::Cell,
@@ -115,6 +116,10 @@ pub struct SinkReport {
 /// The native decoder and renderer for one negotiated display session.
 pub trait Sink: Sized {
     const EVENT_INTERVAL: Option<Duration> = None;
+
+    /// Set only when decode() completes exactly one frame or signals a drop.
+    /// Asynchronous decoders must not infer loss from delayed output.
+    const SYNCHRONOUS_OUTPUT: bool = false;
 
     fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
         None
@@ -249,6 +254,16 @@ async fn receive_session<S: Sink>(
         _ => return Err("host returned an unexpected start response".into()),
     };
     let negotiated = connection.supports_session_statistics();
+    let mut receipts = if connection.supports_receipts() {
+        if !S::SYNCHRONOUS_OUTPUT {
+            return Err("decoder does not support synchronous feedback".into());
+        }
+        Some(connection.open_video().await?)
+    } else {
+        None
+    };
+    let mut sequence = Sequence::default();
+    let mut chain = ReferenceChain::default();
 
     // Accepting the media stream can wait for its first frame on the wire.
     let mut video = tokio::select! {
@@ -369,7 +384,12 @@ async fn receive_session<S: Sink>(
             arrivals.record(arrived);
             metrics.frames += 1;
             metrics.bytes += frame.bytes.len() as u64;
-            if !started && !frame.keyframe {
+            if let Some(out) = &mut receipts {
+                if !chain.admit(frame.keyframe) {
+                    timeout(CONTROL_TIMEOUT, sequence.write(out, chain.finish(None)?)).await??;
+                    continue;
+                }
+            } else if !started && !frame.keyframe {
                 continue;
             }
             started = true;
@@ -388,6 +408,10 @@ async fn receive_session<S: Sink>(
                     decoded_outputs = activity.decoded,
                     "receiver handled media frame"
                 );
+            }
+            if let Some(out) = &mut receipts {
+                let outcome = chain.finish(Some(activity.decoded != 0))?;
+                timeout(CONTROL_TIMEOUT, sequence.write(out, outcome)).await??;
             }
             metrics.note_activity(activity);
         }
@@ -595,6 +619,10 @@ mod tests {
     use display_transport::{Identity, TrustedPeer, fingerprint, video::write_frame};
 
     fn endpoints() -> (PairedEndpoint, PairedEndpoint) {
+        media_endpoints(false)
+    }
+
+    fn media_endpoints(receipts: bool) -> (PairedEndpoint, PairedEndpoint) {
         let host = Identity::generate().unwrap();
         let receiver = Identity::generate().unwrap();
         let pin = |identity: &Identity| {
@@ -602,19 +630,28 @@ mod tests {
             TrustedPeer::verify(certificate, fingerprint(certificate)).unwrap()
         };
         let bind = SocketAddr::from(([127, 0, 0, 1], 0));
-        (
-            PairedEndpoint::bind(bind, &host, &pin(&receiver)).unwrap(),
-            PairedEndpoint::bind(bind, &receiver, &pin(&host)).unwrap(),
-        )
+        let endpoint = |local, peer| {
+            if receipts {
+                PairedEndpoint::bind_with_receipts(bind, local, &pin(peer), false)
+            } else {
+                PairedEndpoint::bind(bind, local, &pin(peer))
+            }
+            .unwrap()
+        };
+        (endpoint(&host, &receiver), endpoint(&receiver, &host))
     }
 
     struct CountingSink<'a>(&'a Cell<u8>);
 
     impl Sink for CountingSink<'_> {
+        const SYNCHRONOUS_OUTPUT: bool = true;
         fn decode(&mut self, frame: VideoFrame, _: Duration) -> SessionResult<Activity> {
             assert!(frame.keyframe, "dependent frame arrived before a keyframe");
             self.0.set(self.0.get() + 1);
-            Ok(Activity::default())
+            Ok(Activity {
+                decoded: u32::from(frame.bytes != [0]),
+                ..Activity::default()
+            })
         }
 
         fn report(&mut self, _: &Report) -> SinkReport {
@@ -633,6 +670,78 @@ mod tests {
                 resident_bytes: None,
             }
         }
+    }
+
+    #[tokio::test]
+    async fn sync_request_skips_dependents_and_resumes_over_the_same_pinned_connection() {
+        use display_transport::feedback::Outcome;
+        let (host, receiver) = media_endpoints(true);
+        let addr = host.local_addr().unwrap();
+        let routes = [addr];
+        let mode = DisplayMode {
+            width: 1280,
+            height: 720,
+            refresh_millihertz: 60_000,
+        };
+        let (_stop_tx, stop) = watch::channel(false);
+        let decoded = Cell::new(0);
+        let receiving = run_with(
+            receiver,
+            &routes,
+            Request {
+                mode,
+                kind: SessionKind::Extend,
+            },
+            stop,
+            |_| {},
+            |_| Ok(CountingSink(&decoded)),
+        );
+        let sending = async {
+            let session = host.accept().await.unwrap();
+            let (mut out, mut input) = session.accept_control().await.unwrap();
+            assert!(matches!(
+                read_control(&mut input).await.unwrap(),
+                Control::Start { .. }
+            ));
+            write_control(&mut out, &Control::Started { mode })
+                .await
+                .unwrap();
+            let mut media = session.open_video().await.unwrap();
+            for (keyframe, content) in [(true, 0), (false, 1), (false, 2), (true, 3)] {
+                write_frame(
+                    &mut media,
+                    &VideoFrame {
+                        keyframe,
+                        captured_ns: 7,
+                        capture_delay_ns: 0,
+                        encode_ns: 0,
+                        bytes: vec![content],
+                    },
+                )
+                .await
+                .unwrap();
+            }
+            let mut input = session.accept_video().await.unwrap();
+            let mut seq = Sequence::default();
+            for expected in [
+                Outcome::RequestSync,
+                Outcome::WaitingForSync,
+                Outcome::WaitingForSync,
+                Outcome::Decoded,
+            ] {
+                assert_eq!(seq.read(&mut input).await.unwrap(), expected);
+            }
+            write_control(&mut out, &Control::Stopped {}).await.unwrap();
+            out.finish().unwrap();
+            let _ = out.stopped().await;
+        };
+        let (result, ()) = timeout(Duration::from_secs(5), async {
+            tokio::join!(receiving, sending)
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+        assert_eq!(decoded.get(), 2);
     }
 
     #[tokio::test]

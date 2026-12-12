@@ -46,6 +46,8 @@ impl NativeSink {
 }
 
 impl Sink for NativeSink {
+    const SYNCHRONOUS_OUTPUT: bool = true;
+
     fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
         use display_transport::cursor::Event;
         let context = self.callbacks.context;
