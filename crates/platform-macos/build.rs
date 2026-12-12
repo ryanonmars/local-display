@@ -44,6 +44,7 @@ fn main() {
         "Foundation",
         "IOSurface",
         "Metal",
+        "Network",
         "QuartzCore",
         "ScreenCaptureKit",
         "VideoToolbox",
