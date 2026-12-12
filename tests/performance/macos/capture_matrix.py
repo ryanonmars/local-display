@@ -224,6 +224,38 @@ def source_phase(events, arrivals):
     return result
 
 
+def phase_response(events, samples, mode):
+    """Compare stable windows on either side of one controlled presentation.
+
+    The producer numbers attempted ticks, including the deliberate omissions.
+    Use actual submit and GPU timestamps to verify the intervention.
+    """
+    missed = {280, 281}
+    if mode == 'phase-recover':
+        missed.add(670)
+    if {i for i in events['miss'] if 280 <= i < 860} != missed:
+        raise ValueError('unexpected missing source submission')
+    tick = events['submit'][440]
+    target = tick[4]
+    row = dict(intervention=mode,
+               call_minus_target_ms=round(1000 * (tick[2] - target), 3),
+               gpu_minus_target_ms=round(1000 * (events['gpu'][440][1] - target), 3))
+    if (tick[2] >= target) != (mode != 'phase-control'):
+        raise ValueError('presentation intervention missed its target')
+    arrivals = {}
+    for sample in samples:
+        arrivals.setdefault(sample[6], sample[0])
+    for name, lo, hi in [('before', 305, 430), ('during', 465, 655), ('after', 695, 860)]:
+        window = [(n, t) for n, t in arrivals.items() if lo <= n < hi]
+        counts = source_phase(events, window)
+        if counts['matched'] < (hi-lo) * .95 or counts['matched'] != len(window):
+            raise ValueError('incomplete phase response')
+        for key in ('matched', 'late', 'both_late', 'gpu_late'):
+            row[f'{name}_{key}'] = counts[key]
+        describe(row, name + '_age', [(t-events['submit'][n][0])*1000 for n,t in window])
+    return row
+
+
 def live_summary(events, tags, frames, pulled, written, start, end, *, samples=None, receipts=None):
     """Join the same source tags across a single uninterrupted physical run.
 
@@ -367,6 +399,14 @@ def main():
         tags = parse_tags(trace)
         submissions = parse_submissions(trace)
         rows = [summarize(events, arm, tags, None if args.untagged else submissions) for arm in spans]
+        source_log = root / 'source.err'
+        if source_log.exists():
+            for line in source_log.read_text().splitlines():
+                if line.startswith('source_mode=phase-'):
+                    if len(spans) != 1 or spans[0][0] != 'short' or args.untagged:
+                        parser.error('phase response requires one tagged short arm')
+                    mode = line.split()[0].split('=')[1]
+                    rows[0].update(phase_response(events, spans[0][-1], mode))
     if args.expect and [r['phase'] for r in rows] != args.expect.split(','):
         raise ValueError('arm sequence mismatch')
     if not args.live and not args.untagged and any(r['untagged'] for r in rows):

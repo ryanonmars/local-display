@@ -1,7 +1,7 @@
 import unittest
 
 from capture_matrix import (live_summary, parse_capture, parse_producer, parse_submissions,
-                            parse_tags, summarize, source_phase)
+                            parse_tags, summarize, source_phase, phase_response)
 from gop_trial import Frame
 from trial_summary import MotionPool
 
@@ -15,6 +15,30 @@ def source():
 
 
 class CaptureAnalysis(unittest.TestCase):
+    def test_phase_intervention_checks_actual_call_and_coverage(self):
+        events = dict(submit={}, gpu={}, shown={}, miss={280: [], 281: [], 670: []})
+        samples = []
+        for i in range(282, 861):
+            if i in events['miss']:
+                continue
+            t = i / 60
+            extra = 1 / 60 if 440 <= i < 670 else 0
+            events['submit'][i] = [t, t, t + (.017 if i == 440 else .001), t, t + 1/60]
+            events['gpu'][i] = [t, t + .002, 4]
+            events['shown'][i] = [0, t + .018 + extra]
+            samples.append((t + .021 + extra, 0, 0, 0, 0, 0, i))
+        row = phase_response(events, samples, 'phase-recover')
+        self.assertEqual([row[w + '_late'] for w in ('before', 'during', 'after')], [0, 190, 0])
+        self.assertLess(row['gpu_minus_target_ms'], 0)
+        self.assertGreater(row['call_minus_target_ms'], 0)
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            phase_response(events, samples[:-40], 'phase-recover')
+        with self.assertRaisesRegex(ValueError, 'missing'):
+            phase_response(events, samples, 'phase-delayed')
+        events['submit'][440][2] = events['submit'][440][0]
+        with self.assertRaisesRegex(ValueError, 'target'):
+            phase_response(events, samples, 'phase-recover')
+
     def test_phase_counts_runs_in_display_order_not_repeated_callbacks(self):
         events = source()
         for n in range(1, 8):
