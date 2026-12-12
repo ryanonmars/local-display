@@ -28,16 +28,23 @@ static bool write_nal(FILE *output, const uint8_t *nal, size_t length) {
            fwrite(nal, 1, length, output) == length;
 }
 
-static bool save_h264(FILE *output, CMSampleBufferRef sample, bool sync) {
+// Elementary streams for offline scoring only. Never send these through
+// the application's H.264 session or infer restartability from a CRA.
+static bool save_annex_b(FILE *output, CMSampleBufferRef sample, bool sync, CMVideoCodecType codec) {
     CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+    if (!format || CMFormatDescriptionGetMediaSubType(format) != codec) return false;
+    bool hevc = codec == kCMVideoCodecType_HEVC;
+    OSStatus (*parameter)(CMFormatDescriptionRef, size_t, const uint8_t **, size_t *, size_t *, int *) =
+        hevc ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex
+             : CMVideoFormatDescriptionGetH264ParameterSetAtIndex;
     size_t sets = 0;
     int nalLength = 0;
-    if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL,
-                                                           &sets, &nalLength) || nalLength != 4) return false;
+    if (parameter(format, 0, NULL, NULL, &sets, &nalLength) || nalLength != 4 ||
+        sets < (hevc ? 3u : 2u)) return false;
     if (sync) {
         for (size_t i = 0; i < sets; i++) {
             const uint8_t *set; size_t size;
-            if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, i, &set, &size, NULL, NULL) ||
+            if (parameter(format, i, &set, &size, NULL, NULL) ||
                 !write_nal(output, set, size)) return false;
         }
     }
@@ -46,14 +53,21 @@ static bool save_h264(FILE *output, CMSampleBufferRef sample, bool sync) {
     NSMutableData *copy = [NSMutableData dataWithLength:size];
     if (CMBlockBufferCopyDataBytes(block, 0, size, copy.mutableBytes)) return false;
     const uint8_t *bytes = copy.bytes;
+    int accessPoint = -1;
     for (size_t i = 0; i < size;) {
         if (size - i < 4) return false;
         uint32_t length;
         memcpy(&length, bytes + i, 4);
         length = CFSwapInt32BigToHost(length);
         i += 4;
-        if (!length || size - i < length || !write_nal(output, bytes + i, length)) return false;
+        if (length < (hevc ? 2u : 1u) || size - i < length || !write_nal(output, bytes + i, length)) return false;
+        int type = hevc ? (bytes[i] >> 1) & 63 : bytes[i] & 31;
+        if (hevc ? (type >= 16 && type <= 21) : type == 5) accessPoint = type;
         i += length;
+    }
+    if (sync) {
+        fprintf(stderr, "sync codec=%s access_point_nal=%d\n", hevc ? "hevc" : "h264", accessPoint);
+        if (accessPoint < 0) return false;
     }
     return true;
 }
@@ -78,21 +92,23 @@ static CVPixelBufferRef read_source(FILE *file, int width, int height) {
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 9) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|lowlat|vbv|speed|double-clock INPUT.nv12 OUTPUT.h264\n");
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h == 2048 ? 2732 : h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
     double window = atof(argv[4]) / 1000, peak = atof(argv[5]);
     BenchmarkRateControl policy = BenchmarkAverage;
+    bool hevc = !strcmp(argv[6], "hevc") || !strcmp(argv[6], "hevc-offline");
+    CMVideoCodecType codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     // Change only the encoder-local clock and matching rate budget. The
     // quality harness still measures one picture per 1/60 s of real content.
     bool fastClock = !strcmp(argv[6], "double-clock");
     int timeScale = fastClock ? FPS * 2 : FPS;
     if (!strcmp(argv[6], "lowlat")) policy = BenchmarkLowLatency;
     else if (!strcmp(argv[6], "vbv")) policy = BenchmarkVBV;
-    else if (!strcmp(argv[6], "offline")) policy = BenchmarkOffline;
+    else if (!strcmp(argv[6], "offline") || !strcmp(argv[6], "hevc-offline")) policy = BenchmarkOffline;
     else if (!strcmp(argv[6], "speed")) policy = BenchmarkSpeed;
-    else if (!fastClock && strcmp(argv[6], "stock")) return 2;
+    else if (!hevc && !fastClock && strcmp(argv[6], "stock")) return 2;
     if ((h != 720 && h != 1080 && h != 1440 && h != 2048) || count < 60 || count > 900 || bps < 1000000 ||
         bps > 100000000 || !isfinite(window) || window < 0 || window > 2 ||
         !isfinite(peak) || peak < 1 || peak > 5) return 2;
@@ -107,8 +123,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     __attribute__((objc_precise_lifetime)) dispatch_semaphore_t slots = dispatch_semaphore_create(4);
     Frame *frames = calloc(count, sizeof(*frames));
     VTCompressionSessionRef session = NULL;
-    OSStatus status = make_encoder(w, h, bps, FPS, window, peak, policy, encoded,
-                                   (__bridge void *)slots, &session);
+    OSStatus status = make_test_encoder(codec, w, h, bps, FPS, FPS, window, peak, policy, encoded,
+                                       (__bridge void *)slots, &session, NULL);
     bool ok = !status && frames;
     for (int i = 0; ok && i < count; i++) { @autoreleasepool {
         if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) { ok = false; break; }
@@ -135,7 +151,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if (CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(i, timeScale)) != 0) ok = false;
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         bool sync = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
-        if (ok) ok = save_h264(output, sample, sync);
+        if (ok) ok = save_annex_b(output, sample, sync, codec);
         printf("%d,%d,%zu\n", i, sync, CMSampleBufferGetTotalSampleSize(sample));
         CFRelease(sample);
     } }

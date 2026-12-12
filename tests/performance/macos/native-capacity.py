@@ -52,6 +52,8 @@ ARMS = {
     "both30": dict(gop=600, source_hz=30, expected_hz=30),
     "nohint": dict(gop=600, expected_hz="omit"),
     "host": dict(paced=True, pts="host"),
+    "host-hevc": dict(paced=True, pts="host", codec="hevc"),
+    "host-hevc-offline": dict(paced=True, pts="host", codec="hevc", rate="offline"),
     "host-max60": dict(paced=True, pts="host", rate="max60"),
     "host-offline": dict(paced=True, pts="host", rate="offline"),
     "host-power-off": dict(paced=True, pts="host", rate="power-off"),

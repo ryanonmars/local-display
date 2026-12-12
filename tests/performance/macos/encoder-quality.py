@@ -1,4 +1,4 @@
-"""Local H.264 quality comparison using fresh hardware sessions and identical NV12 inputs.
+"""Local AVC and optional HEVC comparison with fresh hardware sessions and identical NV12 inputs.
 
 Requires the macOS SDK, FFmpeg, and ImageMagick. The reference uses a system-supplied
 animal photograph, stock fonts, deterministic text and a locally generated motion pattern.
@@ -30,7 +30,15 @@ PROFILES = {
     "speed": (0, 1, 1, "speed"),
     "double-clock": (0, 1, 2, "double-clock"),
     "vbv100": (100, 1.5, 1, "vbv"),
+    "hevc": (0, 1, 1, "hevc"),
+    "hevc-offline": (0, 1, 1, "hevc-offline"),
+    "hevc-75": (0, 1, .75, "hevc-offline"),
+    "hevc-50": (0, 1, .50, "hevc-offline"),
 }
+
+
+def elementary_stream(arm):
+    return arm / ("stream.hevc" if arm.name.startswith("hevc") else "stream.h264")
 
 
 def ffmpeg(*args, cwd=None):
@@ -107,7 +115,7 @@ def source_fixture(root, h, frames, photo, video, scroll_dark=False):
 
 def measure(root, arm, height, frames):
     ref = root / "reference.nv12"
-    decode = ["ffmpeg", "-nostdin", "-v", "error", "-threads", "2", "-i", str(arm / "stream.h264"),
+    decode = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", "-i", str(elementary_stream(arm)),
               "-vf", "scale=in_range=pc:out_range=pc,format=nv12", "-threads", "1", "-fps_mode", "passthrough",
               "-f", "rawvideo", "pipe:1"]
     with subprocess.Popen(decode, stdout=subprocess.PIPE) as decoder, (arm / "scores.csv").open("x") as out:
@@ -161,7 +169,7 @@ def crops(root, height, arms, frame):
                 inputs = ["-f", "rawvideo", "-pixel_format", "nv12", "-video_size", f"{w}x{h}",
                           "-framerate", FPS, "-i", root / "reference.nv12"]
             else:
-                inputs = ["-threads", "2", "-i", root / name / "stream.h264"]
+                inputs = ["-threads", "2", "-i", elementary_stream(root / name)]
             # Convert luma/chroma to RGB identically for both inputs; never
             # resize the reviewed pixels. Offset to inspect the photo centre.
             rects = [(8, 24), (w//2+8, 24), (w//4-180, 3*h//4-48), (w//2+85, h//2+15)]
@@ -183,7 +191,8 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--height", type=int, choices=[720, 1080, 1440, 2048], required=True)
     parser.add_argument("--frames", type=int, default=241)
-    parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
+    parser.add_argument("--profiles", nargs="+", choices=PROFILES,
+                        default=[p for p in PROFILES if not p.startswith("hevc")])
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument("--source-only", action="store_true")
     stages.add_argument("--encode-only", action="store_true")
@@ -225,7 +234,7 @@ def main():
             arm.mkdir()
             with (arm / "frames.csv").open("x") as out, (arm / "encoder.log").open("x") as diagnostics:
                 subprocess.run([exe, str(args.height), str(args.frames), str(round(base*scale)), str(ms),
-                                str(peak), encoder, root / "reference.nv12", arm / "stream.h264"],
+                                str(peak), encoder, root / "reference.nv12", elementary_stream(arm)],
                                stdout=out, stderr=diagnostics, check=True)
         if not args.encode_only:
             measure(root, arm, args.height, args.frames)
