@@ -1,12 +1,56 @@
 import unittest
 from argparse import Namespace
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import receiver_trial as runner
-from trial_summary import probes, span_gaps
+from test_keyframe_stages import fixture
+from trial_summary import MotionPool, check_matched, probes, resources, settings, span_gaps
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_pool_resets_timestamps_and_counts_unshown_sync_once(self):
+        pool = MotionPool()
+        for offsets in ([0, 16, 90], [0, 17, 34, 51]):
+            rows, pulled, written = fixture(offsets, [1])
+            if len(rows) == 3:
+                rows[1].times["replaced_us"] = rows[1].times.pop("presented_us")
+            pool.add(rows, pulled, written, 0.1)
+        result = pool.report()
+        self.assertEqual(result["drawable"], "17.00/90.00/90.00/90.00")
+        self.assertEqual(result["capture_to_drawable_floor"], "15.00/15.00/15.00/15.00")
+        self.assertEqual(result["presented"], 6)
+        self.assertEqual(result["drawable_fps"], 30)
+        self.assertEqual(result["sync_holds80"], 1)
+        self.assertEqual(result["unconfirmed_recovery"], 1)
+
+    def test_pool_rejects_different_workloads_and_duplicated_order(self):
+        def order(policies):
+            return [dict(policy=p, seconds=8, work="scroll") for p in policies]
+        a, b = order("ABBA"), order("BAAB")
+        check_matched(a, b)
+        for other in [a, b[:3], [*b[:3], dict(b[3], seconds=7)],
+                      [*b[:3], dict(b[3], work="movement")], [*b[:3], dict(b[3], tagged={})]]:
+            with self.assertRaises(ValueError):
+                check_matched(a, other)
+
+    def test_resource_units_and_missing_measurements(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            (run / "topology.log").write_text("active at (-720, 0), 1280x720 at 60 Hz, mirror=no")
+            (run / "host.log").write_text(
+                "macOS sender settings interval_percent=90 send_queue_capacity=1\n"
+                "gop_trial configured target_bps=6000000 window_ms=0 peak_percent=0\n"
+                "host network cpu_one_core_millipercent=22210 resident_bytes=2097152 rtt_ms=9.18\n"
+                "remote receiver statistics resident_bytes: Some(4194304)\n")
+            self.assertEqual(settings(run), ("1280x720 at 60 Hz, mirror=no", 90, 1, 6000000))
+            result = resources(run)
+            self.assertEqual(result["host_one_core_pct"]["first"], 22.21)
+            self.assertEqual(result["host_mib"]["first"], 2)
+            self.assertEqual(result["receiver_mib"]["last"], 4)
+            self.assertNotIn("system_gpu_pct", result)
+
     def test_lease_must_be_new_and_exact(self):
         match = runner.NEGOTIATION.search(
             "capturing desktop display display_id=32 kind=Extend width: 1920, height: 1080, "
