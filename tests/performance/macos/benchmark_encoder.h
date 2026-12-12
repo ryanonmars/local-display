@@ -158,12 +158,3 @@ static OSStatus make_test_encoder(CMVideoCodecType codec, int width, int height,
         !benchmark_check_policy(*session, policy)) return kVTParameterErr;
     return status;
 }
-
-// The quality fixture emits H.264 NAL units and must continue to request H.264.
-static inline OSStatus make_encoder(int width, int height, int bitrate, int gop,
-                                    double window_seconds, double peak_multiple, BenchmarkRateControl policy,
-                                    VTCompressionOutputCallback callback, void *state,
-                                    VTCompressionSessionRef *session) {
-    return make_test_encoder(kCMVideoCodecType_H264, width, height, bitrate, gop, FPS, window_seconds,
-                             peak_multiple, policy, callback, state, session, NULL);
-}
