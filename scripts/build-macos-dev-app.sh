@@ -68,6 +68,12 @@ cat > "$plist" <<'PLIST'
     <string>Send the display you choose to your paired receiver.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Find and connect directly to your paired display on the local network.</string>
+    <key>NSBonjourServices</key>
+    <array>
+        <string>_ldpresence._udp</string>
+        <string>_ldpair._tcp</string>
+        <string>_ldisplay._udp</string>
+    </array>
 </dict>
 </plist>
 PLIST
