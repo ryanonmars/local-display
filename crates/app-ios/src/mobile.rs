@@ -286,7 +286,7 @@ async fn run_with_identity(
             Some(incoming) = offers.recv() => {
                 if session.is_some() || pending.is_some() || pairing.is_some() {
                     let _ = incoming.decision.send(OfferReply::Busy);
-                } else if !config.hardware_available || !incoming.offer.mode.supported_by_mobile_receiver() {
+                } else if !config.hardware_available || !incoming.offer.mode.supported_mobile_offer(config.ipad, incoming.offer.kind) {
                     let _ = incoming.decision.send(OfferReply::Unsupported);
                 } else if let Some((device, _)) = trust.get(&incoming.offer.pin) {
                     if auto {
