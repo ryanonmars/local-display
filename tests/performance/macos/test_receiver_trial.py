@@ -1,3 +1,5 @@
+import json
+import runpy
 import unittest
 from argparse import Namespace
 from pathlib import Path
@@ -12,6 +14,42 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_router_only_probe_parses_rtt_separately_from_sequence_and_never_starts_display(self):
+        main = runpy.run_path(str(Path(__file__).with_name("display-route.py")))["main"]
+        with patch.dict(main.__globals__, gateway=lambda: ("en7", "192.168.1.1")), \
+                patch("sys.argv", ["display-route.py", "--observe", "3"]), \
+                patch("subprocess.Popen") as popen, patch("builtins.print") as out:
+            popen.return_value.stdout = ["icmp_seq=0 ttl=64 time=2.5 ms",
+                                         "icmp_seq=1 ttl=64 time=86.0 ms",
+                                         "icmp_seq=2 ttl=64 time=3.5 ms"]
+            popen.return_value.returncode = 0
+            main()
+            popen.assert_called_once()
+            result = json.loads(out.call_args.args[0])
+            self.assertEqual(result["rtt_ms"], "3.50/86.00/86.00/86.00")
+            self.assertEqual(result["late_runs"], 1)
+            self.assertEqual(result["missing"], 0)
+
+    def test_router_observation_counts_delayed_runs_without_assuming_a_period(self):
+        observe = runpy.run_path(str(Path(__file__).with_name("display-route.py")))["observation"]
+        # Batch arrivals and a reordered reply. Use one onset per run of
+        # delayed probes, independent of the reply order or the size of a stall.
+        rows = [(1.110, 1, 60.), (1.113, 0, 113.), (1.125, 2, 25.),
+                (1.150, 3, 1.), (1.300, 4, 90.)]
+        result = observe(rows, 5)
+        self.assertEqual(result["late_replies"], 3)
+        self.assertEqual(result["late_runs"], 2)
+        self.assertEqual(result["onset_spacing_ms"], "210.00/210.00/210.00/210.00")
+        self.assertEqual(result["missing"], 0)
+        self.assertEqual(observe([(1., 0, 2.)], 1)["onset_spacing_ms"], "unavailable")
+        # A missing reply breaks the observation. Do not bridge it or
+        # report a long period from incomplete data.
+        incomplete = observe([rows[1], rows[4]], 6)
+        self.assertEqual(incomplete["onset_spacing_ms"], "unavailable")
+        self.assertEqual(incomplete["missing"], 4)
+        with self.assertRaises(ValueError):
+            observe([], 20)
+
     def test_pointer_motion_is_an_explicit_single_run_on_a_verified_route(self):
         args = Namespace(work="interaction", drive_pointer=Path(__file__), expect_interface="en0",
                          defaults=True, untraced=False, cycles=1, height=[1440], seconds=14,
