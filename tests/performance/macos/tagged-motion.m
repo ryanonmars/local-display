@@ -117,7 +117,10 @@ int main(int argc, char **argv) {
             bool reference = !strcmp(argv[1], "--optical-reference");
             CGDirectDisplayID display = reference ? CGMainDisplayID() : (uint32_t)strtoul(argv[1], NULL, 10);
             int seconds = atoi(argv[2]);
-            if (!display || (!reference && display == CGMainDisplayID()) || CGDisplayIsInMirrorSet(display) ||
+            // Sidecar may mirror at the OS level. Permit only the primary
+            // source for explicit calibration. Automation stays extension-only.
+            if (!display || (reference ? CGDisplayMirrorsDisplay(display) != kCGNullDirectDisplay
+                                        : display == CGMainDisplayID() || CGDisplayIsInMirrorSet(display)) ||
                 seconds < 1 || seconds > (reference ? 20 : 600)) return 2;
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
