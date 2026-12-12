@@ -14,6 +14,14 @@ if [[ "${1:-}" != '--with-bundle-lock' ]]; then
     exec /usr/bin/lockf -k "$dev/.local-display.lock" "$root/scripts/build-macos-dev-app.sh" --with-bundle-lock
 fi
 
+# A missing shell variable must not silently replace a signed installation
+# with an ad-hoc build. Keep intentional first-time ad-hoc builds available.
+if [[ -z "${LOCAL_DISPLAY_CODESIGN_IDENTITY:-}" && -d "$app" ]] &&
+   /usr/bin/codesign --verify --strict -R='anchor apple generic' "$app" 2>/dev/null; then
+    printf '%s\n' 'Refusing to replace the Apple-signed app with ad-hoc code. Set LOCAL_DISPLAY_CODESIGN_IDENTITY to the original signing identity.' >&2
+    exit 1
+fi
+
 if [[ "$requested_identity" != '-' ]]; then
     if ! identity="$(/usr/bin/security find-identity -v -p codesigning |
         /usr/bin/awk -v requested="$requested_identity" '
@@ -37,6 +45,10 @@ fi
 
 cargo build --locked --target-dir "$target" -p display-desktop -p display-platform-macos
 source="$target/debug/display-desktop"
+if ! /usr/bin/xcrun dwarfdump --uuid "$source" | grep -q '^UUID: '; then
+    printf '%s\n' 'Missing executable UUID. macOS cannot reliably attribute Local Network access.' >&2
+    exit 1
+fi
 source_digest="$(shasum -a 256 "$source")"
 source_digest="${source_digest%% *}"
 staging="$(mktemp -d "$dev/.local-display.XXXXXX")"
@@ -87,7 +99,7 @@ if cmp -s "$plist" "$app/Contents/Info.plist" && /usr/bin/codesign --verify --st
 fi
 
 if [[ "$identity" == '-' ]]; then
-    printf '%s\n' 'Using ad-hoc signing. macOS may ask for Screen Recording access again when this build changes.' >&2
+    printf '%s\n' 'Using ad-hoc signing. macOS may ask for Screen Recording or Local Network access again when this build changes.' >&2
 fi
 
 install -m 0755 "$source" "$candidate/Contents/MacOS/display-desktop"
