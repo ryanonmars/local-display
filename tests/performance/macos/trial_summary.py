@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 
 from capture_matrix import live_summary, parse_producer, parse_tags
-from gop_trial import distribution, read_events, read_host, read_phone, windows
+from gop_trial import distribution, drawable_recovery, read_events, read_host, read_phone, windows
 from persistent_trial import validate_order
 from keyframe_stages import timings
 from rate_matrix import checked_rows, fields
@@ -87,6 +87,10 @@ def block_report(rows, pulled, written, interventions):
                                         for k in metrics})
 
     report = describe(steps[1:])
+    holds = list(drawable_recovery(rows))
+    report["added_age_ms"] = distribution([age for _, age, _ in holds if age is not None])
+    report["recovery_ms"] = distribution([dt for _, _, dt in holds if dt is not None])
+    report["unconfirmed_recovery"] = sum(dt is None for _, _, dt in holds)
     for name, key in (("key", True), ("delta", False)):
         subset = [step for f, step in zip(rows[1:], steps[1:]) if f.keyframe == key]
         if subset:
@@ -101,6 +105,32 @@ def block_report(rows, pulled, written, interventions):
         report["probes"] = {arm: describe(group) for arm, group in arms.items()}
         report["excluded"] = excluded
     return report
+
+
+def resources(run):
+    """Whole-session process measurements, separate from trimmed motion intervals."""
+    samples = defaultdict(list)
+    with (run / "host.log").open() as f:
+        for line in f:
+            if "host network " in line:
+                for field, name, divisor in (
+                    ("cpu_one_core_millipercent", "host_one_core_pct", 1000),
+                    ("resident_bytes", "host_mib", 2**20),
+                    ("rtt_ms", "rtt_ms", 1),
+                    ("remote_keyframe_requests_total", "keyframe_requests_total", 1),
+                ):
+                    match = re.search(fr"\b{field}=(\d+(?:\.\d+)?)", line)
+                    if match:
+                        samples[name].append(float(match[1]) / divisor)
+            elif "remote receiver statistics" in line:
+                match = re.search(r"resident_bytes: Some\((\d+)\)", line)
+                if match:
+                    samples["receiver_mib"].append(int(match[1]) / 2**20)
+    env = run / "environment"
+    if env.exists():
+        samples["system_gpu_pct"] = [int(v) for v in re.findall(r"gpu_percent=(\d+)", env.read_text())]
+    return {k: dict(n=len(v), first=round(v[0], 2), last=round(v[-1], 2),
+                    distribution=distribution(v)) for k, v in samples.items() if v}
 
 
 def summarize(run, trim=2):
@@ -158,4 +188,4 @@ if __name__ == "__main__":
     parser.add_argument("--trim", type=float, default=2)
     args = parser.parse_args()
     for path in args.runs:
-        print(json.dumps({"run": path.name, "blocks": summarize(path, args.trim)}, allow_nan=False))
+        print(json.dumps({"run": path.name, "resources": resources(path), "blocks": summarize(path, args.trim)}, allow_nan=False))

@@ -84,11 +84,28 @@ def stop(child):
             child.wait()
 
 
+def sample_environment(file):
+    # Never save the registry dump. These counters are system-wide and may
+    # be absent. pmset reports recorded warnings, not die temperatures.
+    try:
+        raw = sp.check_output(["ioreg", "-r", "-d1", "-c", "AGXAccelerator"],
+                              timeout=2, text=True, errors="replace")
+        gpu = re.findall(r'"Device Utilization %"=(\d+)', raw)
+        power = sp.check_output(["pmset", "-g", "therm"], timeout=2, text=True)
+    except (OSError, sp.SubprocessError):
+        print(time.monotonic(), "unavailable", file=file, flush=True)
+        return
+    no_warning = "No thermal warning level has been recorded" in power
+    print(time.monotonic(), f"gpu_percent={gpu[0] if len(gpu) == 1 else 'unknown'}",
+          f"no_thermal_warning={'yes' if no_warning else 'unknown'}", file=file, flush=True)
+
+
 def exercise(args, output, display, pid, schedule_file):
     executable = args.tools / "Trial.app/Contents/MacOS/display-desktop"
     server = sp.check_output(["pgrep", "-x", "WindowServer"], text=True).split()[0]
     deadline = time.monotonic()
-    with (output / "monitor").open("x") as monitor:
+    next_sample = deadline
+    with (output / "monitor").open("x") as monitor, (output / "environment").open("x") as environment:
         for i, (style, length) in enumerate(schedule(args)):
             start, deadline = deadline, deadline + length
             print("block", i, style, start, deadline, time.monotonic(), file=schedule_file, flush=True)
@@ -105,6 +122,9 @@ def exercise(args, output, display, pid, schedule_file):
                                                   "-o", "pid=,pcpu=,rss="], text=True)
                         print(i, style, time.monotonic(), time.time(),
                               ";".join(sample.strip().splitlines()), file=monitor, flush=True)
+                        if args.work == "endurance" and time.monotonic() >= next_sample:
+                            sample_environment(environment)
+                            next_sample += 30
                         if args.order and not (output / "start").exists():
                             wait = start + 3 - time.monotonic()
                             if wait > 0:
@@ -147,6 +167,9 @@ def run(args, directory, cycle, height, label, console):
                LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "untriggered"),
                LOCAL_DISPLAY_GOP_SESSION_SECONDS=str(args.gop),
                LOCAL_DISPLAY_INDEPENDENT_CURSOR="1")
+    if args.defaults:
+        del env["LOCAL_DISPLAY_GOP_TRIAL_START"]
+        del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
     if args.offline:
@@ -241,11 +264,14 @@ def main():
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
     p.add_argument("--interval", choices=["90", "100"], help="Capture gate as a percentage of one refresh")
     arm = p.add_mutually_exclusive_group()
+    arm.add_argument("--defaults", action="store_true", help="Use the current automatic sender policy")
     arm.add_argument("--offline", action="store_true", help="Use VT RealTime=false throughout")
     arm.add_argument("--filler", choices=["ABBA", "BAAB"])
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.defaults and (args.gop != 1 or args.interval):
+        p.error("automatic policy cannot be combined with manual timing overrides")
     if args.order and (args.work not in STYLES or args.work == "static"
                        or args.gop != 1 or not 12 <= args.seconds <= 60):
         p.error("fresh-encoder comparison requires a single motion workload, 1 s GOP and 12–60 s arms")
