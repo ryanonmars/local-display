@@ -85,10 +85,13 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
             if (argc != 3) return 1;
-            CGDirectDisplayID display = (uint32_t)strtoul(argv[1], NULL, 10);
+            // Explicit, short manual mirror calibration only. Does not
+            // capture, connect, move the cursor or change any displays.
+            bool reference = !strcmp(argv[1], "--optical-reference");
+            CGDirectDisplayID display = reference ? CGMainDisplayID() : (uint32_t)strtoul(argv[1], NULL, 10);
             int seconds = atoi(argv[2]);
-            if (!display || display == CGMainDisplayID() || CGDisplayIsInMirrorSet(display) ||
-                seconds < 1 || seconds > 600) return 2;
+            if (!display || (!reference && display == CGMainDisplayID()) || CGDisplayIsInMirrorSet(display) ||
+                seconds < 1 || seconds > (reference ? 20 : 600)) return 2;
             [NSApplication sharedApplication];
             [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
             [NSApp finishLaunching];
@@ -96,7 +99,7 @@ int main(int argc, char **argv) {
             for (NSScreen *s in NSScreen.screens) {
                 if ([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue] == display) screen = s;
             }
-            if (!screen || ![screen.localizedName hasPrefix:@"Local Display"]) return 3;
+            if (!screen || (!reference && ![screen.localizedName hasPrefix:@"Local Display"])) return 3;
             NSWindow *window = [[NSWindow alloc] initWithContentRect:screen.frame styleMask:NSWindowStyleMaskBorderless
                                                              backing:NSBackingStoreBuffered defer:NO];
             window.releasedWhenClosed = NO;
