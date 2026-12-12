@@ -181,12 +181,13 @@ def summarize(events, span, encoded_tags=None, submissions=None):
     return row
 
 
-def live_summary(events, tags, frames, pulled, written, start, end):
+def live_summary(events, tags, frames, pulled, written, start, end, *, samples=None):
     """Join the same source tags across a single uninterrupted physical run.
 
     A receiver can only begin decode after the host begins writing that frame.
     Sum disjoint *durations* on the two clocks. The resulting floor omits the
     intervening delay, including QUIC delivery. Never subtract device clocks.
+    Optionally retain the raw per-stage durations to pool across windows.
     """
     selected = [f for f in frames if start <= f.capture < end]
     captures = [f.capture for f in selected]
@@ -197,8 +198,13 @@ def live_summary(events, tags, frames, pulled, written, start, end):
     seconds = (end - start) / 1e9
     stages = {k: [] for k in ('encode', 'quic_write', 'decode', 'offer_to_present',
                               'tick_to_capture', 'commit_to_capture', 'tick_to_write_start',
-                              'tick_to_present_floor')}
+                              'tick_to_present_floor', 'tick_to_source_gpu_end',
+                              'source_gpu_end_to_capture', 'source_gpu_end_to_target',
+                              'target_to_source_handler', 'target_to_capture',
+                              'source_handler_to_capture', 'offer_to_draw', 'acquire',
+                              'submit_to_gpu_start', 'receiver_gpu', 'gpu_end_to_present')}
     presentations = []
+    target_samples = late_capture = late_handler = both_late = missed_target = 0
     for f in selected:
         frame = f.capture
         tag = tags.get(frame, (0,))[0]
@@ -220,22 +226,64 @@ def live_summary(events, tags, frames, pulled, written, start, end):
         if 'presented_us' in t:
             if not (t['decode_start_us'] <= t['decoded_us'] <= t['offered_us'] <= t['presented_us']):
                 raise ValueError('invalid receiver timing')
+            gpu = events['gpu'].get(tag)
+            if gpu and gpu[2] == 4 and gpu[1] > 0:
+                if not source[0] <= gpu[0] <= gpu[1] <= frame / 1e9:
+                    raise ValueError('invalid source GPU timing')
+                stages['tick_to_source_gpu_end'].append((gpu[1] - source[0]) * 1000)
+                stages['source_gpu_end_to_capture'].append(frame / 1e6 - gpu[1] * 1000)
+                # Signed offsets. A display-link target is a prediction and
+                # the source's presented handler can run after capture. The
+                # virtual drawable's presentedTime itself is often zero.
+                target = source[4]
+                if target > source[3] > 0:
+                    stages['source_gpu_end_to_target'].append((target - gpu[1]) * 1000)
+                    stages['target_to_capture'].append(frame / 1e6 - target * 1000)
+                    if tag in events['shown']:
+                        handler = events['shown'][tag][1]
+                        stages['target_to_source_handler'].append((handler - target) * 1000)
+                        stages['source_handler_to_capture'].append(frame / 1e6 - handler * 1000)
+                        # Use the actual display-link interval for this tick.
+                        following = target + (target - source[3])
+                        target_samples += 1
+                        missed_target += gpu[1] > target
+                        late_capture += frame / 1e9 >= following
+                        late_handler += handler >= following
+                        both_late += min(handler, frame / 1e9) >= following
+            for name, a, b in (
+                    ('offer_to_draw', 'offered_us', 'draw_start_us'),
+                    ('acquire', 'acquire_start_us', 'acquired_us'),
+                    ('submit_to_gpu_start', 'submit_us', 'gpu_start_us'),
+                    ('receiver_gpu', 'gpu_start_us', 'gpu_end_us'),
+                    ('gpu_end_to_present', 'gpu_end_us', 'presented_us')):
+                if a in t and b in t:
+                    if t[b] < t[a]:
+                        raise ValueError(f'invalid {name} timing')
+                    stages[name].append((t[b] - t[a]) / 1000)
             stages['offer_to_present'].append((t['presented_us'] - t['offered_us']) / 1000)
             stages['tick_to_present_floor'].append(tick_to_write + (t['presented_us'] - t['decode_start_us']) / 1000)
             presentations.append((t['presented_us'], tag))
     unique = {}
     for stamp, tag in sorted(presentations):
-        unique.setdefault(tag, stamp / 1e6)
+        unique.setdefault(tag, stamp)
     if len(unique) < 2:
         raise ValueError('insufficient unique drawable presentations')
-    gaps = intervals(list(unique.values()))
+    stamps = list(unique.values())
+    gaps = [(b - a) / 1000 for a, b in zip(stamps, stamps[1:])]
     row.update(inputs=len(selected), decoded=len(stages['decode']), presented=len(presentations),
                repeated=len(presentations) - len(unique), unique_presented=len(unique),
                unique_presented_fps=round(len(unique) / seconds, 2),
+               target_samples=target_samples,
+               gpu_late=missed_target if target_samples else None,
+               capture_next_refresh=late_capture if target_samples else None,
+               handler_next_refresh=late_handler if target_samples else None,
+               both_next_refresh=both_late if target_samples else None,
                severe=sum(g >= 80 for g in gaps))
-    describe(row, 'unique_present_gap', gaps)
+    stages['unique_present_gap'] = gaps
     for name, values in stages.items():
         describe(row, name, values)
+        if samples is not None:
+            samples.setdefault(name, []).extend(values)
     return row
 
 

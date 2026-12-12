@@ -67,6 +67,8 @@ class MotionPool:
 
     def __init__(self):
         self.samples = defaultdict(list)
+        self.tagged = {}
+        self.unique = 0
         self.seconds = 0
         self.inputs = self.blocks = self.shown = self.size = self.unconfirmed = 0
 
@@ -106,12 +108,23 @@ class MotionPool:
                 values["recovery"].append(recovery)
 
     def report(self):
+        tag_report = {}
+        if self.tagged:
+            if (len(self.tagged["tick_to_present_floor"]) != self.shown
+                    or len(self.tagged["unique_present_gap"]) + self.blocks != self.unique):
+                raise ValueError("incomplete pooled source-tag coverage")
+            tag_report = dict(unique_presented=self.unique,
+                              unique_presented_fps=round(self.unique / self.seconds, 2),
+                              repeated=self.shown - self.unique,
+                              tagged={name: dict(n=len(values), ms=distribution(values))
+                                      for name, values in self.tagged.items()})
         return dict(blocks=self.blocks, seconds=round(self.seconds, 3), inputs=self.inputs,
                     presented=self.shown, drawable_fps=round(self.shown/self.seconds, 2),
                     mbps=round(self.size * 8 / self.seconds / 1e6, 2),
                     holds80=sum(g >= 80 for g in self.samples["drawable"]),
                     sync_holds80=sum(g >= 80 for g in self.samples["sync_gap"]),
                     unconfirmed_recovery=self.unconfirmed,
+                    **tag_report,
                     **{name: distribution(values) for name, values in self.samples.items()})
 
 
@@ -252,8 +265,9 @@ def summarize(run, trim=2, pools=None):
             continue
         rows = checked_rows(frames, pulled, written, start, end)
         report = block_report(rows, pulled, written, interventions)
-        if pools is not None:
-            pools[(name, policy)].add(rows, pulled, written, seconds)
+        pool = pools[(name, policy)] if pools is not None else None
+        if pool is not None:
+            pool.add(rows, pulled, written, seconds)
         if policy:
             report["policy"] = policy
         report.update(work=name, seconds=round(seconds, 3), drawable_fps=round(report["presented"]/seconds, 2),
@@ -261,7 +275,10 @@ def summarize(run, trim=2, pools=None):
         if name == "tags" and tags:
             with (run / f"{i}-tags.log").open() as file:
                 events = parse_producer(line for line in file if not line.startswith("source_mode="))
-            report["tagged"] = live_summary(events, tags, frames, pulled, written, start, end)
+            report["tagged"] = live_summary(events, tags, frames, pulled, written, start, end,
+                                            samples=pool.tagged if pool is not None else None)
+            if pool is not None:
+                pool.unique += report["tagged"]["unique_presented"]
         results.append(report)
     return results
 
