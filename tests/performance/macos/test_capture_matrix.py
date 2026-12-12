@@ -3,6 +3,7 @@ import unittest
 from capture_matrix import (live_summary, parse_capture, parse_producer, parse_submissions,
                             parse_tags, summarize)
 from gop_trial import Frame
+from trial_summary import MotionPool
 
 
 def source():
@@ -14,6 +15,44 @@ def source():
 
 
 class CaptureAnalysis(unittest.TestCase):
+    def test_tagged_pool_resets_tag_identity_and_checks_coverage(self):
+        pool = MotionPool()
+        for clock in (3_000_000_000, 8_000_000_000):
+            ids = [1_010_000_000, 1_510_000_000, 2_010_000_000]
+            tags = dict(zip(ids, [(1,), (1,), (2,)]))
+            pulled = {fid: (False, 4000, 0) for fid in ids}
+            written = {fid: (fid // 1000 + 8000, 3000) for fid in ids}
+            frames = []
+            for seq, fid in enumerate(ids, 1):
+                t = clock + seq * 20_000
+                frames.append(Frame(seq, fid, False, 10, 0, {
+                    'decode_start_us': t, 'decoded_us': t + 1000,
+                    'offered_us': t + 2000, 'presented_us': t + 6000,
+                    'gpu_start_us': t + 3000, 'gpu_end_us': t + 4000}))
+            pool.add(frames, pulled, written, 2)
+            events = source()
+            for n in (1, 2):
+                events['submit'][n][3:] = [n, n + .016]
+            row = live_summary(events, tags, frames, pulled, written, 10**9, 3 * 10**9,
+                               samples=pool.tagged)
+            self.assertEqual(row['target_samples'], 3)
+            self.assertEqual(row['capture_next_refresh'], 1)
+            self.assertEqual(row['handler_next_refresh'], 0)
+            self.assertEqual(row['both_next_refresh'], 0)
+            pool.unique += row['unique_presented']
+        result = pool.report()
+        self.assertEqual(result['unique_presented_fps'], 1)
+        self.assertEqual(result['repeated'], 2)
+        self.assertEqual(result['tagged']['unique_present_gap']['n'], 2)
+        self.assertEqual(result['tagged']['acquire']['n'], 0)
+        self.assertEqual(result['tagged']['gpu_end_to_present']['ms'], '2.00/2.00/2.00/2.00')
+        self.assertEqual(result['tagged']['source_gpu_end_to_capture']['ms'], '6.00/506.00/506.00/506.00')
+        self.assertEqual(result['tagged']['target_to_source_handler']['ms'], '4.00/4.00/4.00/4.00')
+        self.assertEqual(result['tagged']['source_handler_to_capture']['ms'], '-10.00/490.00/490.00/490.00')
+        pool.add(frames, pulled, written, 2)
+        with self.assertRaisesRegex(ValueError, 'coverage'):
+            pool.report()
+
     def test_live_floor_omits_delivery_and_ignores_receiver_clock_offset(self):
         # Three distinct samples, but only two source images.
         ids = [1_010_000_000, 1_510_000_000, 2_010_000_000]
@@ -31,6 +70,8 @@ class CaptureAnalysis(unittest.TestCase):
             return live_summary(source(), tags, frames, pulled, written, 10**9, 3 * 10**9)
 
         row = report()
+        self.assertEqual(row['target_samples'], 0)
+        self.assertIsNone(row['gpu_late'])
         self.assertEqual(row['tick_to_present_floor_p50_ms'], 21)
         self.assertEqual(row['unique_presented_fps'], 1)
         self.assertEqual(row['repeated'], 1)
