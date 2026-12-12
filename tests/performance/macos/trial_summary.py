@@ -3,6 +3,9 @@
 Times are p50/p95/p99/max ms. Only guarded source tags establish unique
 pictures. Burst probes include replaced frames, using the drawable interval
 spanning the probe, and exclude nearby syncs by input sequence only.
+Use --pool for one endurance run, or two matching ABBA and BAAB trial
+directories. It concatenates samples, never timestamps or percentiles.
+The operator must keep the physical receiver, fixture and network fixed.
 """
 from argparse import ArgumentParser
 from collections import defaultdict
@@ -13,7 +16,7 @@ import re
 from capture_matrix import live_summary, parse_producer, parse_tags
 from gop_trial import distribution, drawable_recovery, read_events, read_host, read_phone, windows
 from persistent_trial import validate_order
-from keyframe_stages import timings
+from keyframe_stages import elapsed, timings
 from rate_matrix import checked_rows, fields
 
 FILL = re.compile(r"filler trial frame_id=(\d+) block=(\d+) slot=(\d+) burst=(true|false) added=(\d+)")
@@ -59,6 +62,59 @@ def span_gaps(rows):
         last = index
 
 
+class MotionPool:
+    """Pool trimmed windows. Never measure a gap across a switch or idle block."""
+
+    def __init__(self):
+        self.samples = defaultdict(list)
+        self.seconds = 0
+        self.inputs = self.blocks = self.shown = self.size = self.unconfirmed = 0
+
+    def add(self, rows, pulled, written, seconds):
+        self.blocks += 1
+        self.seconds += seconds
+        self.inputs += len(rows)
+        self.size += sum(r.size for r in rows)
+        values = self.samples
+        for r in rows:
+            encode = pulled[r.capture][1]
+            if encode:
+                values["key_encode" if r.keyframe else "delta_encode"].append(encode / 1000)
+            if r.keyframe:
+                values["key_kB"].append(r.size / 1000)
+            t = r.times
+            if "presented_us" in t:
+                self.shown += 1
+                until_drawable = elapsed(t.get("decode_start_us"), t["presented_us"])
+                if until_drawable is None:
+                    raise ValueError("missing decode start for shown frame")
+                end, cost = written[r.capture]
+                before_send = elapsed(r.capture // 1000, end - cost)
+                # These two intervals cannot overlap. Do not add the QUIC
+                # write time, which can overlap actual network delivery.
+                values["capture_to_drawable_floor"].append(before_send + until_drawable)
+        for first, last, gap in span_gaps(rows):
+            values["drawable"].append(gap)
+            if any(f.keyframe for f in rows[first:last+1]):
+                values["sync_gap"].append(gap)
+        for _, added, recovery in drawable_recovery(rows):
+            if added is not None:
+                values["added_age"].append(added)
+            if recovery is None:
+                self.unconfirmed += 1
+            else:
+                values["recovery"].append(recovery)
+
+    def report(self):
+        return dict(blocks=self.blocks, seconds=round(self.seconds, 3), inputs=self.inputs,
+                    presented=self.shown, drawable_fps=round(self.shown/self.seconds, 2),
+                    mbps=round(self.size * 8 / self.seconds / 1e6, 2),
+                    holds80=sum(g >= 80 for g in self.samples["drawable"]),
+                    sync_holds80=sum(g >= 80 for g in self.samples["sync_gap"]),
+                    unconfirmed_recovery=self.unconfirmed,
+                    **{name: distribution(values) for name, values in self.samples.items()})
+
+
 def block_report(rows, pulled, written, interventions):
     steps = [None] + [timings(a, b, pulled, written) for a, b in zip(rows, rows[1:])]
     gaps = []
@@ -81,8 +137,9 @@ def block_report(rows, pulled, written, interventions):
         arms[interventions[f.capture]].append(steps[i])
 
     def describe(group):
-        metrics = ("capture", "encode", "kB", "write_call", "enqueue", "read",
-                   "read_gap_growth", "decode", "acquire", "gpu", "submit_to_shown", "drawable")
+        metrics = ("source", "capture", "encode", "kB", "before_write_other", "write_call",
+                   "enqueue", "read", "read_gap_growth", "decode", "offered_to_draw",
+                   "acquire", "gpu", "submit_to_shown", "drawable")
         return dict(count=len(group), **{k: distribution([s[k] for s in group if s[k] is not None])
                                         for k in metrics})
 
@@ -133,7 +190,7 @@ def resources(run):
                     distribution=distribution(v)) for k, v in samples.items() if v}
 
 
-def summarize(run, trim=2):
+def summarize(run, trim=2, pools=None):
     blocks = windows(run.with_suffix(".log").read_text(), trim)
     frames = read_phone(run / "phone.csv")
     if any(f.recording == 1 for f in frames):
@@ -170,6 +227,8 @@ def summarize(run, trim=2):
             continue
         rows = checked_rows(frames, pulled, written, start, end)
         report = block_report(rows, pulled, written, interventions)
+        if pools is not None:
+            pools[(name, policy)].add(rows, pulled, written, seconds)
         if policy:
             report["policy"] = policy
         report.update(work=name, seconds=round(seconds, 3), drawable_fps=round(report["presented"]/seconds, 2),
@@ -182,10 +241,47 @@ def summarize(run, trim=2):
     return results
 
 
+def settings(run):
+    topology = (run / "topology.log").read_text()
+    mode = re.search(r"(\d+x\d+ at \d+ Hz, mirror=no)", topology)
+    with (run / "host.log").open() as log:
+        gates = [fields(line) for line in log if "macOS sender settings " in line]
+        log.seek(0)
+        targets = {int(fields(line)["target_bps"]) for line in log if "gop_trial configured " in line}
+    if not mode or len(gates) != 1 or len(targets) != 1:
+        raise ValueError("expected a single extended mode, capture setting and rate target")
+    return mode[1], int(gates[0]["interval_percent"]), int(gates[0]["send_queue_capacity"]), targets.pop()
+
+
+def check_matched(a, b):
+    if (len(a) != 4 or len(b) != 4 or len({r["work"] for r in a+b}) != 1
+            or any(not r.get("policy") for r in a+b)
+            or any(x["policy"] == y["policy"] for x, y in zip(a, b))
+            or len({"tagged" in r for r in a+b}) != 1
+            or max(r["seconds"] for r in a+b) - min(r["seconds"] for r in a+b) > .25):
+        raise ValueError("supply opposite encoder orders with matched workloads, timing and tags")
+
+
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--trim", type=float, default=2)
+    parser.add_argument("--pool", action="store_true", help="pool one run or a matched pair of opposite orders")
     args = parser.parse_args()
+    pools = defaultdict(MotionPool) if args.pool else None
+    if args.pool and len(args.runs) > 1:
+        if len(args.runs) != 2 or settings(args.runs[0]) != settings(args.runs[1]):
+            parser.error("pool two runs only with the same mode, timing, send capacity and rate")
+    summaries = []
     for path in args.runs:
-        print(json.dumps({"run": path.name, "resources": resources(path), "blocks": summarize(path, args.trim)}, allow_nan=False))
+        blocks = summarize(path, args.trim, pools)
+        summaries.append(blocks)
+        if not args.pool:
+            print(json.dumps({"run": path.name, "resources": resources(path), "blocks": blocks}, allow_nan=False))
+    if args.pool:
+        if len(summaries) == 2:
+            check_matched(*summaries)
+        if not pools:
+            parser.error("no motion windows to pool")
+        for (name, policy), pool in pools.items():
+            print(json.dumps(dict(work=name, policy=policy, **pool.report()), allow_nan=False))
