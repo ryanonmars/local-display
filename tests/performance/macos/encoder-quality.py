@@ -25,6 +25,9 @@ PROFILES = {
     "average-higher": (0, 1, 1.5, "stock"),
     "cap100-higher": (100, 1.5, 1.5, "stock"),
     "lowlat": (0, 1, 1, "lowlat"),
+    "lowlat-higher": (0, 1, 1.5, "lowlat"),
+    "speed": (0, 1, 1, "speed"),
+    "double-clock": (0, 1, 2, "double-clock"),
     "vbv100": (100, 1.5, 1, "vbv"),
 }
 

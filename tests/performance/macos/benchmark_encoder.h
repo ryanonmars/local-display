@@ -6,7 +6,7 @@ static NSDictionary *source_attributes(void) {
     };
 }
 
-typedef enum { BenchmarkAverage, BenchmarkLowLatency, BenchmarkVBV } BenchmarkRateControl;
+typedef enum { BenchmarkAverage, BenchmarkLowLatency, BenchmarkVBV, BenchmarkSpeed } BenchmarkRateControl;
 
 static OSStatus make_encoder(int width, int height, int bitrate, int gop,
                              double window_seconds, double peak_multiple, BenchmarkRateControl policy,
@@ -35,6 +35,9 @@ static OSStatus make_encoder(int width, int height, int bitrate, int gop,
     } mutableCopy];
     if (policy != BenchmarkVBV) {
         settings[(__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate] = @(bitrate);
+    }
+    if (policy == BenchmarkSpeed) {
+        settings[(__bridge NSString *)kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality] = @YES;
     }
     status = VTSessionSetProperties(*session, (__bridge CFDictionaryRef)settings);
     if (status == noErr && policy == BenchmarkVBV) {
