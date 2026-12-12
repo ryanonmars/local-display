@@ -78,7 +78,7 @@ static CVPixelBufferRef read_source(FILE *file, int width, int height) {
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 9) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|lowlat|vbv|speed|double-clock INPUT.nv12 OUTPUT.h264\n");
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|lowlat|vbv|speed|double-clock INPUT.nv12 OUTPUT.h264\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
@@ -90,6 +90,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     int timeScale = fastClock ? FPS * 2 : FPS;
     if (!strcmp(argv[6], "lowlat")) policy = BenchmarkLowLatency;
     else if (!strcmp(argv[6], "vbv")) policy = BenchmarkVBV;
+    else if (!strcmp(argv[6], "offline")) policy = BenchmarkOffline;
     else if (!strcmp(argv[6], "speed")) policy = BenchmarkSpeed;
     else if (!fastClock && strcmp(argv[6], "stock")) return 2;
     if ((h != 1080 && h != 1440) || count < 60 || count > 900 || bps < 1000000 ||
