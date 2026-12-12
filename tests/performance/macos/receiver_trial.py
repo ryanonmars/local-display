@@ -74,6 +74,26 @@ def schedule(args):
     return [(args.work, args.seconds)]
 
 
+def receiver_launch(credit, fresh):
+    # Negotiate once, before the peer creates Quinn. Keep the normal
+    # 1 MiB connection budget and the existing pinned media protocol.
+    if credit not in (512, 1024):
+        raise ValueError("unsupported stream credit")
+    settings = '{"LOCAL_DISPLAY_TRIAL_FULL_CREDIT":"' + str(int(credit == 1024)) + '"}'
+    flags = ["--terminate-existing", "--console", "--environment-variables",
+             settings, MOBILE, "--trace-frame-pacing"]
+    if fresh:
+        flags.append("--fresh-drawables")
+    return flags
+
+
+def ready(log, credit):
+    marker = re.search(r"FRAME_PACING_TRACE ready schema=2 capacity=(\d+) credit_kib=(\d+)", log)
+    if marker and tuple(map(int, marker.groups())) != (126000, credit):
+        raise RuntimeError("incorrect trace capacity or receiver stream credit")
+    return bool(marker)
+
+
 def stop(child):
     if child and child.poll() is None:
         child.terminate()
@@ -260,6 +280,8 @@ def main():
     p.add_argument("--work", choices=STYLES + ["quick", "endurance"], default="quick")
     p.add_argument("--movie", type=Path, default=Path("target/dev/perf/motion.mp4"))
     p.add_argument("--fresh-drawables", action="store_true")
+    p.add_argument("--credit-kib", type=int, choices=[512, 1024], default=512,
+                   help="Mobile per-stream receive credit within the stock connection budget")
     p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
     p.add_argument("--interval", choices=["90", "100"], help="Capture gate as a percentage of one refresh")
@@ -295,13 +317,11 @@ def main():
     output.mkdir()
     console = output / "mobile.log"
     launch = ["process", "launch"]
-    flags = ["--terminate-existing", "--console", MOBILE, "--trace-frame-pacing"]
-    if args.fresh_drawables:
-        flags.append("--fresh-drawables")
+    flags = receiver_launch(args.credit_kib, args.fresh_drawables)
     with console.open("x") as log:
         receiver = device_cmd(args, launch, flags, log=log)
         try:
-            wait_for(lambda: "FRAME_PACING_TRACE ready schema=2" in read(console),
+            wait_for(lambda: ready(read(console), args.credit_kib),
                      20, "missing receiver instrumentation")
             for cycle in range(args.cycles):
                 for height in args.height:

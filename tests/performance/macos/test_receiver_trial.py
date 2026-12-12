@@ -10,6 +10,19 @@ from trial_summary import MotionPool, check_matched, probes, resources, settings
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_receiver_stream_credit_checked_before_offer(self):
+        for kib in [512, 1024]:
+            args = runner.receiver_launch(kib, False)
+            self.assertIn('{"LOCAL_DISPLAY_TRIAL_FULL_CREDIT":"%d"}' % int(kib == 1024), args)
+            self.assertNotIn("--fresh-drawables", args)
+            line = f"FRAME_PACING_TRACE ready schema=2 capacity=126000 credit_kib={kib}"
+            self.assertTrue(runner.ready(line, kib))
+            self.assertFalse(runner.ready("launched", kib))
+            with self.assertRaises(RuntimeError):
+                runner.ready(line, 1536-kib)
+        with self.assertRaises(ValueError):
+            runner.receiver_launch(2048, True)
+
     def test_pool_resets_timestamps_and_counts_unshown_sync_once(self):
         pool = MotionPool()
         for offsets in ([0, 16, 90], [0, 17, 34, 51]):
