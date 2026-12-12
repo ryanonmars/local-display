@@ -22,6 +22,7 @@
 //! Receipts and ReadGate return one sequence number per complete frame on
 //! a test-only reverse QUIC stream. Gated arms budget unread frames.
 
+mod delivery;
 mod feedback;
 mod periodic;
 
