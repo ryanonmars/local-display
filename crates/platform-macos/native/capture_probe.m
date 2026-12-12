@@ -1,13 +1,21 @@
-// --bench-capture samples WindowServer's output without starting a codec or network session.
+// --bench-capture never opens a socket. Only explicit debug encode arms start VT.
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import "capture_settings.h"
+#import "capture_tag.h"
+#import <IOSurface/IOSurface.h>
+
+#ifdef LD_ENCODER_TRIAL
+int ld_bench_encoder(uint32_t, uint32_t, uint32_t, uint32_t, NSString *);
+#endif
 
 typedef struct {
     double arrival;
     double pts;
     double display;
     size_t idleBefore;
+    double ready, finish;
+    uint32_t surface, tag;
 } CaptureTime;
 
 static double host_seconds(void) { return CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())); }
@@ -18,7 +26,8 @@ API_AVAILABLE(macos(12.3))
     // Accessed only on the sample queue (including reset and summarization).
     CaptureTime *samples;
     size_t count, capacity, idle, other, omitted;
-    BOOL collecting;
+    BOOL collecting, trace, readTag, retainOne;
+    CVPixelBufferRef previous;
 }
 @property(atomic, strong) NSError *error;
 @end
@@ -52,13 +61,28 @@ API_AVAILABLE(macos(12.3))
     }
     NSNumber *display = metadata[SCStreamFrameInfoDisplayTime];
     samples[count++] = (CaptureTime){
-        arrival, CMTimeGetSeconds(pts),
-        display ? CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(display.unsignedLongLongValue)) : NAN, idle};
+        .arrival = arrival, .pts = CMTimeGetSeconds(pts),
+        .display = display ? CMTimeGetSeconds(CMClockMakeHostTimeFromSystemUnits(display.unsignedLongLongValue)) : NAN,
+        .idleBefore = idle};
+    if (trace) {
+        CaptureTime *entry = &samples[count - 1];
+        entry->ready = host_seconds();
+        CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+        IOSurfaceRef surface = CVPixelBufferGetIOSurface(pixels);
+        entry->surface = surface ? IOSurfaceGetID(surface) : 0;
+        if (readTag) entry->tag = ld_read_tag(pixels);
+        if (retainOne) {
+            CVPixelBufferRelease(previous);
+            previous = CVPixelBufferRetain(pixels);
+        }
+        entry->finish = host_seconds();
+    }
 }
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     self.error = error;
 }
 - (void)dealloc {
+    CVPixelBufferRelease(previous);
     free(samples);
 }
 @end
@@ -104,6 +128,14 @@ static BOOL measure_phase(LDCaptureProbe *sink, dispatch_queue_t queue, const ch
         end = host_seconds();
         sink->collecting = NO;
     });
+    if (sink->trace) {
+        printf("span %s %.9f %.9f %.9f\n", phase, start, end, NSDate.date.timeIntervalSince1970 - host_seconds());
+        for (size_t i = 0; i < sink->count; ++i) {
+            CaptureTime s = sink->samples[i];
+            printf("sample %.9f %.9f %.9f %.9f %.9f %u %u %zu\n",
+                   s.arrival, s.pts, s.display, s.ready, s.finish, s.surface, s.tag, s.idleBefore);
+        }
+    }
     size_t n = sink->count, k = 0, overTwo = 0, overThree = 0;
     printf("phase=%s seconds=%.3f complete=%zu idle=%zu other=%zu omitted=%zu complete_fps=%.2f", phase,
            end - start, n, sink->idle, sink->other, sink->omitted, n / (end - start));
@@ -157,6 +189,92 @@ static BOOL measure_phase(LDCaptureProbe *sink, dispatch_queue_t queue, const ch
     fflush(stdout);
     free(values);
     return sink.error == nil && sink->omitted == 0;
+}
+
+API_AVAILABLE(macos(12.3))
+static int run_stream(SCDisplay *target, uint32_t width, uint32_t height, uint32_t seconds,
+                      NSString *variant, BOOL matrix, CALayer *tile, NSRect area, CGFloat side) {
+    LDCaptureProbe *sink = [LDCaptureProbe new];
+    sink->capacity = (seconds + 2) * 240;
+    sink->samples = calloc(sink->capacity, sizeof(CaptureTime));
+    if (!sink->samples) {
+        return 4;
+    }
+    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+    BOOL shortInterval = matrix && ([variant isEqualToString:@"short"] ||
+                                    [variant isEqualToString:@"short-depth2"]);
+    SCStreamConfiguration *settings = ld_stream_settings(width, height, 60, shortInterval);
+    if (matrix) settings.showsCursor = NO;
+    sink->trace = matrix;
+    sink->readTag = matrix && ld_read_tags_enabled();
+    dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
+    if ([variant isEqualToString:@"unthrottled"]) {
+        settings.minimumFrameInterval = kCMTimeZero;
+    } else if ([variant isEqualToString:@"interactive"]) {
+        attr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    } else if (matrix && ([variant isEqualToString:@"depth2"] || [variant isEqualToString:@"short-depth2"])) {
+        settings.queueDepth = 2;
+    } else if (matrix && [variant isEqualToString:@"bgra"]) {
+        settings.pixelFormat = kCVPixelFormatType_32BGRA;
+    } else if (matrix && [variant isEqualToString:@"retain"]) {
+        sink->retainOne = YES;
+    } else if ([variant isEqualToString:@"depth5"]) {
+        settings.queueDepth = 5;
+    } else if (!shortInterval && ![variant isEqualToString:@"baseline"]) {
+        fprintf(stderr, "Unknown capture benchmark configuration.\n");
+        return 5;
+    }
+    printf("capture_variant=%s depth=%ld\n", variant.UTF8String, (long)settings.queueDepth);
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:sink];
+    dispatch_queue_t queue = dispatch_queue_create("local-display.capture-probe", attr);
+    NSError *error = nil;
+    if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
+        fprintf(stderr, "SCStream output: %s\n", error.localizedDescription.UTF8String);
+        return 5;
+    }
+
+    dispatch_semaphore_t started = dispatch_semaphore_create(0);
+    [stream startCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) {
+            sink.error = error;
+        }
+        dispatch_semaphore_signal(started);
+    }];
+    BOOL running =
+        !dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && !sink.error;
+    BOOL success = NO;
+    if (running && matrix) {
+        pump(1);
+        success = measure_phase(sink, queue, variant.UTF8String, seconds) && sink->count >= 2;
+    } else if (running) {
+        pump(1);
+        success = measure_phase(sink, queue, "static", 5);
+        if (success) {
+            CABasicAnimation *motion = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+            motion.fromValue = @0;
+            motion.toValue = @(area.size.width - side);
+            motion.duration = 1.5;
+            motion.autoreverses = YES;
+            motion.repeatCount = HUGE_VALF;
+            motion.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
+            [tile addAnimation:motion forKey:@"benchmark-motion"];
+            [CATransaction flush];
+            pump(1);
+            success = measure_phase(sink, queue, "continuous_motion", seconds) && sink->count >= 2;
+        }
+    }
+    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
+    [stream stopCaptureWithCompletionHandler:^(NSError *error) {
+        if (error) {
+            sink.error = error;
+        }
+        dispatch_semaphore_signal(stopped);
+    }];
+    BOOL didStop = !dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    if (sink.error) {
+        fprintf(stderr, "SCStream: %s\n", sink.error.localizedDescription.UTF8String);
+    }
+    return success && didStop && !sink.error ? 0 : 6;
 }
 
 API_AVAILABLE(macos(12.3))
@@ -215,79 +333,45 @@ static int run_capture_probe(uint32_t displayID, uint32_t width, uint32_t height
         return 3;
     }
 
-    LDCaptureProbe *sink = [LDCaptureProbe new];
-    sink->capacity = (seconds + 2) * 240;
-    sink->samples = calloc(sink->capacity, sizeof(CaptureTime));
-    if (!sink->samples) {
-        [window close];
-        return 4;
-    }
-    SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
-    SCStreamConfiguration *settings = ld_stream_settings(width, height, 60, false);
-    NSString *variant = NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_CAPTURE_PROBE"] ?: @"baseline";
-    dispatch_queue_attr_t attr = DISPATCH_QUEUE_SERIAL;
-    if ([variant isEqualToString:@"unthrottled"]) {
-        settings.minimumFrameInterval = kCMTimeZero;
-    } else if ([variant isEqualToString:@"interactive"]) {
-        attr = dispatch_queue_attr_make_with_qos_class(attr, QOS_CLASS_USER_INTERACTIVE, 0);
-    } else if ([variant isEqualToString:@"depth5"]) {
-        settings.queueDepth = 5;
-    } else if (![variant isEqualToString:@"baseline"]) {
-        fprintf(stderr, "Unknown capture benchmark configuration.\n");
-        [window close];
-        return 5;
-    }
-    printf("capture_variant=%s depth=%ld\n", variant.UTF8String, (long)settings.queueDepth);
-    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:sink];
-    dispatch_queue_t queue = dispatch_queue_create("local-display.capture-probe", attr);
-    NSError *error = nil;
-    if (![stream addStreamOutput:sink type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:&error]) {
-        fprintf(stderr, "SCStream output: %s\n", error.localizedDescription.UTF8String);
-        [window close];
-        return 5;
-    }
-
-    dispatch_semaphore_t started = dispatch_semaphore_create(0);
-    [stream startCaptureWithCompletionHandler:^(NSError *error) {
-        if (error) {
-            sink.error = error;
-        }
-        dispatch_semaphore_signal(started);
-    }];
-    BOOL running =
-        !dispatch_semaphore_wait(started, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) && !sink.error;
-    BOOL success = NO;
-    if (running) {
-        pump(1);
-        success = measure_phase(sink, queue, "static", 5);
-        if (success) {
-            CABasicAnimation *motion = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
-            motion.fromValue = @0;
-            motion.toValue = @(area.size.width - side);
-            motion.duration = 1.5;
-            motion.autoreverses = YES;
-            motion.repeatCount = HUGE_VALF;
-            motion.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionLinear];
-            [tile addAnimation:motion forKey:@"benchmark-motion"];
-            [CATransaction flush];
-            pump(1);
-            success = measure_phase(sink, queue, "continuous_motion", seconds) && sink->count >= 2;
+    NSString *matrix = NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_CAPTURE_MATRIX"];
+    NSArray<NSString *> *variants = matrix ? [matrix componentsSeparatedByString:@","]
+        : @[NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_CAPTURE_PROBE"] ?: @"baseline"];
+    int status = 5;
+    // External source drives the matrix, including a no-capture control.
+    if (matrix) pump(2);
+    if (variants.count <= 10 && (!matrix || seconds * variants.count <= 180)) {
+        for (NSString *variant in variants) {
+            @autoreleasepool {
+                if (matrix && [variant isEqualToString:@"source"]) {
+                    double start = host_seconds();
+                    pump(seconds);
+                    printf("span source %.9f %.9f %.9f\n", start, host_seconds(),
+                           NSDate.date.timeIntervalSince1970 - host_seconds());
+                    fflush(stdout);
+                    status = 0;
+#ifdef LD_ENCODER_TRIAL
+                } else if (matrix && [@[@"encode", @"encode-short", @"encode-short-depth5"] containsObject:variant]) {
+                    dispatch_group_t workers = dispatch_group_create();
+                    __block int result = 6;
+                    dispatch_group_async(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                        @autoreleasepool {
+                            result = ld_bench_encoder(displayID, width, height, seconds, variant);
+                        }
+                    });
+                    while (dispatch_group_wait(workers, DISPATCH_TIME_NOW)) pump(0.02);
+                    status = result;
+#endif
+                } else {
+                    status = run_stream(target, width, height, seconds, variant, matrix != nil, tile, area, side);
+                }
+                if (status) break;
+            }
         }
     }
-    dispatch_semaphore_t stopped = dispatch_semaphore_create(0);
-    [stream stopCaptureWithCompletionHandler:^(NSError *error) {
-        if (error) {
-            sink.error = error;
-        }
-        dispatch_semaphore_signal(stopped);
-    }];
-    BOOL didStop = !dispatch_semaphore_wait(stopped, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    fflush(stdout);
     [tile removeAllAnimations];
     [window close];
-    if (sink.error) {
-        fprintf(stderr, "SCStream: %s\n", sink.error.localizedDescription.UTF8String);
-    }
-    return success && didStop && !sink.error ? 0 : 6;
+    return status;
 }
 
 int ld_capture_probe(uint32_t displayID, uint32_t width, uint32_t height, uint32_t seconds) {
