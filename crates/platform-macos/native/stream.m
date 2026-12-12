@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <mach/mach.h>
 #include <sys/resource.h>
+#include <sys/sysctl.h>
 
 enum {
     MaxAccessUnit = 8 * 1024 * 1024,
@@ -27,7 +28,34 @@ typedef struct {
     bool exclude_own_application;
     bool shorter_capture_interval;
     bool separate_cursor;
+    bool extended_display;
 } LDCaptureConfig;
+
+// On this measured host the AVE encoder slows after ~3 * ExpectedFrameRate
+// inputs even at a constant 60 Hz. Let VT finish at full speed. Admission,
+// timestamps, rate control, recovery and display cadence are still real-time.
+// RealTime=false can buffer on other encoders. Keep the old policy there.
+static bool measured_full_speed_mode(LDCaptureConfig config, const char *chip, NSInteger osMajor) {
+    return config.extended_display && config.fps == 60 &&
+           ((config.width == 2732 && config.height == 2048) ||
+            (config.width == 2560 && config.height == 1440)) &&
+           osMajor == 27 && !strcmp(chip, "Apple M3 Pro");
+}
+
+static bool prefer_full_speed(LDCaptureConfig config) {
+    char chip[128] = {0};
+    size_t size = sizeof(chip) - 1;
+    return sysctlbyname("machdep.cpu.brand_string", chip, &size, NULL, 0) == 0 &&
+           measured_full_speed_mode(config, chip, NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+}
+
+static bool encoder_property_matches(VTCompressionSessionRef session, CFStringRef key, CFTypeRef expected) {
+    CFTypeRef actual = NULL;
+    OSStatus status = VTSessionCopyProperty(session, key, NULL, &actual);
+    bool matched = status == noErr && actual && CFGetTypeID(actual) == CFGetTypeID(expected) && CFEqual(actual, expected);
+    if (actual) CFRelease(actual);
+    return matched;
+}
 
 typedef struct {
     uint64_t captured;
@@ -284,7 +312,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     return self;
 }
 
-- (bool)configureEncoder:(LDCaptureConfig)config {
+- (bool)configureEncoder:(LDCaptureConfig)config realTime:(bool)realTime {
 #ifdef LD_ENCODER_TRIAL
     if (_trial.fixedGOPSeconds < 0) {
         fprintf(stderr, "Invalid encoder trial. Use a 1s or 2s session GOP with an optional capped rate.\n");
@@ -318,12 +346,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         return false;
     }
 
-    NSNumber *realTime = @YES;
-#ifdef LD_ENCODER_TRIAL
-    if (_trial.offline) realTime = @NO;
-#endif
     NSDictionary *properties = @{
-        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: realTime,
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: (realTime ? @YES : @NO),
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(config.fps),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(averageBitrate),
@@ -337,12 +361,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     if (VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) != noErr) return false;
 #ifdef LD_ENCODER_TRIAL
     if (_trial.compareOffline) {
-        CFTypeRef value = NULL;
-        OSStatus status = VTSessionCopyProperty(_encoder, kVTCompressionPropertyKey_RealTime, NULL, &value);
-        bool matched = status == noErr && value && CFEqual(value, (__bridge CFBooleanRef)realTime);
-        if (value) CFRelease(value);
-        if (!matched) return false;
-        fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime.boolValue);
+        if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
+                                      realTime ? kCFBooleanTrue : kCFBooleanFalse)) return false;
+        fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime);
     }
     if (_trial.fixedGOPSeconds) fprintf(stderr, "gop_trial configured target_bps=%u window_ms=%u peak_percent=%u\n",
                                          averageBitrate, _trial.capAtCreation ? _trial.windowMs : 0,
@@ -369,6 +390,35 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     }
 #endif
     return hardware_active(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder);
+}
+
+- (bool)configureEncoder:(LDCaptureConfig)config {
+#ifdef LD_ENCODER_TRIAL
+    // Keep reference arms reproducible. Explicit experiments must fail if
+    // their requested hint is unavailable, never silently change arms.
+    if (_trial.fixedGOPSeconds || _trial.startFile) {
+        return [self configureEncoder:config realTime:!_trial.offline];
+    }
+#endif
+    if (prefer_full_speed(config)) {
+        if ([self configureEncoder:config realTime:false] &&
+            encoder_property_matches(_encoder, kVTCompressionPropertyKey_EncoderID,
+                                     CFSTR("com.apple.videotoolbox.videoencoder.ave.avc")) &&
+            encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)) {
+#ifdef LD_ENCODER_TRIAL
+            fprintf(stderr, "vt_schedule realtime=0 verified=1 automatic=1\n");
+#endif
+            return true;
+        }
+        // No sample has been submitted. Fall back with a fresh session so
+        // an unsupported hint cannot carry over to the working encoder.
+        if (_encoder) {
+            VTCompressionSessionInvalidate(_encoder);
+            CFRelease(_encoder);
+            _encoder = NULL;
+        }
+    }
+    return [self configureEncoder:config realTime:true];
 }
 
 - (int)start:(LDCaptureConfig)config {

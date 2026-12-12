@@ -94,11 +94,11 @@ static void decode_frame(void *decoder, LDNativeFrame frame, int index) {
     CFRelease(frame.data);
 }
 
-int main(void) {
+static void exercise(bool realtime) {
     @autoreleasepool {
         AdmissionTestCapture *capture = [AdmissionTestCapture new];
         LDCaptureConfig config = {.width = 640, .height = 360, .fps = 60, .bitrate = 6000000};
-        assert([capture configureEncoder:config]);
+        assert([capture configureEncoder:config realTime:realtime]);
         void *decoder = ld_decoder_create();
         LDNativeFrame frame;
         bool sync[3];
@@ -194,4 +194,26 @@ int main(void) {
         ld_decoder_free(decoder);
         puts("PASS: bounded admission, latest image after congestion, decodable deltas, coalesced static recovery");
     }
+}
+
+
+int main(void) {
+    LDCaptureConfig config = {.width = 2732, .height = 2048, .fps = 60, .extended_display = true};
+    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(!measured_full_speed_mode(config, "Apple M1", 27));
+    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 26));
+    config.extended_display = false;
+    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    config.extended_display = true;
+    config.width = 2560;
+    config.height = 1440;
+    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    config.fps = 30;
+    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    config.fps = 60;
+    config.width = 1920;
+    config.height = 1080;
+    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    exercise(true);
+    exercise(false);
 }
