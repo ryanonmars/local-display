@@ -280,7 +280,10 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
             })
             .await
         })
-        .map_err(|_| "trusted trial receiver not discovered")??
+        .map_err(|_| {
+            let reason = display_platform_macos::permissions::presence_diagnostic();
+            format!("trusted trial receiver not discovered. {reason}")
+        })??
     } else {
         vec![parse_address(route)?]
     };

@@ -1,4 +1,35 @@
 #import <AppKit/AppKit.h>
+#include <dns_sd.h>
+#include <poll.h>
+
+// A raw multicast timeout is inconclusive. Ask the system browser in this
+// process, once, so a policy rejection isn't blamed on a trusted receiver.
+// No service data is retained, looked up, or returned as a route.
+static void presence_result(DNSServiceRef service, DNSServiceFlags flags, uint32_t interface,
+                            DNSServiceErrorType error, const char *name, const char *type,
+                            const char *domain, void *context) {
+    (void)service; (void)flags; (void)interface;
+    (void)name; (void)type; (void)domain;
+    *(DNSServiceErrorType *)context = error;
+}
+
+int32_t ld_presence_diagnostic(void) {
+    DNSServiceErrorType result = kDNSServiceErr_Timeout;
+    DNSServiceRef browser = NULL;
+    DNSServiceErrorType status = DNSServiceBrowse(&browser, 0, kDNSServiceInterfaceIndexAny,
+                                                 "_ldpresence._udp", "local.",
+                                                 presence_result, &result);
+    if (status == kDNSServiceErr_NoError) {
+        struct pollfd descriptor = { .fd = DNSServiceRefSockFD(browser), .events = POLLIN };
+        if (descriptor.fd >= 0 && poll(&descriptor, 1, 1000) > 0 && (descriptor.revents & POLLIN)) {
+            status = DNSServiceProcessResult(browser);
+        }
+        DNSServiceRefDeallocate(browser);
+        if (status == kDNSServiceErr_NoError) status = result;
+    }
+    if (status == kDNSServiceErr_PolicyDenied) return -1;
+    return status == kDNSServiceErr_NoError ? 1 : 0;
+}
 
 static CFStringRef const onboarding_key = CFSTR("HostScreenRecordingOnboarding");
 
