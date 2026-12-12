@@ -193,18 +193,26 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
               let drawing = display.take(surface, repaint: repaint)
         else { return }
 
+        let id = drawing.picture.id
+        let trace = drawing.isNew ? drawing.picture.frameTrace : nil
+        let drawStart = trace == nil ? 0 : CACurrentMediaTime()
         let buffer = drawing.picture.buffer
-        guard let luma = plane(.r8Unorm, in: buffer, plane: 0),
-              let chroma = plane(.rg8Unorm, in: buffer, plane: 1),
+        let luma = plane(.r8Unorm, in: buffer, plane: 0)
+        let chroma = plane(.rg8Unorm, in: buffer, plane: 1)
+        // MTKView may acquire its drawable while building the pass descriptor.
+        let acquireStart = trace == nil ? 0 : CACurrentMediaTime()
+        let pass = view.currentRenderPassDescriptor
+        let drawable = view.currentDrawable
+        let acquired = trace == nil ? 0 : CACurrentMediaTime()
+        guard let luma, let chroma, let pass, let drawable,
               let lumaTexture = CVMetalTextureGetTexture(luma),
               let chromaTexture = CVMetalTextureGetTexture(chroma),
-              let pass = view.currentRenderPassDescriptor,
-              let drawable = view.currentDrawable,
               let command = commands.makeCommandBuffer(),
               let encoder = command.makeRenderCommandEncoder(descriptor: pass)
         else {
             // No drawable can be acquired while the system is hiding the view.
             // Drop this presentation, and let the next decoded picture wake it.
+            trace?.renderFailed(id, at: CACurrentMediaTime())
             display.complete(drawing, dropped: true)
             return
         }
@@ -225,19 +233,20 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
 
         let textures = Textures(picture: drawing.picture, luma: luma, chroma: chroma)
         command.addCompletedHandler { [display] command in
+            let failed = command.status != .completed
+            trace?.completed(id, at: CACurrentMediaTime(), gpuStart: command.gpuStartTime,
+                             gpuEnd: command.gpuEndTime, failed: failed)
             withExtendedLifetime(textures) {
-                display.complete(drawing, dropped: command.status != .completed)
+                display.complete(drawing, dropped: failed)
             }
         }
         #if LOCAL_DISPLAY_RECEIVER_BENCH
         if drawing.isNew { ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable) }
         #endif
         #if !targetEnvironment(simulator)
-        if drawing.isNew, let frameTrace = drawing.picture.frameTrace {
-            let id = drawing.picture.id
-            frameTrace.submitting(id, at: CACurrentMediaTime(), captureState: view.traitCollection.sceneCaptureState.rawValue)
+        if let trace {
             drawable.addPresentedHandler { shown in
-                frameTrace.presented(id, at: shown.presentedTime)
+                trace.presented(id, at: shown.presentedTime)
             }
         }
         if let offeredAt = drawing.sampledOfferTime {
@@ -252,6 +261,8 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         #endif
         command.present(drawable)
         display.submit(drawing)
+        trace?.submitting(id, at: CACurrentMediaTime(), captureState: view.traitCollection.sceneCaptureState.rawValue,
+                          drawStart: drawStart, acquireStart: acquireStart, acquired: acquired)
         command.commit()
     }
 

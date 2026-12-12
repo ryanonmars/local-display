@@ -67,6 +67,9 @@ final class MobileVideoPipeline: @unchecked Sendable {
                 return false
             }
             frameTrace = FramePacingTrace.enabled ? FramePacingTrace() : nil
+            if frameTrace != nil {
+                print("FRAME_PACING_TRACE start thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+            }
             decoder = MobileH264Decoder(width: width, height: height)
             display.start()
             #if os(iOS)
@@ -116,7 +119,10 @@ final class MobileVideoPipeline: @unchecked Sendable {
 
     func finish() {
         decoderLock.withLock {
-            frameTrace?.save()
+            if let frameTrace {
+                print("FRAME_PACING_TRACE end thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
+                frameTrace.save()
+            }
             frameTrace = nil
             decoder = nil
             display.finish()
@@ -316,6 +322,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
     private var sampledOfferTime: Double?
     private var latest: Picture?
     private var pending = false
+    private var pendingRepaint = false
     private var generation: UInt64 = 0
     private var active = false
     private var inFlight = false
@@ -330,6 +337,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
             sampledPresentation = MobileLatencySamples()
             latest = nil
             pending = false
+            pendingRepaint = false
             active = true
         }
     }
@@ -339,6 +347,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
             active = false
             latest = nil
             pending = false
+            pendingRepaint = false
         }
     }
 
@@ -346,6 +355,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
         let notify = lock.withLock {
             surface = token
             scheduled = false
+            pendingRepaint = false
             self.wake = wake
             return schedule()
         }
@@ -358,6 +368,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
             surface = nil
             wake = nil
             scheduled = false
+            pendingRepaint = false
         }
     }
 
@@ -370,7 +381,14 @@ final class MobileVideoDisplay: @unchecked Sendable {
             if pending {
                 counters.dropped += 1
             }
-            sampledOfferTime = counters.decoded.isMultiple(of: 16) ? CACurrentMediaTime() : nil
+            let sample = counters.decoded.isMultiple(of: 16)
+            if let trace = picture.frameTrace {
+                let offered = CACurrentMediaTime()
+                trace.offered(picture.id, at: offered, replacing: pending ? latest?.id : nil)
+                sampledOfferTime = sample ? offered : nil
+            } else {
+                sampledOfferTime = sample ? CACurrentMediaTime() : nil
+            }
             latest = picture
             pending = true
             return schedule()
@@ -403,10 +421,16 @@ final class MobileVideoDisplay: @unchecked Sendable {
         lock.withLock {
             guard surface == token else { return nil }
             scheduled = false
-            guard active, !inFlight, let picture = latest, pending || repaint else { return nil }
+            guard active, let picture = latest else { return nil }
+            // A resize may be the last wakeup on a static desktop. Carry one
+            // repaint through an in-flight draw, then consume it even if that
+            // repaint cannot acquire a drawable. Never spin while hidden.
+            if repaint { pendingRepaint = true }
+            guard !inFlight, pending || pendingRepaint else { return nil }
             let drawing = Drawing(picture: picture, isNew: pending, generation: generation,
                                   sampledOfferTime: pending ? sampledOfferTime : nil)
             pending = false
+            pendingRepaint = false
             inFlight = true
             return drawing
         }
@@ -432,7 +456,7 @@ final class MobileVideoDisplay: @unchecked Sendable {
     }
 
     private func schedule() -> (@Sendable () -> Void)? {
-        guard active, pending, !inFlight, !scheduled, let wake else { return nil }
+        guard active, pending || pendingRepaint, !inFlight, !scheduled, let wake else { return nil }
         scheduled = true
         return wake
     }
