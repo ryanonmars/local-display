@@ -1,7 +1,7 @@
 import unittest
 
 from capture_matrix import (live_summary, parse_capture, parse_producer, parse_submissions,
-                            parse_tags, summarize)
+                            parse_tags, summarize, source_phase)
 from gop_trial import Frame
 from trial_summary import MotionPool
 
@@ -15,6 +15,19 @@ def source():
 
 
 class CaptureAnalysis(unittest.TestCase):
+    def test_phase_counts_runs_in_display_order_not_repeated_callbacks(self):
+        events = source()
+        for n in range(1, 8):
+            events["submit"][n][3:] = [n, n+.016]
+            events["shown"][n][1] = n + (.034 if n in (2, 3, 6) else .017)
+        rows = [(1,1.020), (2,2.037), (2,2.038), (3,3.037), (4,4.020), (6,6.037)]
+        result = source_phase(events,rows)
+        self.assertEqual([result[k] for k in ("matched","late","runs","longest","first_late","both_late","gpu_late")],
+                         [5,3,2,2,2,3,0])
+        self.assertEqual(result["late_residual_p50_ms"],3)
+        with self.assertRaisesRegex(ValueError,"order"):
+            source_phase(events, reversed(rows))
+
     def test_tagged_pool_resets_tag_identity_and_checks_coverage(self):
         pool = MotionPool()
         for clock in (3_000_000_000, 8_000_000_000):
@@ -73,6 +86,13 @@ class CaptureAnalysis(unittest.TestCase):
         self.assertEqual(row['target_samples'], 0)
         self.assertIsNone(row['gpu_late'])
         self.assertEqual(row['tick_to_present_floor_p50_ms'], 21)
+        self.assertNotIn('tick_to_present_ceiling_p50_ms', row)
+        ack = {fid: fid + 13_000_000 for fid in ids}
+        paired = live_summary(source(), tags, frames, pulled, written, 10**9, 3 * 10**9, receipts=ack)
+        self.assertEqual(paired['tick_to_present_ceiling_p50_ms'], 28)
+        ack.pop(ids[0])
+        with self.assertRaisesRegex(ValueError, 'receipt'):
+            live_summary(source(), tags, frames, pulled, written, 10**9, 3 * 10**9, receipts=ack)
         self.assertEqual(row['unique_presented_fps'], 1)
         self.assertEqual(row['repeated'], 1)
         self.assertEqual(row['unique_present_gap_p50_ms'], 40)
