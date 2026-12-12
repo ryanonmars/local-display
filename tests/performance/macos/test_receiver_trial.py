@@ -171,6 +171,7 @@ class ReceiverTrials(unittest.TestCase):
         # Even a replaced frame was available to decode. Counting to the
         # next visible input would incorrectly attribute 71 ms to starvation.
         self.assertEqual(a["next_decode_start_ms"], 6)
+        self.assertEqual(a["first_decoded_ms"], 9)
         self.assertEqual((b["drawable_ms"], b["sync"], b["between_complete"]), (17, [5], 0))
         self.assertNotIn("pull_trace", b["peak_and_input"])
         with self.assertRaisesRegex(ValueError, "coverage"):
@@ -181,8 +182,20 @@ class ReceiverTrials(unittest.TestCase):
         rows, pulled, written = fixture([0, 6, 100], [1])
         events = block_report(rows, pulled, written, {}, {})["events"]
         self.assertEqual([e["next_decode_start_ms"] for e in events], [-4, 84])
+        self.assertEqual([e["first_decoded_ms"] for e in events], [-1, 87])
         del rows[-1].times["decode_start_us"]
         self.assertIsNone(block_report(rows, pulled, written, {}, {})["events"][-1]["next_decode_start_ms"])
+
+    def test_first_decoded_uses_only_recorded_output_inside_this_gap(self):
+        rows, pulled, written = fixture([0, 16, 100, 116])
+        rows[1].times.pop("presented_us")
+        rows[1].times.pop("decoded_us")
+        rows[1].times["skipped"] = 1
+        def first_ready():
+            return block_report(rows, pulled, written, {}, {})["events"][0]["first_decoded_ms"]
+        self.assertEqual(first_ready(), 93)
+        del rows[2].times["decoded_us"]
+        self.assertIsNone(first_ready())
 
     def test_trace_writer_requires_drain_no_loss_and_matching_intervention(self):
         log = "trial_trace writer=worker\ntrial_trace complete lost=0\n"
