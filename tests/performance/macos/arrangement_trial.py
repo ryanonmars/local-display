@@ -12,7 +12,7 @@ import re
 import subprocess as sp
 import time
 
-from receiver_trial import MODES, online, read, stop, wait_for
+from receiver_trial import MODES, online, read, stop, verify_seam, wait_for
 
 
 def cycle(args, name, prior):
@@ -38,6 +38,7 @@ def cycle(args, name, prior):
         raise RuntimeError("not a new lease")
     started = time.monotonic()
     events = []
+    crossings = []
     with (args.output / f"{name}-source.log").open("x") as source:
         producer = sp.Popen([args.tools / "desktop-workload", display, "38",
                              "target/dev/perf/motion.mp4", "scroll"], stdout=source, stderr=source)
@@ -54,6 +55,8 @@ def cycle(args, name, prior):
                     if (f"({x}, {y}), {width}x{height} at 60 Hz, mirror=no" not in snapshot
                             or f"Desktop bounds {width//scale}x{height//scale} pt" not in snapshot):
                         raise RuntimeError("independent observer disagrees with the host")
+                    # Test both sides of the actual cursor seam without moving the pointer.
+                    crossings.append(verify_seam(int(display), (int(x), int(y)), height))
                     events.append((event, x, y))
                 if producer.poll() is not None:
                     raise RuntimeError("workload stopped early")
@@ -70,7 +73,9 @@ def cycle(args, name, prior):
             raise RuntimeError("missing placement observations")
     elif events != [("restored", *prior)] or not observed("placement trial restored .*changed=true"):
         raise RuntimeError("second host did not restore the saved origin")
-    print(name, events, "scene advanced, lease released", flush=True)
+    if crossings != (["right"] if prior else ["left", "above", "right", "below", "right"]):
+        raise RuntimeError(f"unexpected display crossing order: {crossings}")
+    print(name, events, crossings, "scene advanced, lease released", flush=True)
     return events[-1][1:]
 
 
@@ -79,7 +84,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--app", type=Path, default=Path("target/dev/Local Display.app"))
     parser.add_argument("--tools", type=Path, required=True)
-    parser.add_argument("--height", type=int, choices=[720, 1080, 1440, 2048], default=1440)
+    parser.add_argument("--height", type=int, choices=MODES, default=1440)
     args = parser.parse_args()
     os.umask(0o077)
     root = Path("target/dev/perf").resolve()
