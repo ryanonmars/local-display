@@ -68,11 +68,13 @@ pub(crate) fn probe_placement(
     let mut canvas = crate::desktop::arrangement::Arrangement::default();
     // Start during the workload, after its first receiver report.
     thread::sleep(Duration::from_secs(13));
-    for (x, y) in [
-        (-before[1].width, -119.),
-        (170., -before[1].height),
-        (before[0].width, 105.),
-        (-150., before[0].height),
+    // Drop just outside the target. Verify that the actual canvas snapped
+    // the gap closed, preserving the partial offset along the other axis.
+    for (x, y, dx, dy) in [
+        (-before[1].width, -119., -24., 0.),
+        (170., -before[1].height, 0., -24.),
+        (before[0].width, 105., 24., 0.),
+        (-150., before[0].height, 0., 24.),
     ] {
         if status.has_changed().is_err()
             || !matches!(*status.borrow(), HostProgress::Active{display_id,..} if display_id==id)
@@ -88,7 +90,9 @@ pub(crate) fn probe_placement(
             ),
             false,
         );
-        let origin = canvas.probe_drag(id, x, y).ok_or("drag refused")?;
+        let origin = canvas
+            .probe_drag(id, x + dx, y + dy)
+            .ok_or("drag refused")?;
         report = observer.poll(
             Some(id),
             Some(Proposal {

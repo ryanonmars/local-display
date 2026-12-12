@@ -195,6 +195,21 @@ impl NearbyBrowser {
         Self::new(ServiceDaemon::new()?, PRESENCE_SERVICE_TYPE)
     }
 
+    /// Isolate a diagnostic browse from the same peer on the developer cable.
+    /// Use the ordinary service type, parsing and trust hints.
+    #[cfg(debug_assertions)]
+    pub fn presence_on_interface(interface: &str) -> Result<Self, DiscoveryError> {
+        let daemon = ServiceDaemon::new()?;
+        if let Err(error) = daemon
+            .disable_interface(mdns_sd::IfKind::All)
+            .and_then(|()| daemon.enable_interface(mdns_sd::IfKind::Name(interface.to_owned())))
+        {
+            let _ = daemon.shutdown();
+            return Err(error.into());
+        }
+        Self::new(daemon, PRESENCE_SERVICE_TYPE)
+    }
+
     fn new(daemon: ServiceDaemon, service: &str) -> Result<Self, DiscoveryError> {
         let events = match daemon
             .disable_interface(mdns_sd::IfKind::IPv6)

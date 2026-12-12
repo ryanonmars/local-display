@@ -12,6 +12,7 @@ import ctypes
 import fcntl
 import json
 import os
+import plistlib
 from pathlib import Path
 import re
 import signal
@@ -40,6 +41,55 @@ def online(require_idle=False):
                             for i in ids[:count.value]):
         raise RuntimeError("Local Display virtual display already online")
     return set(ids[:count.value])
+
+
+def seam_samples(host, remote):
+    """Straddle both ends and the midpoint of the shared logical edge."""
+    a, b, w, h = host
+    x, y, width, height = remote
+    for axis, left, right, lo, hi, low_name, high_name in [
+            (0, x+width == a, x == a+w, max(b, y), min(b+h, y+height), "left", "right"),
+            (1, y+height == b, y == b+h, max(a, x), min(a+w, x+width), "above", "below")]:
+        if not (left or right) or hi <= lo:
+            continue
+        boundary = host[axis] + (0 if left else host[axis+2])
+        step = -0.5 if left else 0.5
+        def pair(offset):
+            return tuple((offset, n) if axis else (n, offset)
+                         for n in (boundary-step, boundary+step))
+        return low_name if left else high_name, [pair(v) for v in (lo+.5, (lo+hi)/2, hi-.5)]
+    raise ValueError("no unambiguous shared display edge")
+
+
+def verify_seam(display, origin, height):
+    """Independent Quartz hit test. No cursor warp, input event or screenshot."""
+    class Point(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+    class Bounds(ctypes.Structure):
+        _fields_ = [(key, ctypes.c_double) for key in ("x", "y", "w", "h")]
+
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGDisplayBounds.restype = Bounds
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    main = cg.CGMainDisplayID()
+    if online() != {main, display} or main == display:
+        raise RuntimeError("unexpected monitor during placement")
+    def rect(d):
+        r = cg.CGDisplayBounds(ctypes.c_uint32(d))
+        return r.x, r.y, r.w, r.h
+    remote = rect(display)
+    scale = 2 if height == 2048 else 1
+    if remote != (*origin, MODES[height] / scale, height / scale):
+        raise RuntimeError("incorrect live desktop bounds or pixel scale")
+    side, pairs = seam_samples(rect(main), remote)
+    ids, count = (ctypes.c_uint32 * 2)(), ctypes.c_uint32()
+    for pair in pairs:
+        for point, expected in zip(pair, (main, display)):
+            if (cg.CGGetDisplaysWithPoint(Point(*point), len(ids), ids, ctypes.byref(count))
+                    or count.value != 1 or ids[0] != expected):
+                raise RuntimeError(f"unexpected Quartz cursor region at {side} edge")
+    return side
 
 
 def read(path):
@@ -154,6 +204,15 @@ def stop(child):
             child.wait()
 
 
+def console_lock_flag(sessions):
+    # An absent flag is not evidence of an unlocked desktop.
+    flags = [s.get("CGSSessionScreenIsLocked") for s in sessions
+             if isinstance(s, dict) and s.get("kCGSSessionOnConsoleKey") is True]
+    if len(flags) != 1 or not isinstance(flags[0], bool):
+        return "unknown"
+    return "yes" if flags[0] else "no"
+
+
 def sample_environment(file):
     # Never save the registry dump. These counters are system-wide and may
     # be absent. pmset reports recorded warnings, not die temperatures.
@@ -165,8 +224,14 @@ def sample_environment(file):
     except (OSError, sp.SubprocessError):
         print(time.monotonic(), "unavailable", file=file, flush=True)
         return
+    try:
+        root = plistlib.loads(sp.check_output(["ioreg", "-n", "Root", "-d", "1", "-a"], timeout=2))
+        locked = console_lock_flag(root.get("IOConsoleUsers", []))
+    except (OSError, sp.SubprocessError, plistlib.InvalidFileException, AttributeError, TypeError):
+        locked = "unknown"
     no_warning = "No thermal warning level has been recorded" in power
     print(time.monotonic(), f"gpu_percent={gpu[0] if len(gpu) == 1 else 'unknown'}",
+          f"console_lock={locked}",
           f"no_thermal_warning={'yes' if no_warning else 'unknown'}", file=file, flush=True)
 
 
@@ -175,6 +240,7 @@ def exercise(args, output, display, pid, schedule_file):
     server = sp.check_output(["pgrep", "-x", "WindowServer"], text=True).split()[0]
     deadline = time.monotonic()
     next_sample = deadline
+    seams = []
     with (output / "monitor").open("x") as monitor, (output / "environment").open("x") as environment:
         for i, (style, length) in enumerate(schedule(args)):
             start, deadline = deadline, deadline + length
@@ -214,10 +280,28 @@ def exercise(args, output, display, pid, schedule_file):
                             if wait > 0:
                                 time.sleep(wait)
                             (output / "start").touch(exist_ok=False)
-                        time.sleep(max(0, min(5, deadline - time.monotonic())))
+                        wake = min(deadline, time.monotonic() + 5)
+                        if args.verify_placement:
+                            while time.monotonic() < wake:
+                                matches = re.findall(r"placement trial (moved|complete|restored) x=(-?\d+) y=(-?\d+)",
+                                                     read(output / "host.log"))
+                                if len(matches) > len(seams):
+                                    action, x, y = matches[len(seams)]
+                                    side = verify_seam(int(display), (int(x), int(y)), args.height[0])
+                                    seams.append((action, side))
+                                    print("Quartz boundary", action, side, flush=True)
+                                time.sleep(.1)
+                        else:
+                            time.sleep(max(0, wake - time.monotonic()))
                 finally:
                     stop(child)
         print("finished", time.monotonic(), file=schedule_file, flush=True)
+    if args.verify_placement:
+        expected = ([("moved", edge) for edge in ("left", "above", "right", "below")]
+                    + [("complete", "right")] if output.name.startswith("run-0-")
+                    else [("restored", "right")])
+        if seams != expected:
+            raise RuntimeError("missing independent Quartz boundary checks")
 
 
 def check_trace_writer(log, writer, probe):
@@ -272,9 +356,11 @@ def untraced_summary(output, schedule_file):
                 and not re.search(r"presented_millifps: [1-9]", log))):
         raise ValueError("missing hardware decode or scene submission evidence")
     env = read(output / "environment")
+    locks = re.findall(r"\bconsole_lock=(yes|no)\b", env)
     return dict(seconds=round(duration, 2), receiver_last_seconds=elapsed[-1],
                 interval_percent=int(settings[0][0]), send_queue_capacity=int(settings[0][1]),
                 host_no_thermal_warning=env.count("no_thermal_warning=yes"),
+                host_locked_samples=locks.count("yes") if locks else None,
                 host_environment_samples=len(env.splitlines()), resources=stats)
 
 
@@ -354,15 +440,44 @@ def demand_prepared(log):
 def verify_placement(log, first=None):
     """Reject a disconnected capture or a restore without independent readback."""
     stage = "complete" if first is None else "restored"
-    results = re.findall(r"placement trial " + stage + r" x=(-?\d+) y=(-?\d+)", log)
-    if ("placement trial failed" in log or len(results) != 1
+    proof = " notified=true" if first is None else " changed=true"
+    marker = "placement trial " + stage
+    results = re.findall(marker + r" x=(-?\d+) y=(-?\d+)" + proof + r"\b", log)
+    if ("placement trial failed" in log or log.count(marker) != 1 or len(results) != 1
             or log.count("placement trial moved") != (4 if first is None else 0)
             or (first is not None and results[0] != first)):
         raise ValueError("incomplete or mismatched live display arrangement")
-    after = log.split("placement trial " + stage, 1)[1]
+    after = log.split(marker, 1)[1]
     if not re.search(r"remote receiver statistics .*?presented_millifps: [1-9]", after):
         raise ValueError("no scene submissions after display movement")
     return results[0]
+
+
+def wifi_media_bytes(rows, interface, port):
+    """Check the media socket itself. Developer pairing can add a second IP path."""
+    sockets = [line.split(",") for line in rows.splitlines()
+               if line.startswith(f"udp4 *:{port}<->*:*,")]
+    if (len(sockets) != 1 or len(sockets[0]) < 4 or sockets[0][1] != interface
+            or not sockets[0][3].isdigit() or int(sockets[0][3]) == 0):
+        raise RuntimeError("could not verify outgoing media on the Wi-Fi interface")
+    return int(sockets[0][3])
+
+
+def wifi_interface():
+    ports = sp.check_output(["networksetup", "-listallhardwareports"], text=True, timeout=5)
+    wifi = re.findall(r"^Hardware Port: Wi-Fi\nDevice: (\w+)$", ports, re.MULTILINE)
+    if len(wifi) != 1:
+        raise RuntimeError("could not identify one Wi-Fi interface")
+    return wifi[0]
+
+
+def sample_wifi(pid, log, interface):
+    match = re.search(r"host is ready for its paired receiver address=0\.0\.0\.0:(\d+)", read(log))
+    if not match:
+        raise RuntimeError("could not identify the host media port")
+    rows = sp.check_output(["nettop", "-m", "udp", "-p", str(pid), "-L", "1", "-n",
+                            "-J", "interface,bytes_in,bytes_out"], text=True, timeout=5)
+    return wifi_media_bytes(rows, interface, int(match[1]))
 
 
 def run(args, directory, cycle, height, label, console, receiver_pid=None):
@@ -385,7 +500,11 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     pid = None
     log.touch(mode=0o600, exist_ok=False)
     try:
-        if sp.call(cmd + ["--args", "--trial-offer", args.route, label, "extend",
+        route = args.route
+        if args.verify_wifi:
+            interface = wifi_interface()
+            route = f"auto-lan:{interface}"
+        if sp.call(cmd + ["--args", "--trial-offer", route, label, "extend",
                           str(MODES[height]), str(height), "60"],
                    env=ordinary_environment() if args.untraced else None):
             raise RuntimeError("LaunchServices rejected trial")
@@ -407,8 +526,14 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         else:
             wait_for(lambda: read(console).count("FRAME_PACING_TRACE start") > saves,
                      6, "receiver did not start tracing")
+        if args.verify_wifi:
+            sent = sample_wifi(pid, log, interface)
         with schedule_file.open("x") as f:
             exercise(args, output, display, pid, f)
+        if args.verify_wifi:
+            end_sent = sample_wifi(pid, log, interface)
+            if end_sent <= sent:
+                raise RuntimeError("no consistent Wi-Fi media path across workload")
     finally:
         stop_trial(exe, pid)
         wait_for(lambda: not host_pid(exe), 12, "trial host still running")
@@ -417,6 +542,8 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         raise RuntimeError("host cleanup not confirmed")
     if args.untraced:
         summary = untraced_summary(output, schedule_file)
+        if args.verify_wifi:
+            summary.update(wifi_interface=interface, wifi_socket_bytes=end_sent - sent)
         if args.verify_placement:
             first = verify_placement(read(directory / f"run-0-{height}" / "host.log")) if cycle else None
             summary["verified_placement"] = verify_placement(read(log), first)
@@ -501,6 +628,9 @@ def main():
                    help="LAN only, no device launch. Requires a foreground ordinary receiver (--untraced)")
     p.add_argument("--label-file", type=Path, required=True, help="Existing local peer keychain label")
     p.add_argument("--route", default="auto")
+    p.add_argument("--verify-wifi", action="store_true",
+                   help="Discover a private IPv4 LAN route and verify the Mac media socket "
+                        "uses Wi-Fi before and after the untraced workload.")
     p.add_argument("--height", type=int, nargs="+", choices=MODES, default=[1080])
     p.add_argument("--verify-placement", action="store_true",
                    help="Exercise four real GPUI model moves and restore on a new signed host. "
@@ -533,6 +663,8 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.verify_wifi and (not args.untraced or args.route != "auto"):
+        p.error("Wi-Fi verification requires untraced automatic discovery")
     try:
         check_untraced(args)
     except ValueError as error:
