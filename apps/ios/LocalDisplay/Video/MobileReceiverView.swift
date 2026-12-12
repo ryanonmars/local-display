@@ -49,6 +49,44 @@ struct MotionWindow {
     }
 }
 
+// Only the opt-in high-refresh request is affected. Reassess even during a
+// continuous movie without querying the power service on every picture.
+struct RefreshBudget {
+    private var nextCheck: CFTimeInterval = 0
+    private var allowed = false
+
+    mutating func permits(at now: CFTimeInterval, check: () -> Bool) -> Bool {
+        if now >= nextCheck {
+            allowed = check()
+            nextCheck = now + 1
+        }
+        return allowed
+    }
+}
+
+// Distinguish actual link ticks from the requested peak and from presented
+// video. Capture no frame data and log once when the motion request ends.
+struct LinkSample {
+    private var previous: CFTimeInterval?
+    private var elapsed: CFTimeInterval = 0
+    private(set) var intervals = 0
+    private(set) var longest: CFTimeInterval = 0
+    private(set) var nearPeak = 0
+    var rate: Double { elapsed > 0 ? Double(intervals) / elapsed : 0 }
+
+    mutating func record(at now: CFTimeInterval, peak: Float) {
+        if let previous {
+            let interval = now - previous
+            guard interval > 0 else { return }
+            elapsed += interval
+            intervals += 1
+            longest = max(interval, longest)
+            if interval * Double(peak) <= 1.25 { nearPeak += 1 }
+        }
+        previous = now
+    }
+}
+
 @MainActor
 private final class PlaybackSurface: MTKView {
     var pipeline: MobileVideoPipeline?
@@ -59,28 +97,42 @@ private final class PlaybackSurface: MTKView {
     private static let probe = CommandLine.arguments.contains("--fresh-drawables")
         && Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool == true
     private var motion = MotionWindow()
+    private var budget = RefreshBudget()
+    private var linkSample = LinkSample()
     private var refresh: CADisplayLink?
 
     private func endRefresh() {
         refresh?.invalidate()
         refresh = nil
         motion = MotionWindow()
+        if linkSample.intervals > 0 {
+            let marker = "FRAME_PACING_TRACE link intervals=\(linkSample.intervals) near_peak=\(linkSample.nearPeak) mean_hz=\(linkSample.rate) max_ms=\(1000 * linkSample.longest)\n"
+            FileHandle.standardError.write(Data(marker.utf8))
+            linkSample = LinkSample()
+        }
     }
 
     @objc private func checkIdle(_ link: CADisplayLink) {
-        if !motion.active(at: CACurrentMediaTime()) || window == nil {
+        if !motion.active(at: CACurrentMediaTime()) || window?.windowScene?.activationState != .foregroundActive {
             endRefresh()
+        } else if FramePacingTrace.enabled {
+            linkSample.record(at: link.timestamp, peak: link.preferredFrameRateRange.maximum)
         }
     }
 
     private func drawIfMoving() -> Bool {
+        let now = CACurrentMediaTime()
         guard let scene = window?.windowScene, scene.activationState == .foregroundActive,
               scene.screen.maximumFramesPerSecond > 60,
-              motion.offer(at: CACurrentMediaTime()) else { return false }
+              motion.offer(at: now) else { return false }
+        guard budget.permits(at: now, check: {
+            !ProcessInfo.processInfo.isLowPowerModeEnabled &&
+                ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+        }) else {
+            if refresh != nil { endRefresh() }
+            return false
+        }
         if refresh == nil {
-            guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
-                  ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
-            else { return false }
             // The link never issues draws. The single-flight mailbox wakes
             // Metal once for each newest pending picture, including after idle.
             let link = CADisplayLink(target: self, selector: #selector(checkIdle(_:)))
