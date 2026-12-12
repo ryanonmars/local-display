@@ -145,6 +145,11 @@ fn inspect_display(display: u32) -> ExitCode {
                 "Display {display} is online and active at ({x}, {y}), {}x{} at {refresh_hz} Hz, mirror=no",
                 info.width, info.height
             );
+            if let Some(screen) = display_platform_macos::display_topology::snapshot()
+                .and_then(|screens| screens.into_iter().find(|screen| screen.id == display))
+            {
+                println!("Desktop bounds {}x{} pt", screen.width, screen.height);
+            }
             ExitCode::SUCCESS
         }
         Err(error) => {

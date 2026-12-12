@@ -1,7 +1,7 @@
 use super::*;
 
-// Signed debug --trial-offer only. One already trusted session, one
-// built-in host. Scratch preferences never touch production placement files.
+// Signed debug trusted-peer or local loopback trial, one built-in host.
+// Scratch preferences never touch production placement files.
 pub(crate) fn probe_placement(
     status: tokio::sync::watch::Receiver<crate::session::HostProgress>,
     pin: Pin,
