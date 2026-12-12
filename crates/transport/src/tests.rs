@@ -1,6 +1,8 @@
 use super::*;
 use display_protocol::{Control, read_control, write_control};
 
+mod recovery;
+
 fn endpoint(local: &Identity, peer: &Identity) -> PairedEndpoint {
     let cert = peer.certificate_der();
     PairedEndpoint::bind(

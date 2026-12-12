@@ -1,0 +1,388 @@
+//! Local-only, ignored experiment. Run with:
+//! cargo test --locked -p display-transport wireless_recovery -- --ignored --nocapture
+//!
+//! Exercise real pinned QUIC peers and reliable video framing, with synthetic
+//! markers instead of H.264. No capture, codec or display is timed.
+//! The proxy only relays between two exact addresses on IPv4 loopback.
+//! Timing is from scheduled capture to read completion on a single clock.
+//! Stock uses the normal 1 MiB sender budget. Tight limits it to 128 KiB.
+//! Relief temporarily restores 1 MiB for a large sync write. This global
+//! budget also affects control streams, which this experiment doesn't time.
+
+use super::*;
+use std::{cell::Cell, collections::VecDeque};
+use tokio::{
+    net::UdpSocket,
+    sync::mpsc,
+    time::{Instant, sleep_until},
+};
+
+const HZ: u64 = 60;
+const BYTES: usize = 50_000; // 24 Mbit/s before framing.
+const WARMUP: Duration = Duration::from_secs(1);
+const MS: Duration = Duration::from_millis(1);
+
+#[derive(Clone, Copy, Debug)]
+enum Window {
+    Stock,
+    Tight,
+    Relief,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    Clean,
+    Burst,
+    LoseOne,
+    Blackout(u32),
+}
+
+impl Fault {
+    fn duration(self) -> Duration {
+        match self {
+            Self::Blackout(ms) => MS * ms,
+            _ => Duration::ZERO,
+        }
+    }
+
+    // One sync burst and 59 smaller deltas in place of 60 ordinary
+    // markers. The offered byte budget is identical over that second.
+    fn marker(self, raw: u64) -> (bool, usize) {
+        if matches!(self, Self::Burst) && (HZ..2 * HZ).contains(&raw) {
+            const SAVED: usize = 10_315;
+            if raw == HZ {
+                (true, BYTES + (HZ as usize - 1) * SAVED)
+            } else {
+                (false, BYTES - SAVED)
+            }
+        } else {
+            (raw == 0, BYTES)
+        }
+    }
+}
+
+// Shape the forward path only. Replies pass through immediately. Drop at
+// proxy ingress in both directions during blackouts. Keep pre-event packets
+// already on the simulated link. No modification of OS networking or traffic.
+async fn relay(
+    socket: &UdpSocket,
+    host: SocketAddr,
+    receiver: SocketAddr,
+    fault: Fault,
+    onset: &Cell<Option<Instant>>,
+    dropped: &Cell<usize>,
+) {
+    let mut pending = VecDeque::<(Instant, Vec<u8>)>::new();
+    let mut free = Instant::now();
+    let mut buf = vec![0; 65_535];
+    loop {
+        while pending.front().is_some_and(|v| v.0 <= Instant::now()) {
+            let (_, bytes) = pending.pop_front().unwrap();
+            socket.send_to(&bytes, receiver).await.unwrap();
+        }
+        let wake = pending.front().map_or_else(Instant::now, |v| v.0);
+        let (count, source) = tokio::select! {
+            biased;
+            _ = sleep_until(wake), if !pending.is_empty() => continue,
+            packet = socket.recv_from(&mut buf) => packet.unwrap(),
+        };
+        if source != host && source != receiver {
+            continue;
+        }
+        let now = Instant::now();
+        if let Some(t) = onset.get()
+            && now >= t
+            && (now < t + fault.duration()
+                || matches!(fault, Fault::LoseOne)
+                    && source == host
+                    && count > 512
+                    && dropped.get() == 0)
+        {
+            dropped.set(dropped.get() + 1);
+            continue;
+        }
+        if source == host {
+            // 64 Mbit/s, 8ms fixed propagation. Fail on proxy overload rather
+            // than introducing unmeasured queue loss.
+            free = free.max(now) + Duration::from_nanos(count as u64 * 125);
+            assert!(pending.len() < 1024);
+            pending.push_back((free + 8 * MS, buf[..count].to_vec()));
+        } else {
+            socket.send_to(&buf[..count], host).await.unwrap();
+        }
+    }
+}
+
+fn due(raw: u64) -> Duration {
+    Duration::from_nanos((raw * 1_000_000_000).div_ceil(HZ))
+}
+
+fn latest(elapsed: Duration, last: u64) -> u64 {
+    ((elapsed.as_nanos() * u128::from(HZ) / 1_000_000_000) as u64).min(last)
+}
+
+#[test]
+fn latest_raw_source_is_never_early_and_includes_the_final_static_picture() {
+    for index in 1..=200 {
+        assert_eq!(latest(due(index), 200), index);
+        assert_eq!(latest(due(index) - Duration::from_nanos(1), 200), index - 1);
+    }
+    assert_eq!(latest(Duration::from_secs(8), 200), 200);
+}
+
+#[test]
+fn burst_conserves_the_offered_bytes() {
+    let total = |fault: Fault| (HZ..2 * HZ).map(|i| fault.marker(i).1).sum::<usize>();
+    assert_eq!(total(Fault::Burst), total(Fault::Clean));
+    assert_eq!(Fault::Burst.marker(HZ), (true, 658_585));
+}
+
+// Model the native three reservations including the writer. Encoding takes
+// zero simulated time. Coalesce only *raw* work when admission resumes.
+async fn admit(start: Instant, last: u64, tx: mpsc::Sender<u64>) -> Vec<(u64, Instant)> {
+    let mut admitted = Vec::new();
+    let mut next = 0;
+    while next <= last {
+        sleep_until(start + due(next)).await;
+        let permit = tx.reserve().await.unwrap();
+        let now = Instant::now();
+        let raw = latest(now - start, last);
+        assert!(raw >= next);
+        admitted.push((raw, now));
+        permit.send(raw);
+        next = raw + 1;
+    }
+    admitted
+}
+
+async fn write(
+    host: &PeerConnection,
+    fault: Fault,
+    window: Window,
+    mut rx: mpsc::Receiver<u64>,
+) -> Duration {
+    let mut media = host.open_video().await.unwrap();
+    let mut peak = Duration::ZERO;
+    let mut picture = video::VideoFrame {
+        keyframe: true,
+        captured_ns: 0,
+        capture_delay_ns: 0,
+        encode_ns: 0,
+        bytes: vec![0; BYTES],
+    };
+    let mut encoded = 0_u64;
+    while let Some(raw) = rx.recv().await {
+        let (sync, size) = fault.marker(raw);
+        picture.keyframe = sync;
+        picture.bytes.resize(size, 0);
+        picture.captured_ns = due(raw).as_nanos() as u64;
+        picture.bytes[..8].copy_from_slice(&encoded.to_be_bytes());
+        // Isolate the cost of serially opening credit for a large sync.
+        let relief = matches!(window, Window::Relief) && sync && size > 128 * 1024;
+        if relief {
+            host.0.set_send_window(1024 * 1024);
+        }
+        let start = Instant::now();
+        timeout(
+            Duration::from_secs(2),
+            video::write_frame(&mut media, &picture),
+        )
+        .await
+        .expect("production write timeout")
+        .unwrap();
+        peak = peak.max(start.elapsed());
+        if relief {
+            host.0.set_send_window(128 * 1024);
+        }
+        encoded += 1;
+    }
+    media.finish().unwrap();
+    assert!(media.stopped().await.unwrap().is_none());
+    peak
+}
+
+async fn read(receiver: &PeerConnection, fault: Fault, last: u64) -> Vec<(Duration, Instant)> {
+    let mut media = receiver.accept_video().await.unwrap();
+    let mut samples = Vec::new();
+    loop {
+        let picture = video::read_frame(&mut media).await.unwrap();
+        let at = Instant::now();
+        let captured = Duration::from_nanos(picture.captured_ns);
+        let expected = fault.marker(latest(captured, last));
+        assert_eq!((picture.keyframe, picture.bytes.len()), expected);
+        assert_eq!(picture.bytes[..8], (samples.len() as u64).to_be_bytes());
+        samples.push((captured, at));
+        if captured == due(last) {
+            assert!(media.read(&mut [0]).await.unwrap().is_none());
+            return samples;
+        }
+    }
+}
+
+fn ms(t: Duration) -> f64 {
+    t.as_secs_f64() * 1000.
+}
+
+fn percentile(values: &[Duration], p: usize) -> Duration {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    sorted[(p * sorted.len()).div_ceil(100) - 1]
+}
+
+fn report(
+    start: Instant,
+    fault: Fault,
+    dropped: usize,
+    window: Window,
+    peak_write: Duration,
+    admitted: &[(u64, Instant)],
+    read: &[(Duration, Instant)],
+) {
+    assert_eq!(admitted.len(), read.len());
+    assert_eq!(admitted[0].0, 0, "missed the start of the trial");
+    let last = admitted.last().unwrap().0;
+    let mut backlog = 0;
+    let mut ages = Vec::new();
+    for (i, ((raw, since), (capture, at))) in admitted.iter().zip(read).enumerate() {
+        assert_eq!(due(*raw), *capture);
+        backlog = backlog.max(i + 1 - read.partition_point(|v| v.1 < *since));
+        ages.push(*at - (start + *capture));
+    }
+    match fault {
+        Fault::Clean => assert_eq!(dropped, 0),
+        Fault::Burst => {
+            assert_eq!(dropped, 0);
+            assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
+        }
+        Fault::LoseOne => assert_eq!(dropped, 1),
+        Fault::Blackout(_) => assert!(dropped > 0),
+    }
+    let onset = start + WARMUP;
+    let end = onset + fault.duration();
+    let before = read.partition_point(|v| v.1 < onset);
+    let after = read.partition_point(|v| v.1 < end);
+    assert!(
+        before >= 40 && after + 5 <= read.len(),
+        "insufficient baseline or tail"
+    );
+    let reference = percentile(&ages[..before], 50);
+    let gap = read[before - 1..]
+        .windows(2)
+        .map(|w| w[1].1 - w[0].1)
+        .max()
+        .unwrap();
+    let stale = ages[after..]
+        .iter()
+        .filter(|&&age| age > reference + due(1))
+        .count();
+    // Time from the end of the impairment to the first of five consecutive
+    // reads within one refresh interval of the pre-event median age. An
+    // in-flight pre-impairment sample cannot start the recovery streak.
+    let eligible = read.partition_point(|v| v.0 < end - start);
+    let fresh = ages[eligible..]
+        .windows(5)
+        .position(|w| w.iter().all(|&age| age <= reference + due(1)))
+        .map(|offset| format!("{:.2}", ms(read[eligible + offset].1 - end)))
+        .unwrap_or_else(|| "unresolved".into());
+    println!(
+        "{fault:?},{window:?},{dropped},{},{},{backlog},{:.2},{:.2},{:.2},{:.2},{:.2},{stale},{fresh},{:.2}",
+        read.len(),
+        last + 1 - read.len() as u64,
+        ms(reference),
+        ms(gap),
+        ms(percentile(&ages[before..], 95)),
+        ms(percentile(&ages[before..], 99)),
+        ms(percentile(&ages[before..], 100).saturating_sub(reference)),
+        ms(peak_write),
+    );
+}
+
+async fn trial(fault: Fault, window: Window) {
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let cert = b.certificate_der();
+    let host = PairedEndpoint::bind_with_transport(
+        "127.0.0.1:0".parse().unwrap(),
+        &a,
+        &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
+        &[STATISTICS_ALPN, ALPN],
+        |config| {
+            if !matches!(window, Window::Stock) {
+                config.send_window(128 * 1024);
+            }
+        },
+    )
+    .unwrap();
+    let receiver = endpoint(&b, &a);
+    let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let onset = Cell::new(None);
+    let dropped = Cell::new(0);
+    let relay = relay(
+        &proxy,
+        host.local_addr().unwrap(),
+        receiver.local_addr().unwrap(),
+        fault,
+        &onset,
+        &dropped,
+    );
+    let run = async {
+        let (h, r) =
+            tokio::try_join!(host.connect(proxy.local_addr().unwrap()), receiver.accept()).unwrap();
+        let start = Instant::now() + 20 * MS;
+        onset.set(Some(start + WARMUP));
+        let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
+        let (tx, rx) = mpsc::channel(2);
+        let (admitted, peak_write, samples) = tokio::join!(
+            admit(start, last, tx),
+            write(&h, fault, window, rx),
+            read(&r, fault, last)
+        );
+        report(
+            start,
+            fault,
+            dropped.get(),
+            window,
+            peak_write,
+            &admitted,
+            &samples,
+        );
+        h.close();
+    };
+    tokio::select! {
+        _ = relay => unreachable!(),
+        _ = run => {}
+    }
+}
+
+#[tokio::test]
+#[ignore = "local-only real-time QUIC interruption experiment"]
+async fn wireless_recovery() {
+    println!(
+        "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms"
+    );
+    for fault in [
+        Fault::Clean,
+        Fault::Burst,
+        Fault::LoseOne,
+        Fault::Blackout(100),
+        Fault::Blackout(300),
+        Fault::Blackout(600),
+    ] {
+        for window in [
+            Window::Stock,
+            Window::Tight,
+            Window::Relief,
+            Window::Relief,
+            Window::Tight,
+            Window::Stock,
+        ] {
+            // Relief and Tight are identical whenever no large keyframe is sent.
+            if matches!(window, Window::Relief) && !matches!(fault, Fault::Burst) {
+                continue;
+            }
+            timeout(Duration::from_secs(8), trial(fault, window))
+                .await
+                .unwrap();
+        }
+    }
+}
