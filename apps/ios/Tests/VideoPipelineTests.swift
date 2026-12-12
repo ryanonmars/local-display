@@ -6,6 +6,27 @@ import XCTest
 @testable import LocalDisplay
 
 final class VideoPipelineTests: XCTestCase {
+    func testMotionRequestRechecksPowerDuringSustainedPlaybackAndRecovers() {
+        var budget = RefreshBudget()
+        XCTAssertTrue(budget.permits(at: 10) { true })
+        XCTAssertTrue(budget.permits(at: 10.5) { XCTFail("redundant power query"); return false })
+        XCTAssertFalse(budget.permits(at: 11) { false })
+        XCTAssertFalse(budget.permits(at: 11.9) { XCTFail("power query on every picture"); return true })
+        XCTAssertTrue(budget.permits(at: 12) { true })
+    }
+
+    func testLinkSamplesCountElapsedTicksWithoutTreatingThemAsDraws() {
+        var sample = LinkSample()
+        XCTAssertEqual(sample.rate, 0)
+        for tick in [0, 1, 2, 2, 4] {
+            sample.record(at: Double(tick) / 120, peak: 120)
+        }
+        XCTAssertEqual(sample.intervals, 3)
+        XCTAssertEqual(sample.nearPeak, 2)
+        XCTAssertEqual(sample.longest, 1.0 / 60, accuracy: 0.00001)
+        XCTAssertEqual(sample.rate, 90, accuracy: 0.001)
+    }
+
     func testMotionWindowExpiresAndRequiresNewInputAfterAStall() {
         var motion = MotionWindow()
         XCTAssertFalse(motion.active(at: 1))
