@@ -176,12 +176,55 @@ def summarize(events, span, encoded_tags=None, submissions=None):
     describe(row, 'unique_gap', intervals(list(tags.values())))
     describe(row, 'tag_tick_to_callback', [(t-submitted[n][0])*1000 for n, t in tags.items()])
     describe(row, 'callback_minus_pts', [(s[0]-s[1])*1000 for s in samples])
+    row.update({'phase_' + k: v for k, v in source_phase(events, tags.items()).items()})
     describe(row, 'readiness', [(s[3]-s[0])*1000 for s in samples] if not encode else [])
     describe(row, 'probe_cost', [(s[4]-s[3])*1000 for s in samples])
     return row
 
 
-def live_summary(events, tags, frames, pulled, written, start, end, *, samples=None):
+def source_phase(events, arrivals):
+    """Track phase changes among first observations of each guarded ID.
+    The virtual display frequently has no nonzero presentedTime. The handler
+    records a notification, not a measurement of display scan-out.
+    """
+    seen = set()
+    result = dict(matched=0, late=0, runs=0, longest=0, first_late=None,
+                  both_late=0, gpu_late=0)
+    residual = {False: [], True: []}
+    current = 0
+    previous = 0
+    for tag, arrival in arrivals:
+        if not tag or tag in seen:
+            continue
+        if tag < previous:
+            raise ValueError("out-of-order source phase tags")
+        seen.add(tag)
+        previous = tag
+        link = events['submit'].get(tag)
+        gpu = events['gpu'].get(tag)
+        handler = events['shown'].get(tag)
+        if not link or not gpu or gpu[2] != 4 or not handler or not link[4] > link[3] > 0:
+            current = 0
+            continue
+        target = link[4]
+        following = target + target - link[3]
+        late = arrival >= following
+        result['matched'] += 1
+        result['gpu_late'] += gpu[1] > target
+        result['late'] += late
+        result['both_late'] += late and handler[1] >= following
+        if late and current == 0:
+            result['runs'] += 1
+            result['first_late'] = result['first_late'] or tag
+        current = current + 1 if late else 0
+        result['longest'] = max(result['longest'], current)
+        residual[late].append((arrival - handler[1]) * 1000)
+    for late, values in residual.items():
+        describe(result, 'late_residual' if late else 'normal_residual', values)
+    return result
+
+
+def live_summary(events, tags, frames, pulled, written, start, end, *, samples=None, receipts=None):
     """Join the same source tags across a single uninterrupted physical run.
 
     A receiver can only begin decode after the host begins writing that frame.
@@ -261,7 +304,18 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
                         raise ValueError(f'invalid {name} timing')
                     stages[name].append((t[b] - t[a]) / 1000)
             stages['offer_to_present'].append((t['presented_us'] - t['offered_us']) / 1000)
-            stages['tick_to_present_floor'].append(tick_to_write + (t['presented_us'] - t['decode_start_us']) / 1000)
+            lower = tick_to_write + (t['presented_us'] - t['decode_start_us']) / 1000
+            stages['tick_to_present_floor'].append(lower)
+            if receipts:
+                receipt = receipts.get(frame)
+                if not receipt:
+                    raise ValueError('missing source frame receipt')
+                # Result sent after decode, before or after GPU execution.
+                # The reverse path loosens this bound. No epoch alignment.
+                upper = receipt/1e6 - source[0]*1000 + (t['presented_us'] - t['decoded_us']) / 1000
+                if upper + 0.005 < lower:
+                    raise ValueError('inconsistent source receipt bound')
+                stages.setdefault('tick_to_present_ceiling', []).append(upper)
             presentations.append((t['presented_us'], tag))
     unique = {}
     for stamp, tag in sorted(presentations):
@@ -279,6 +333,8 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
                handler_next_refresh=late_handler if target_samples else None,
                both_next_refresh=both_late if target_samples else None,
                severe=sum(g >= 80 for g in gaps))
+    row["source_phase"] = source_phase(events, ((tags[f.capture][0], f.capture / 1e9)
+                                        for f in selected if 'presented_us' in f.times))
     stages['unique_present_gap'] = gaps
     for name, values in stages.items():
         describe(row, name, values)

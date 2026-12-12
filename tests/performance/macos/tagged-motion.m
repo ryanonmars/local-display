@@ -28,6 +28,7 @@ API_AVAILABLE(macos(14.0))
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
     unsigned number;
+    bool lateOnce, drainOnce;
 }
 - (void)tick:(CADisplayLink *)link;
 @end
@@ -38,6 +39,12 @@ API_AVAILABLE(macos(14.0))
         if (number >= UINT16_MAX) return;
         double entry = CACurrentMediaTime();
         unsigned seq = ++number;
+        // Deliberate, recorded source intervention. No duplicated frame
+        // and no change to the capture tool, refresh rate or receiver.
+        if (drainOnce && seq == 480) {
+            printf("miss %u %.9f\n", seq, entry);
+            return;
+        }
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         double acquired = CACurrentMediaTime();
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -61,7 +68,13 @@ API_AVAILABLE(macos(14.0))
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             printf("gpu %u %.9f %.9f %ld\n", seq, done.GPUStartTime, done.GPUEndTime, (long)done.status);
         }];
-        [cb presentDrawable:drawable];
+        if (lateOnce && seq == 240) {
+            // Ask for exactly one later refresh. A target is a request,
+            // so analysis verifies whether the handler really moved.
+            [cb presentDrawable:drawable atTime:link.targetTimestamp + 0.5 * (link.targetTimestamp - link.timestamp)];
+        } else {
+            [cb presentDrawable:drawable];
+        }
         [cb commit];
         printf("submit %u %.9f %.9f %.9f %.9f %.9f\n", seq, entry, acquired, CACurrentMediaTime(),
                link.timestamp, link.targetTimestamp);
@@ -114,7 +127,10 @@ int main(int argc, char **argv) {
             NSString *mode = NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_SOURCE_MODE"] ?: @"default";
             if ([mode isEqualToString:@"immediate"]) source->layer.displaySyncEnabled = NO;
             else if ([mode isEqualToString:@"double"]) source->layer.maximumDrawableCount = 2;
-            else if (![mode isEqualToString:@"default"]) return 1;
+            else if ([mode isEqualToString:@"late"] || [mode isEqualToString:@"late-drain"]) {
+                source->lateOnce = true;
+                source->drainOnce = [mode isEqualToString:@"late-drain"];
+            } else if (![mode isEqualToString:@"default"]) return 1;
             fprintf(stderr, "source_mode=%s sync=%d drawable_count=%lu\n", mode.UTF8String,
                     source->layer.displaySyncEnabled, (unsigned long)source->layer.maximumDrawableCount);
             source->layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
