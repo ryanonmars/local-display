@@ -1,5 +1,6 @@
 //! Local-only, ignored experiment. Run with:
 //! cargo test --locked -p display-transport wireless_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport wireless_ack_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -8,6 +9,8 @@
 //! Stock uses the normal 1 MiB sender budget. Tight limits it to 128 KiB.
 //! Relief temporarily restores 1 MiB for a large sync write. This global
 //! budget also affects control streams, which this experiment doesn't time.
+//! AckGate keeps stock QUIC settings and delays releasing a writer slot
+//! during sustained ACK silence, allowing late raw captures to supersede.
 
 use super::*;
 use std::{cell::Cell, collections::VecDeque};
@@ -27,6 +30,7 @@ enum Window {
     Stock,
     Tight,
     Relief,
+    AckGate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -155,14 +159,79 @@ async fn admit(start: Instant, last: u64, tx: mpsc::Sender<u64>) -> Vec<(u64, In
     admitted
 }
 
+// A connection-wide ACK frame indicates path activity, not that a particular
+// video picture arrived. Unrelated traffic may therefore release this early.
+#[derive(Default)]
+struct AckSilence {
+    progress: Option<u64>,
+    first: Option<Instant>,
+}
+
+impl AckSilence {
+    fn should_hold(&mut self, now: Instant, acks: u64, rtt: Duration, idle: bool) -> bool {
+        if idle {
+            *self = Self::default();
+        } else if self.progress != Some(acks) {
+            self.progress = Some(acks);
+            self.first = Some(now);
+        } else if self
+            .first
+            .is_some_and(|t| now - t >= (rtt * 2).max(40 * MS))
+        {
+            // At least two writes without progress. Never wait twice on
+            // the same ACK count, even if the first wait times out.
+            self.first = None;
+            return true;
+        }
+        false
+    }
+}
+
+#[test]
+fn ack_gate_requires_repeated_writes_and_resets_on_progress_or_idle() {
+    let mut gate = AckSilence::default();
+    let t = Instant::now();
+    assert!(!gate.should_hold(t, 7, MS, false));
+    assert!(!gate.should_hold(t + 39 * MS, 7, MS, false));
+    assert!(gate.should_hold(t + 40 * MS, 7, MS, false));
+    assert!(!gate.should_hold(t + 800 * MS, 7, MS, false));
+    assert!(!gate.should_hold(t + 810 * MS, 8, 30 * MS, false));
+    assert!(!gate.should_hold(t + 869 * MS, 8, 30 * MS, false));
+    assert!(gate.should_hold(t + 870 * MS, 8, 30 * MS, false));
+    assert!(!gate.should_hold(t + 880 * MS, 9, MS, false));
+    assert!(!gate.should_hold(t + 950 * MS, 9, MS, true));
+    assert!(!gate.should_hold(t + 1200 * MS, 9, MS, false));
+}
+
+#[test]
+fn acknowledgments_restart_the_deadline_even_after_a_slow_write() {
+    let mut gate = AckSilence::default();
+    let t = Instant::now();
+    assert!(!gate.should_hold(t, 2, MS, false));
+    assert!(!gate.should_hold(t + 30 * MS, 2, MS, false));
+    assert!(!gate.should_hold(t + 85 * MS, 3, MS, false));
+    assert!(!gate.should_hold(t + 100 * MS, 3, MS, false));
+    assert!(gate.should_hold(t + 125 * MS, 3, MS, false));
+}
+
+#[derive(Default)]
+struct WriterMeasurements {
+    peak: Duration,
+    waits: usize,
+    held: Duration,
+    timeouts: usize,
+}
+
 async fn write(
     host: &PeerConnection,
     fault: Fault,
     window: Window,
     mut rx: mpsc::Receiver<u64>,
-) -> Duration {
+) -> WriterMeasurements {
     let mut media = host.open_video().await.unwrap();
-    let mut peak = Duration::ZERO;
+    let mut metrics = WriterMeasurements::default();
+    let mut gate = AckSilence::default();
+    let mut previous = Duration::ZERO;
     let mut picture = video::VideoFrame {
         keyframe: true,
         captured_ns: 0,
@@ -190,15 +259,37 @@ async fn write(
         .await
         .expect("production write timeout")
         .unwrap();
-        peak = peak.max(start.elapsed());
+        metrics.peak = metrics.peak.max(start.elapsed());
         if relief {
             host.0.set_send_window(128 * 1024);
+        }
+        if matches!(window, Window::AckGate) {
+            let begin = Instant::now();
+            let stats = host.0.stats();
+            let acks = stats.frame_rx.acks;
+            // Release the last frame promptly and don't count an inactive
+            // source interval as a blocked link when capture resumes.
+            let idle = (rx.is_closed() && rx.is_empty()) || due(raw) - previous > 250 * MS;
+            previous = due(raw);
+            if gate.should_hold(begin, acks, stats.path.rtt, idle) {
+                let deadline = begin + 750 * MS;
+                metrics.waits += 1;
+                while host.0.stats().frame_rx.acks == acks {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        metrics.timeouts += 1;
+                        break;
+                    }
+                    sleep_until(deadline.min(now + 3 * MS)).await;
+                }
+                metrics.held += begin.elapsed();
+            }
         }
         encoded += 1;
     }
     media.finish().unwrap();
     assert!(media.stopped().await.unwrap().is_none());
-    peak
+    metrics
 }
 
 async fn read(receiver: &PeerConnection, fault: Fault, last: u64) -> Vec<(Duration, Instant)> {
@@ -234,7 +325,7 @@ fn report(
     fault: Fault,
     dropped: usize,
     window: Window,
-    peak_write: Duration,
+    writer: WriterMeasurements,
     admitted: &[(u64, Instant)],
     read: &[(Duration, Instant)],
 ) {
@@ -285,7 +376,7 @@ fn report(
         .map(|offset| format!("{:.2}", ms(read[eligible + offset].1 - end)))
         .unwrap_or_else(|| "unresolved".into());
     println!(
-        "{fault:?},{window:?},{dropped},{},{},{backlog},{:.2},{:.2},{:.2},{:.2},{:.2},{stale},{fresh},{:.2}",
+        "{fault:?},{window:?},{dropped},{},{},{backlog},{:.2},{:.2},{:.2},{:.2},{:.2},{stale},{fresh},{:.2},{},{:.2},{}",
         read.len(),
         last + 1 - read.len() as u64,
         ms(reference),
@@ -293,7 +384,10 @@ fn report(
         ms(percentile(&ages[before..], 95)),
         ms(percentile(&ages[before..], 99)),
         ms(percentile(&ages[before..], 100).saturating_sub(reference)),
-        ms(peak_write),
+        ms(writer.peak),
+        writer.waits,
+        ms(writer.held),
+        writer.timeouts,
     );
 }
 
@@ -307,7 +401,7 @@ async fn trial(fault: Fault, window: Window) {
         &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
         &[STATISTICS_ALPN, ALPN],
         |config| {
-            if !matches!(window, Window::Stock) {
+            if matches!(window, Window::Tight | Window::Relief) {
                 config.send_window(128 * 1024);
             }
         },
@@ -332,7 +426,7 @@ async fn trial(fault: Fault, window: Window) {
         onset.set(Some(start + WARMUP));
         let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
         let (tx, rx) = mpsc::channel(2);
-        let (admitted, peak_write, samples) = tokio::join!(
+        let (admitted, writer, samples) = tokio::join!(
             admit(start, last, tx),
             write(&h, fault, window, rx),
             read(&r, fault, last)
@@ -342,7 +436,7 @@ async fn trial(fault: Fault, window: Window) {
             fault,
             dropped.get(),
             window,
-            peak_write,
+            writer,
             &admitted,
             &samples,
         );
@@ -357,8 +451,18 @@ async fn trial(fault: Fault, window: Window) {
 #[tokio::test]
 #[ignore = "local-only real-time QUIC interruption experiment"]
 async fn wireless_recovery() {
+    compare(&[Window::Stock, Window::Tight, Window::Relief]).await;
+}
+
+#[tokio::test]
+#[ignore = "local-only ACK silence experiment"]
+async fn wireless_ack_recovery() {
+    compare(&[Window::Stock, Window::AckGate]).await;
+}
+
+async fn compare(policies: &[Window]) {
     println!(
-        "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms"
+        "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms,waits,held_ms,timeouts"
     );
     for fault in [
         Fault::Clean,
@@ -368,14 +472,7 @@ async fn wireless_recovery() {
         Fault::Blackout(300),
         Fault::Blackout(600),
     ] {
-        for window in [
-            Window::Stock,
-            Window::Tight,
-            Window::Relief,
-            Window::Relief,
-            Window::Tight,
-            Window::Stock,
-        ] {
+        for &window in policies.iter().chain(policies.iter().rev()) {
             // Relief and Tight are identical whenever no large keyframe is sent.
             if matches!(window, Window::Relief) && !matches!(fault, Fault::Burst) {
                 continue;
