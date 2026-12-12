@@ -8,13 +8,13 @@ let arguments = CommandLine.arguments
 let screenKey = NSDeviceDescriptionKey("NSScreenNumber")
 let workloads = ["static", "scroll", "movement", "video"]
 let selected = arguments.count == 5 ? [arguments[4]] : workloads
-guard (4...5).contains(arguments.count), selected.allSatisfy(workloads.contains),
+guard (4...5).contains(arguments.count), selected.allSatisfy({ workloads.contains($0) || $0 == "resize" }),
       let target = UInt32(arguments[1]),
       let phaseSeconds = Double(arguments[2]), (10...600).contains(phaseSeconds),
       let screen = NSScreen.screens.first(where: { $0.deviceDescription[screenKey] as? UInt32 == target }),
       screen.localizedName == "Local Display", target != CGMainDisplayID(),
       FileManager.default.isReadableFile(atPath: arguments[3]) else {
-    fputs("Supply a Local Display virtual display ID, phase duration from 10 to 600 seconds, a readable movie and optionally one workload (static, scroll, movement, video).\n", stderr)
+    fputs("Supply a Local Display virtual display ID, phase duration from 10 to 600 seconds, a readable movie and optionally one workload (static, scroll, movement, resize, video).\n", stderr)
     exit(1)
 }
 
@@ -98,6 +98,11 @@ let tick: () -> Void = {
         let offset = (230 * localTime).truncatingRemainder(dividingBy: 4300)
         scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
         scroll.reflectScrolledClipView(scroll.contentView)
+    } else if phase == "resize" {
+        let width = floor(size.width * (0.87 + 0.13 * sin(localTime * 2.1)))
+        let height = floor(size.height * (0.87 + 0.13 * cos(localTime * 2.6)))
+        window.setFrame(NSRect(x: floor(area.midX - width / 2), y: floor(area.midY - height / 2),
+                               width: width, height: height), display: true)
     } else if phase == "movement" {
         let extentX = area.width * 0.07
         let extentY = area.height * 0.07

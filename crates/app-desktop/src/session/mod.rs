@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod burst_trial;
 #[cfg(target_os = "macos")]
 mod cursor;
 #[cfg(target_os = "macos")]
@@ -242,15 +244,41 @@ fn loopback_worker_with_progress(
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn trial_offer(args: &[OsString]) -> SessionResult {
     let [route, label, rest @ ..] = args else {
-        return Err("usage: --trial-offer PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
+        return Err("usage: --trial-offer auto|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
     };
-    let route = parse_address(route)?;
     let label = checked_text(label)?;
     let request = parse_request(rest)?;
     let expected = display_pairing::load_trusted_peer(label)?.fingerprint();
     let (progress, _status) = watch::channel(HostProgress::Waiting);
     let rt = runtime()?;
-    let (mut done, stop) = open_paired_host(label, expected, &[route], request, progress)?;
+    // DNS-SD supplies hints only. open_paired_host reloads the pin and runs
+    // the normal mutually authenticated offer and receiver approval flow.
+    let routes = if route == "auto" {
+        let mut browser = display_discovery::NearbyBrowser::presence()?;
+        rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                loop {
+                    let routes: Vec<_> = browser
+                        .changed()
+                        .await?
+                        .into_iter()
+                        .filter(|peer| peer.fingerprint == Some(expected))
+                        .flat_map(|peer| peer.addresses)
+                        .filter(|addr| addr.port() != 0 && is_local_route(addr.ip()))
+                        .take(8)
+                        .collect();
+                    if !routes.is_empty() {
+                        return Ok::<_, display_discovery::DiscoveryError>(routes);
+                    }
+                }
+            })
+            .await
+        })
+        .map_err(|_| "trusted trial receiver not discovered")??
+    } else {
+        vec![parse_address(route)?]
+    };
+    let (mut done, stop) = open_paired_host(label, expected, &routes, request, progress)?;
     let (result, mut received) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("local-display-trial-control".into())

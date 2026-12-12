@@ -240,8 +240,12 @@ async fn serve_session(
         };
         let sent = Cell::new(CompletedWrites::default());
         let reports = &capture.reports;
+        #[cfg(debug_assertions)]
+        let mut trial = super::burst_trial::BurstTrial::from_environment();
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
+                #[cfg(debug_assertions)]
+                let frame = trial.apply(frame)?;
                 let credit = (frame.keyframe && tracing::enabled!(tracing::Level::TRACE))
                     .then(|| connection.flow_control_counts());
                 let ticks = monotonic_ns();

@@ -318,8 +318,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         return false;
     }
 
+    NSNumber *realTime = @YES;
+#ifdef LD_ENCODER_TRIAL
+    if (_trial.offline) realTime = @NO;
+#endif
     NSDictionary *properties = @{
-        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: @YES,
+        (__bridge NSString *)kVTCompressionPropertyKey_RealTime: realTime,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(config.fps),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(averageBitrate),
@@ -332,6 +336,14 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     };
     if (VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) != noErr) return false;
 #ifdef LD_ENCODER_TRIAL
+    if (_trial.compareOffline) {
+        CFTypeRef value = NULL;
+        OSStatus status = VTSessionCopyProperty(_encoder, kVTCompressionPropertyKey_RealTime, NULL, &value);
+        bool matched = status == noErr && value && CFEqual(value, (__bridge CFBooleanRef)realTime);
+        if (value) CFRelease(value);
+        if (!matched) return false;
+        fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime.boolValue);
+    }
     if (_trial.fixedGOPSeconds) fprintf(stderr, "gop_trial configured target_bps=%u window_ms=%u peak_percent=%u\n",
                                          averageBitrate, _trial.capAtCreation ? _trial.windowMs : 0,
                                          _trial.capAtCreation ? _trial.peakPercent : 0);
@@ -759,7 +771,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         forceIDR = true;
         fprintf(stderr, "gop_trial phase=%d start_frame_id=%llu gop_seconds=1 rate=%s restart_us=%llu\n",
                 _trial.phase, (unsigned long long)trialFrameID,
-                _trial.lowLatency ? "lowlat" : (_trial.capAtCreation ? "capped" : "average"),
+                _trial.offline ? "offline" : _trial.lowLatency ? "lowlat" : _trial.capAtCreation ? "capped" : "average",
                 (unsigned long long)((ld_media_monotonic_ns() - started) / 1000));
     }
     // Measure actual autonomous sync cadence. A second timer forcing a

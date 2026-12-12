@@ -32,7 +32,7 @@ def validate_order(phases, config, pulled):
     if len(phases) != 4 or len(config) != 5:
         raise ValueError("need a warm-up encoder and four fresh measured sessions")
     rates = [phase.rate for phase in phases]
-    candidate = next((r for r in rates if r in ("capped", "lowlat")), None)
+    candidate = next((r for r in rates if r in ("capped", "lowlat", "offline")), None)
     if not candidate or rates not in (["average", candidate, candidate, "average"],
                                       [candidate, "average", "average", candidate]):
         raise ValueError("expected ABBA or BAAB")

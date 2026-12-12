@@ -80,6 +80,8 @@ static bool still_active(CGDirectDisplayID display) {
 }
 
 int main(int argc, char **argv) {
+    // Automated workload blocks can end on SIGTERM between ticks.
+    setvbuf(stdout, NULL, _IOLBF, 0);
     @autoreleasepool {
         if (@available(macOS 14.0, *)) {
             if (argc != 3) return 1;

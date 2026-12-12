@@ -1,0 +1,304 @@
+"""Run a local extended-display trial with an already trusted Apple receiver.
+
+Output belongs under ignored target/dev/perf. No mirror mode, test pairing,
+phone unlock, trust mutation or user input injection. The mobile development
+build must already be installed with automatic acceptance enabled.
+"""
+import argparse
+import ctypes
+import fcntl
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess as sp
+import time
+
+from gop_trial import read_events, read_phone, windows
+
+MOBILE = "com.ryanpoelker.localdisplay.mobile"
+MODES = {720: 1280, 1080: 1920, 1440: 2560, 1536: 2048, 2048: 2732}
+MIX = [("static", 20), ("scroll", 65), ("movement", 45), ("video", 145), ("tags", 85)]
+STYLES = [s for s, _ in MIX] + ["resize"]
+NEGOTIATION = re.compile(
+    r"capturing desktop display display_id=(\d+) kind=Extend.*?width: (\d+), "
+    r"height: (\d+), refresh_millihertz: 60000.*?separate_cursor=true")
+
+
+def online():
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    ids, count = (ctypes.c_uint32 * 64)(), ctypes.c_uint32()
+    if cg.CGGetOnlineDisplayList(len(ids), ids, ctypes.byref(count)) or count.value == len(ids):
+        raise RuntimeError("unable to enumerate display topology")
+    return set(ids[:count.value])
+
+
+def read(path):
+    return path.read_text(errors="replace") if path.exists() else ""
+
+
+def wait_for(check, seconds, reason):
+    until = time.monotonic() + seconds
+    while time.monotonic() < until:
+        value = check()
+        if value:
+            return value
+        time.sleep(.2)
+    raise RuntimeError(reason)
+
+
+def host_pid(exe):
+    rows = sp.check_output(["ps", "-A", "-o", "pid=,comm="], text=True)
+    for line in rows.splitlines():
+        pid, _, path = line.strip().partition(" ")
+        if path.strip() == str(exe):
+            return int(pid)
+    return None
+
+
+def verify_display(info, before, current, height):
+    display, w, h = map(int, info.groups())
+    if ((w, h) != (MODES[height], height) or display in before
+            or current != before | {display}):
+        raise RuntimeError("unexpected topology or negotiated mode")
+    return str(display)
+
+
+def schedule(args):
+    if args.order:
+        return [(args.work, 4 * args.seconds + 7)]
+    if args.work == "endurance":
+        return MIX * 5
+    if args.work == "quick":
+        return [(s, args.seconds) for s in STYLES]
+    return [(args.work, args.seconds)]
+
+
+def stop(child):
+    if child and child.poll() is None:
+        child.terminate()
+        try:
+            child.wait(timeout=5)
+        except sp.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+def exercise(args, output, display, pid, schedule_file):
+    executable = args.tools / "Trial.app/Contents/MacOS/display-desktop"
+    server = sp.check_output(["pgrep", "-x", "WindowServer"], text=True).split()[0]
+    deadline = time.monotonic()
+    with (output / "monitor").open("x") as monitor:
+        for i, (style, length) in enumerate(schedule(args)):
+            start, deadline = deadline, deadline + length
+            print("block", i, style, start, deadline, time.monotonic(), file=schedule_file, flush=True)
+            print(output.name, style, length, flush=True)
+            cmd = ([args.tools / "tagged-motion", display, str(length + 3)] if style == "tags"
+                   else [args.tools / "desktop-workload", display, str(length + 3), args.movie, style])
+            with (output / f"{i}-{style}.log").open("x") as source:
+                child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT)
+                try:
+                    while time.monotonic() < deadline:
+                        if child.poll() is not None or host_pid(executable) != pid:
+                            raise RuntimeError("workload or host stopped unexpectedly")
+                        sample = sp.check_output(["ps", "-p", f"{pid},{server},{child.pid}",
+                                                  "-o", "pid=,pcpu=,rss="], text=True)
+                        print(i, style, time.monotonic(), time.time(),
+                              ";".join(sample.strip().splitlines()), file=monitor, flush=True)
+                        if args.order and not (output / "start").exists():
+                            wait = start + 3 - time.monotonic()
+                            if wait > 0:
+                                time.sleep(wait)
+                            (output / "start").touch(exist_ok=False)
+                        time.sleep(max(0, min(5, deadline - time.monotonic())))
+                finally:
+                    stop(child)
+        print("finished", time.monotonic(), file=schedule_file, flush=True)
+
+
+def validate(output, schedule_file):
+    blocks = windows(read(schedule_file), 2)
+    with (output / "host.log").open(errors="replace") as f:
+        _, _, pulled, written = read_events(f)
+    frames = read_phone(output / "phone.csv")
+    if (not frames or any(f.capture not in written or f.capture not in pulled for f in frames)
+            or any(f.recording == 1 for f in frames)):
+        raise ValueError("missing, stale, unmatched or screen-recorded trace")
+    for task, left, right in blocks:
+        if task != "static" and not any(
+                left <= f.capture < right and "presented_us" in f.times for f in frames):
+            raise ValueError(f"no drawable samples in {task}")
+    return len(frames)
+
+
+def run(args, directory, cycle, height, label, console):
+    stem = f"run-{cycle}-{height}"
+    output = directory / stem
+    output.mkdir()
+    log = output / "host.log"
+    schedule_file = directory / (stem + ".log")
+    bundle = args.tools / "Trial.app"
+    exe = bundle / "Contents/MacOS/display-desktop"
+    if host_pid(exe):
+        raise RuntimeError("trial app already running")
+    before = online()
+    saves = read(console).count("FRAME_PACING_TRACE saved")
+    env = dict(RUST_LOG="info,display_desktop::session::host=trace,display_desktop::session::burst_trial=trace",
+               LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "untriggered"),
+               LOCAL_DISPLAY_GOP_SESSION_SECONDS=str(args.gop),
+               LOCAL_DISPLAY_INDEPENDENT_CURSOR="1")
+    if args.interval:
+        env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
+    if args.offline:
+        env["LOCAL_DISPLAY_GOP_SESSION_RATE"] = "offline"
+    if args.order:
+        env.update(LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "start"),
+                   LOCAL_DISPLAY_GOP_SESSION_RATE="offline",
+                   LOCAL_DISPLAY_TRIAL_ORDER=args.order,
+                   LOCAL_DISPLAY_TRIAL_SECONDS=str(args.seconds))
+    if args.filler:
+        env["LOCAL_DISPLAY_FILLER_ORDER"] = args.filler
+    if args.tags:
+        env["LOCAL_DISPLAY_CAPTURE_TAGS"] = "1"
+    cmd = ["open", "-n", "-g", "-a", str(bundle), "--stderr", str(log)]
+    for key, value in env.items():
+        cmd += ["--env", f"{key}={value}"]
+    pid = None
+    log.touch(mode=0o600, exist_ok=False)
+    try:
+        if sp.call(cmd + ["--args", "--trial-offer", args.route, label, "extend",
+                          str(MODES[height]), str(height), "60"]):
+            raise RuntimeError("LaunchServices rejected trial")
+        pid = wait_for(lambda: host_pid(exe), 8, "host launch failed")
+        def negotiated():
+            if host_pid(exe) != pid:
+                raise RuntimeError("trial exited before negotiation, check private host.log")
+            return NEGOTIATION.search(read(log))
+        info = wait_for(negotiated, 42, "no negotiated extended display")
+        display = verify_display(info, before, online(), height)
+        with (output / "topology.log").open("x") as topo:
+            sp.run(["target/debug/macos-probe", "inspect-display", display],
+                   stdout=topo, stderr=topo, check=True)
+        if f"{MODES[height]}x{height} at 60 Hz, mirror=no" not in read(output / "topology.log"):
+            raise RuntimeError("unexpected active display mode")
+        wait_for(lambda: read(console).count("FRAME_PACING_TRACE start") > saves,
+                 6, "receiver did not start tracing")
+        with schedule_file.open("x") as f:
+            exercise(args, output, display, pid, f)
+    finally:
+        active = host_pid(exe)
+        if active and (pid is None or pid == active):
+            os.kill(active, signal.SIGTERM)
+        wait_for(lambda: not host_pid(exe), 12, "trial host still running")
+        wait_for(lambda: online() == before, 8, "original display topology not restored")
+    if "capture and display lease released" not in read(log):
+        raise RuntimeError("host cleanup not confirmed")
+    wait_for(lambda: read(console).count("FRAME_PACING_TRACE saved") > saves,
+             15, "receiver did not save trace")
+    device_cmd(args, ["copy", "from"], ["--domain-type", "appDataContainer",
+               "--domain-identifier", MOBILE, "--source", "Library/Caches/frame-pacing.csv",
+               "--destination", str(output / "phone.csv")], timeout=60)
+    if args.offline and "vt_schedule realtime=0 verified=1" not in read(log):
+        raise RuntimeError("requested VT hint not confirmed")
+    if args.interval and f"interval_percent={args.interval} " not in read(log):
+        raise RuntimeError("capture gate not confirmed")
+    size = validate(output, schedule_file)
+    if args.order or args.filler:
+        from trial_summary import summarize
+        blocks = summarize(output)
+        if args.order and [b["policy"] for b in blocks] != [
+                "average" if k == "A" else "offline" for k in args.order]:
+            raise ValueError("encoder order mismatch")
+        if args.filler and not any(set(b.get("probes", {})) == {"even", "burst"} for b in blocks):
+            raise ValueError("missing one or both filler probe arms")
+    print("verified", size, "inputs and restored topology", flush=True)
+
+
+def device_cmd(args, action, rest=(), timeout=10, log=None):
+    cmd = ["xcrun", "devicectl", "device", *action, "--device", args.device]
+    if log:
+        return sp.Popen([*cmd, *rest], stdout=log, stderr=sp.STDOUT)
+    result = sp.run([*cmd, "--timeout", str(timeout), *rest], capture_output=True, text=True, timeout=timeout+8)
+    if result.returncode:
+        raise RuntimeError(f"device {' '.join(action)} failed")
+    return result.stdout
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("output", type=Path)
+    p.add_argument("--tools", type=Path, required=True, help="Isolated Trial.app and workload binaries")
+    p.add_argument("--device", default=os.environ.get("LOCAL_DISPLAY_DEVICE"))
+    p.add_argument("--label-file", type=Path, required=True, help="Existing local peer keychain label")
+    p.add_argument("--route", default="auto")
+    p.add_argument("--height", type=int, nargs="+", choices=MODES, default=[1080])
+    p.add_argument("--cycles", type=int, choices=range(1, 11), default=1)
+    p.add_argument("--seconds", type=int, default=20)
+    p.add_argument("--work", choices=STYLES + ["quick", "endurance"], default="quick")
+    p.add_argument("--movie", type=Path, default=Path("target/dev/perf/motion.mp4"))
+    p.add_argument("--fresh-drawables", action="store_true")
+    p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
+    p.add_argument("--gop", type=int, choices=[1, 2], default=1)
+    p.add_argument("--interval", choices=["90", "100"], help="Capture gate as a percentage of one refresh")
+    arm = p.add_mutually_exclusive_group()
+    arm.add_argument("--offline", action="store_true", help="Use VT RealTime=false throughout")
+    arm.add_argument("--filler", choices=["ABBA", "BAAB"])
+    arm.add_argument("--order", choices=["ABBA", "BAAB"],
+                     help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
+    args = p.parse_args()
+    if args.order and (args.work not in STYLES or args.work == "static"
+                       or args.gop != 1 or not 12 <= args.seconds <= 60):
+        p.error("fresh-encoder comparison requires a single motion workload, 1 s GOP and 12–60 s arms")
+    os.umask(0o077)
+    label = args.label_file.read_text().strip()
+    if (not args.device or not label or not label.isprintable() or len(label) > 256
+            or len(set(args.height)) != len(args.height) or not args.movie.is_file()
+            or not 10 <= args.seconds <= 330):
+        p.error("missing or invalid device, label, movie, mode list or duration")
+    args.tools = args.tools.resolve()
+    output = args.output.resolve()
+    if not output.is_relative_to(Path("target/dev/perf").resolve()):
+        p.error("use a new output directory under target/dev/perf")
+    sp.run(["codesign", "--verify", "--strict", args.tools / "Trial.app"], check=True)
+    if "passcodeRequired: false" not in device_cmd(args, ["info", "lockState"]):
+        raise RuntimeError("device locked")
+    # Serialise across bundles and receivers. A second process must never
+    # relaunch a phone or claim the display owned by another running trial.
+    lease = (Path("target/dev/perf") / "receiver.lock").open("a")
+    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    output.mkdir()
+    console = output / "mobile.log"
+    launch = ["process", "launch"]
+    flags = ["--terminate-existing", "--console", MOBILE, "--trace-frame-pacing"]
+    if args.fresh_drawables:
+        flags.append("--fresh-drawables")
+    with console.open("x") as log:
+        receiver = device_cmd(args, launch, flags, log=log)
+        try:
+            wait_for(lambda: "FRAME_PACING_TRACE ready schema=2" in read(console),
+                     20, "missing receiver instrumentation")
+            for cycle in range(args.cycles):
+                for height in args.height:
+                    run(args, output, cycle, height, label, console)
+        finally:
+            if receiver.poll() is None:
+                try:
+                    if "passcodeRequired: false" in device_cmd(args, ["info", "lockState"]):
+                        # A console attach sometimes takes a moment to detach.
+                        # Retry only our own app, and only when still unlocked.
+                        try:
+                            device_cmd(args, launch, ["--terminate-existing", MOBILE])
+                        except RuntimeError:
+                            time.sleep(1)
+                            if "passcodeRequired: false" not in device_cmd(args, ["info", "lockState"]):
+                                raise
+                            device_cmd(args, launch, ["--terminate-existing", MOBILE])
+                finally:
+                    stop(receiver)
+
+
+if __name__ == "__main__":
+    def interrupt(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGTERM, interrupt)
+    main()
