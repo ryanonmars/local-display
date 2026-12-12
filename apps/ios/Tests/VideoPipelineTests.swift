@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import SwiftUI
 import UIKit
@@ -5,6 +6,19 @@ import XCTest
 @testable import LocalDisplay
 
 final class VideoPipelineTests: XCTestCase {
+    private final class WakeCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func wake() { lock.withLock { count += 1 } }
+        var value: Int { lock.withLock { count } }
+    }
+
+    private func mailboxBuffer() throws -> CVPixelBuffer {
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 32, 32, kCVPixelFormatType_32BGRA, nil, &buffer), kCVReturnSuccess)
+        return try XCTUnwrap(buffer)
+    }
+
     func testAspectFitPreservesVideoProportions() {
         XCTAssertEqual(
             MobileReceiverView.aspectScale(video: CGSize(width: 1920, height: 1080),
@@ -28,10 +42,15 @@ final class VideoPipelineTests: XCTestCase {
         }
         trace.decoded(1, at: 1.01)
         trace.decoded(2, at: 2.02)
-        trace.submitting(2, at: 2.03, captureState: 0)
+        trace.offered(1, at: 1.02, replacing: nil)
+        trace.offered(2, at: 2.021, replacing: 1)
+        trace.submitting(2, at: 2.03, captureState: 0, drawStart: 2.023, acquireStart: 2.024, acquired: 2.027)
         trace.presented(2, at: 0)
         XCTAssertNil(trace.snapshot().rows[1].presented)
+        XCTAssertEqual(trace.snapshot().rows[1].skipped, true)
         trace.presented(2, at: 2.04)
+        // Completion and drawable callbacks can run in either order.
+        trace.completed(2, at: 2.046, gpuStart: 2.031, gpuEnd: 2.033, failed: false)
         trace.presented(3, at: 3.04)
         let sample = trace.snapshot()
         XCTAssertEqual(sample.omitted, 1)
@@ -39,8 +58,87 @@ final class VideoPipelineTests: XCTestCase {
         XCTAssertEqual(sample.rows.map(\.keyframe), [false, true])
         XCTAssertNil(sample.rows[0].submit)
         XCTAssertNil(sample.rows[0].presented)
+        XCTAssertNil(sample.rows[0].offerToPresent)
+        XCTAssertNil(sample.rows[0].skipped)
+        XCTAssertEqual(sample.rows[0].replaced, 2.021)
         XCTAssertEqual(sample.rows[1].captureState, 0)
         XCTAssertEqual(sample.rows[1].presented, 2.04)
+        XCTAssertEqual(sample.rows[1].skipped, false)
+        XCTAssertEqual(sample.rows[1].completion, 2.046)
+        XCTAssertEqual(sample.rows[1].offerToPresent ?? -1, 0.019, accuracy: 1e-6)
+        XCTAssertNil(sample.rows[1].replaced)
+    }
+
+    func testFramePacingCSVPreservesExistingFieldsAndUnavailableTimings() {
+        let trace = FramePacingTrace(capacity: 1)
+        trace.begin(1, row: .init(hostID: 9000, readUs: 500, keyframe: true, bytes: 72, decodeStart: 1))
+        trace.decoded(1, at: 1.002)
+        trace.offered(1, at: 1.003, replacing: nil)
+        trace.submitting(1, at: 1.007, captureState: 0, drawStart: 1.004, acquireStart: 1.005, acquired: 1.006)
+        trace.completed(1, at: 1.008, gpuStart: 0, gpuEnd: 0, failed: true)
+        let header = FramePacingTrace.Row.header.components(separatedBy: ",")
+        let row = trace.snapshot().rows[0].csv(sequence: 1).components(separatedBy: ",")
+        XCTAssertEqual(header.count, row.count)
+        XCTAssertEqual(Array(row.prefix(10)), ["1", "9000", "500", "1", "72", "1000000",
+                                              "1002000", "1007000", "", "0"])
+        let values = Dictionary(uniqueKeysWithValues: zip(header, row))
+        XCTAssertEqual(values["offered_us"], "1003000")
+        XCTAssertEqual(values["draw_start_us"], "1004000")
+        XCTAssertEqual(values["acquire_start_us"], "1005000")
+        XCTAssertEqual(values["acquired_us"], "1006000")
+        XCTAssertEqual(values["gpu_start_us"], "")
+        XCTAssertEqual(values["gpu_end_us"], "")
+        XCTAssertEqual(values["completion_us"], "1008000")
+        XCTAssertEqual(values["render_failed_us"], "1008000")
+        XCTAssertEqual(values["offer_to_present_us"], "")
+        XCTAssertEqual(values["presentation_skipped"], "")
+    }
+
+    func testFramePacingReplacementOnlyMarksWaitingPictures() throws {
+        let buffer = try mailboxBuffer()
+        let display = MobileVideoDisplay()
+        let surface = UUID()
+        display.start()
+        display.attach(surface) {}
+        let trace = FramePacingTrace(capacity: 3)
+        func offer(_ id: UInt64) {
+            trace.begin(id, row: .init(hostID: 99, readUs: 1, keyframe: false, bytes: 5, decodeStart: 1))
+            display.publish(Picture(buffer: buffer, id: id, frameTrace: trace), decodeNanoseconds: 120, hardware: nil)
+        }
+        offer(1)
+        offer(2)
+        let drawing = try XCTUnwrap(display.take(surface, repaint: false))
+        offer(3)
+        display.complete(drawing, dropped: false)
+        let rows = trace.snapshot().rows
+        XCTAssertNotNil(rows[0].replaced)
+        XCTAssertEqual(rows[0].replaced, rows[1].offered)
+        XCTAssertNil(rows[1].replaced)
+        XCTAssertNil(rows[2].replaced)
+    }
+
+    func testRotationDuringInFlightDrawSchedulesOneStaticRepaintEvenOnFailure() throws {
+        let display = MobileVideoDisplay()
+        let surface = UUID()
+        let counter = WakeCounter()
+        display.start()
+        display.attach(surface) { counter.wake() }
+        display.publish(Picture(buffer: try mailboxBuffer(), id: 1), decodeNanoseconds: 120, hardware: nil)
+        let drawing = try XCTUnwrap(display.take(surface, repaint: false))
+        display.submit(drawing)
+        XCTAssertNil(display.take(surface, repaint: true))
+        XCTAssertNil(display.take(surface, repaint: true))
+        XCTAssertEqual(counter.value, 1)
+        display.complete(drawing, dropped: false)
+        XCTAssertEqual(counter.value, 2)
+        let repaint = try XCTUnwrap(display.take(surface, repaint: false))
+        XCTAssertEqual(repaint.picture.id, drawing.picture.id)
+        XCTAssertFalse(repaint.isNew)
+        display.complete(repaint, dropped: true)
+        XCTAssertEqual(counter.value, 2)
+        XCTAssertNil(display.take(surface, repaint: false))
+        XCTAssertEqual(display.statistics().submitted, 1)
+        XCTAssertEqual(display.statistics().dropped, 0)
     }
 
     func testLatencySamplesAreBoundedAndPreserveSessionMaximum() {
@@ -58,12 +156,6 @@ final class VideoPipelineTests: XCTestCase {
     func testCursorGeometryCoalescingAndLifecycle() throws {
         let cursor = MobileCursorDisplay()
         let token = UUID()
-        final class WakeCounter: @unchecked Sendable {
-            private let lock = NSLock()
-            private var count = 0
-            func wake() { lock.withLock { count += 1 } }
-            var value: Int { lock.withLock { count } }
-        }
         let counter = WakeCounter()
         cursor.attach(token) { counter.wake() }
         cursor.start(width: 1920, height: 1080)

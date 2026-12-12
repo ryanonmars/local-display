@@ -49,6 +49,30 @@ pub(super) async fn available() -> bool {
     .is_some()
 }
 
+/// A missing exit datagram would leave the last position visible until the
+/// receiver's lease expired. Repeat only while still hidden, on two further
+/// sample ticks. Each send gets a fresh sequence number.
+#[derive(Default)]
+struct HideRetries {
+    was_visible: bool,
+    remaining: u8,
+}
+
+impl HideRetries {
+    fn sample(&mut self, visible: bool) -> bool {
+        let retry = !visible && self.remaining > 0;
+        if visible {
+            self.remaining = 0;
+        } else if self.was_visible {
+            self.remaining = 2;
+        } else if retry {
+            self.remaining -= 1;
+        }
+        self.was_visible = visible;
+        retry
+    }
+}
+
 pub(super) async fn send(
     peer: &PeerConnection,
     display: u32,
@@ -68,6 +92,7 @@ pub(super) async fn send(
         let mut sent_at = Instant::now();
         let mut sequence = 0;
         let mut visible_moves = 0_u64;
+        let mut hide_retries = HideRetries::default();
         loop {
             ticks.tick().await;
             let location = native::location(display);
@@ -78,7 +103,10 @@ pub(super) async fn send(
             let visible = location.is_some() && shape_entry.get() == Some(entry.get());
             let (x, y) = location.unwrap_or_default();
             let state = (revision.get(), visible, x, y);
-            if last != Some(state) || (visible && sent_at.elapsed() >= cursor::HEARTBEAT) {
+            if hide_retries.sample(visible)
+                || last != Some(state)
+                || (visible && sent_at.elapsed() >= cursor::HEARTBEAT)
+            {
                 sequence += 1;
                 if let Err(error) = cursor::send_position(
                     peer,
@@ -161,4 +189,23 @@ pub(super) async fn send(
         }
     };
     tokio::select! {result=positions=>result, result=shapes=>result}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HideRetries;
+
+    #[test]
+    fn exit_retries_are_bounded_and_cancelled_by_reentry() {
+        let mut retries = HideRetries::default();
+        let ticks = [
+            false, true, false, false, false, false, true, false, true, true,
+        ];
+        assert_eq!(
+            ticks.map(|visible| retries.sample(visible)),
+            [
+                false, false, false, true, true, false, false, false, false, false
+            ]
+        );
+    }
 }
