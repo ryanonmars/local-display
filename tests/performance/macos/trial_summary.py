@@ -427,6 +427,24 @@ def document_times(source, tags, rows, start, end, written, receipts):
                 **{k: distribution(v) for k,v in samples.items()})
 
 
+def pointer_times(source, start, end, enqueued):
+    """Measure movement and host send timing only. Neither establishes visible cursor updates."""
+    if not source.rstrip().endswith("pointer probe complete"):
+        raise ValueError("interrupted pointer probe")
+
+    def gaps(samples):
+        if len(samples) < 2 or any(a >= b for a, b in zip(samples, samples[1:])):
+            raise ValueError("incomplete or unordered pointer timing")
+        return distribution([(b-a)/1e6 for a, b in zip(samples, samples[1:])])
+
+    moves = [int(t) for t in re.findall(r"^motion_ns=(\d+)$", source, re.M) if start <= int(t) < end]
+    result = dict(moves=len(moves), move_gap_ms=gaps(moves))
+    if enqueued is not None:
+        times = [t for t in enqueued if moves[0] <= t < end]
+        result.update(enqueues=len(times), host_enqueue_gap_ms=gaps(times))
+    return result
+
+
 def summarize(run, trim=2, pools=None, events=False):
     blocks = windows(run.with_suffix(".log").read_text(), trim)
     frames = read_phone(run / "phone.csv")
@@ -439,7 +457,12 @@ def summarize(run, trim=2, pools=None, events=False):
         log.seek(0)
         receipts = {}
         handoffs = {} if events else None
+        enqueued = None
         for line in log:
+            if "capturing desktop display " in line and "separate_cursor=true" in line:
+                enqueued = []
+            if enqueued is not None and "host enqueued changed cursor " in line:
+                enqueued.append(int(fields(line)["enqueued_ns"]))
             if events and "host slow handoff " in line:
                 row = fields(line)
                 handoffs[int(row["frame_id"])] = {
@@ -476,6 +499,13 @@ def summarize(run, trim=2, pools=None, events=False):
             results.append(dict(work=name, seconds=seconds,
                                 inputs=sum(start <= f.capture < end for f in frames)))
             continue
+        if name == "pointer":
+            pointer = pointer_times((run / "pointer.log").read_text(), start, end, enqueued)
+            if enqueued is not None:
+                # The video surface may remain static for this entire block.
+                results.append(dict(work=name, seconds=seconds, pointer=pointer,
+                                    inputs=sum(start <= f.capture < end for f in frames)))
+                continue
         rows = checked_rows(frames, pulled, written, start, end)
         report = block_report(rows, pulled, written, interventions, handoffs, captures)
         pool = pools[(name, policy)] if pools is not None else None
@@ -495,6 +525,8 @@ def summarize(run, trim=2, pools=None, events=False):
             source_log = run / f"{i}-{name}.log"
             if source_log.exists() and source_log.read_text().startswith("geometry_clock="):
                 report["geometry"] = geometry_times(source_log.read_text(), start, end)
+        if name == "pointer":
+            report["pointer"] = pointer
         if name == "scroll":
             source_log = run / f"{i}-scroll.log"
             if source_log.exists() and source_log.read_text().startswith("document_clock="):

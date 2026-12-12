@@ -12,6 +12,54 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_pointer_motion_is_an_explicit_single_run_on_a_verified_route(self):
+        args = Namespace(work="interaction", drive_pointer=Path(__file__), expect_interface="en0",
+                         defaults=True, untraced=False, cycles=1, height=[1440], seconds=14,
+                         settle_seconds=8, order=None)
+        runner.check_pointer_trial(args)
+        blocks = runner.schedule(args)
+        self.assertEqual(blocks, [("static", 8), ("pointer", 16), ("scroll", 14),
+                                  ("movement", 14), ("video", 14), ("tags", 14)])
+        args.settle_seconds = 75
+        self.assertEqual(runner.schedule(args), [("static", 75)] + blocks[1:])
+        for field, value in [("drive_pointer", None), ("expect_interface", None),
+                             ("defaults", False), ("height", [1080, 1440]), ("cycles", 2),
+                             ("work", "quick")]:
+            with patch.object(args, field, value), self.assertRaises(ValueError):
+                runner.check_pointer_trial(args)
+        args.work, args.drive_pointer, args.settle_seconds = "quick", None, None
+        runner.check_pointer_trial(args)
+        self.assertNotIn("pointer", dict(runner.schedule(args)))
+
+    def test_cursor_clock_requires_completion_and_never_counts_motion_as_frames(self):
+        from trial_summary import pointer_times
+        log = "motion_ns=10000000\nmotion_ns=18000000\nmotion_ns=26000000\npointer probe complete\n"
+        stats = pointer_times(log, 0, 28000000, [5000000, 12000000, 19000000, 29000000])
+        self.assertEqual(stats["moves"], 3)
+        self.assertEqual(stats["enqueues"], 2)
+        self.assertEqual(stats["host_enqueue_gap_ms"], "7.00/7.00/7.00/7.00")
+        self.assertNotIn("presented", stats)
+        self.assertNotIn("enqueues", pointer_times(log, 0, 28000000, None))
+        for invalid in [log.split("pointer")[0], log.replace("18000000", "10000000"), ""]:
+            with self.assertRaises(ValueError):
+                pointer_times(invalid, 0, 28000000, None)
+
+    def test_requested_tag_readback_cannot_silently_fall_back_to_frame_counts(self):
+        rows, pulled, written = fixture([0, 16])
+        with TemporaryDirectory() as directory, patch.object(runner, "read_phone", return_value=rows), \
+             patch.object(runner, "read_events", return_value=(None, None, pulled, written)):
+            run = Path(directory)
+            schedule = run / "schedule"
+            schedule.write_text("block 0 scroll 2 9 2.0\nfinished 9.0")
+            host = run / "host.log"
+            tags = [f"tag {r.capture} {r.sequence} 0 0\n" for r in rows]
+            host.write_text(tags[0])
+            self.assertEqual(runner.validate(run, schedule), 2)
+            with self.assertRaisesRegex(ValueError, "tag"):
+                runner.validate(run, schedule, require_tags=True)
+            host.write_text("".join(tags))
+            self.assertEqual(runner.validate(run, schedule, require_tags=True), 2)
+
     def test_lan_probe_uses_the_actual_wifi_interface(self):
         for output in ["", "Hardware Port: Ethernet\nDevice: en0",
                        "Hardware Port: Wi-Fi\nDevice: en0\nHardware Port: Wi-Fi\nDevice: en1"]:
