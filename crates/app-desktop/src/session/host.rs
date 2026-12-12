@@ -652,14 +652,19 @@ fn send_frames(
                     encode_ns += frame.encode_ns;
                     encode_samples += 1;
                 }
+                #[cfg(debug_assertions)]
+                let trace_start = Instant::now();
                 tracing::trace!(
                     frame_id = frame.captured_ns,
+                    pulled_ns = monotonic_ns(),
                     source_pts_ns = frame.source_pts_ns,
                     sc_delivery_us = frame.capture_delay_ns / 1000,
                     encode_us = frame.encode_ns / 1000,
                     keyframe = frame.keyframe,
                     "host pulled encoded frame"
                 );
+                #[cfg(debug_assertions)]
+                let (id, handoff) = (frame.captured_ns, Instant::now());
                 let frame = VideoFrame {
                     keyframe: frame.keyframe,
                     captured_ns: frame.captured_ns,
@@ -672,6 +677,17 @@ fn send_frames(
                 }
                 if output.blocking_send(frame).is_err() {
                     break;
+                }
+                // Only log exceptional durations. A delayed producer trace
+                // and a blocked queue are distinct from a slow QUIC write.
+                #[cfg(debug_assertions)]
+                if trace_start.elapsed() >= Duration::from_millis(5) {
+                    tracing::trace!(
+                        frame_id = id,
+                        pull_trace_us = (handoff - trace_start).as_micros() as u64,
+                        send_wait_us = handoff.elapsed().as_micros() as u64,
+                        "host slow handoff"
+                    );
                 }
             }
             Ok(None) => {}

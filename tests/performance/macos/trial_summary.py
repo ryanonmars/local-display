@@ -167,6 +167,9 @@ def block_report(rows, pulled, written, interventions):
 def resources(run):
     """Whole-session process measurements, separate from trimmed motion intervals."""
     samples = defaultdict(list)
+    # Interleave up to the native bounded admission count. Empty for
+    # older traces. A lost pull record cannot be paired to another ID.
+    pulls = {}
     with (run / "host.log").open() as f:
         for line in f:
             if "host network " in line:
@@ -183,6 +186,28 @@ def resources(run):
                 match = re.search(r"resident_bytes: Some\((\d+)\)", line)
                 if match:
                     samples["receiver_mib"].append(int(match[1]) / 2**20)
+            elif "host pulled encoded frame " in line and "pulled_ns=" in line:
+                sample = fields(line)
+                frame = int(sample["frame_id"])
+                pull = int(sample["pulled_ns"])
+                pulls[frame] = pull
+                encode = int(sample["encode_us"])
+                if encode and frame and pull >= frame:
+                    # Includes any raw capture waiting before VT submission.
+                    samples["capture_to_pull_less_encode_us"].append((pull-frame)//1000-encode)
+            elif pulls and "host wrote media frame " in line:
+                sample = fields(line)
+                frame = int(sample["frame_id"])
+                pull = pulls.pop(frame, None)
+                if pull is not None and frame and "capture_to_write_start_us" in sample:
+                    remaining = int(sample["capture_to_write_start_us"]) - (pull-frame)//1000
+                    if remaining < 0:
+                        raise ValueError("write predates capture worker pull")
+                    samples["pull_to_write_start_us"].append(remaining)
+            elif "host slow cursor tick " in line or "host slow handoff " in line:
+                for k, v in fields(line).items():
+                    if k in ("timer_late_us", "location_us", "pull_trace_us", "send_wait_us"):
+                        samples["slow_" + k].append(int(v))
     env = run / "environment"
     if env.exists():
         samples["system_gpu_pct"] = [int(v) for v in re.findall(r"gpu_percent=(\d+)", env.read_text())]
