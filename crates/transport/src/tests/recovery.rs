@@ -7,6 +7,7 @@
 //! cargo test --locked -p display-transport asymmetric_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport receipt_age_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport paced_cursor_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport periodic_service_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -22,6 +23,7 @@
 //! a test-only reverse QUIC stream. Gated arms budget unread frames.
 
 mod feedback;
+mod periodic;
 
 use super::*;
 use feedback::ReadBudget;
@@ -46,6 +48,9 @@ enum Window {
     Receipts,
     ReadGate,
     Cursor512,
+    Cursor512Receipts,
+    Cursor512Bounded,
+    Cursor512Age,
     Cursor1024,
     Cursor1024Bounded,
     Cursor1024Age,
@@ -58,13 +63,15 @@ const READ_BUDGET: usize = 4;
 
 impl Window {
     fn receipts(self) -> bool {
-        matches!(self, Self::Receipts) || self.gated()
+        matches!(self, Self::Receipts | Self::Cursor512Receipts) || self.gated()
     }
 
     fn gated(self) -> bool {
         matches!(
             self,
             Self::ReadGate
+                | Self::Cursor512Bounded
+                | Self::Cursor512Age
                 | Self::Cursor1024Bounded
                 | Self::Cursor1024Age
                 | Self::Priority
@@ -74,11 +81,22 @@ impl Window {
     }
 
     fn full_credit(self) -> bool {
-        matches!(self, Self::Cursor1024) || (self.gated() && !matches!(self, Self::ReadGate))
+        matches!(
+            self,
+            Self::Cursor1024
+                | Self::Cursor1024Bounded
+                | Self::Cursor1024Age
+                | Self::Priority
+                | Self::Chunked
+                | Self::Paced
+        )
     }
 
     fn motion(self) -> bool {
-        matches!(self, Self::Cursor512) || self.full_credit()
+        matches!(
+            self,
+            Self::Cursor512 | Self::Cursor512Receipts | Self::Cursor512Bounded | Self::Cursor512Age
+        ) || self.full_credit()
     }
 }
 
@@ -93,11 +111,18 @@ enum Fault {
     BurstBlackout(u32),
     StaticBlackout(u32),
     ReaderPause(u32),
+    Periodic,
+    PeriodicStatic,
 }
 
 impl Fault {
+    fn periodic(self) -> bool {
+        matches!(self, Self::Periodic | Self::PeriodicStatic)
+    }
+
     fn duration(self) -> Duration {
         match self {
+            Self::Periodic | Self::PeriodicStatic => periodic::span(),
             Self::Blackout(ms)
             | Self::ForwardBlackout(ms)
             | Self::ReverseBlackout(ms)
@@ -118,10 +143,10 @@ impl Fault {
     }
 
     fn last_capture(self) -> u64 {
-        let span = if matches!(self, Self::StaticBlackout(_)) {
-            self.duration() / 2
-        } else {
-            self.duration() + 1500 * MS
+        let span = match self {
+            Self::StaticBlackout(_) => self.duration() / 2,
+            Self::PeriodicStatic => self.duration() - periodic::PAUSE / 2,
+            _ => self.duration() + 1500 * MS,
         };
         latest(WARMUP + span, u64::MAX)
     }
@@ -189,7 +214,12 @@ async fn relay(
         if source == host {
             // 64 Mbit/s, 8ms fixed propagation. Fail on proxy overload rather
             // than introducing unmeasured queue loss.
-            free = free.max(now) + serialization_time(count);
+            let ready = free.max(now);
+            let service = serialization_time(count);
+            free = match onset.get() {
+                Some(t) if fault.periodic() => periodic::finish(t, ready, service),
+                _ => ready + service,
+            };
             assert!(pending.len() < 1024);
             pending.push_back((free + 8 * MS, buf[..count].to_vec()));
         } else {
@@ -499,6 +529,23 @@ fn percentile(values: &[Duration], p: usize) -> Duration {
     sorted[(p * sorted.len()).div_ceil(100) - 1]
 }
 
+// Time to the first of five fresh reads. Only pictures captured after
+// service resumed can start the streak. Limit the input to one event.
+fn fresh_ms(
+    start: Instant,
+    resume: Instant,
+    read: &[(Duration, Instant)],
+    ages: &[Duration],
+    reference: Duration,
+) -> String {
+    let eligible = read.partition_point(|v| v.0 < resume - start);
+    ages[eligible..]
+        .windows(5)
+        .position(|w| w.iter().all(|&age| age <= reference + due(1)))
+        .map(|offset| format!("{:.2}", ms(read[eligible + offset].1 - resume)))
+        .unwrap_or_else(|| "unresolved".into())
+}
+
 fn report(
     start: Instant,
     fault: Fault,
@@ -519,7 +566,9 @@ fn report(
         ages.push(*at - (start + *capture));
     }
     match fault {
-        Fault::Clean | Fault::ReaderPause(_) => assert_eq!(dropped, 0),
+        Fault::Clean | Fault::ReaderPause(_) | Fault::Periodic | Fault::PeriodicStatic => {
+            assert_eq!(dropped, 0);
+        }
         Fault::Burst | Fault::BurstBlackout(_) => {
             assert_eq!(dropped == 0, matches!(fault, Fault::Burst));
             assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
@@ -539,10 +588,15 @@ fn report(
     let end = onset + fault.duration();
     let before = read.partition_point(|v| v.1 < onset);
     let after = read.partition_point(|v| v.1 < end);
-    if matches!(fault, Fault::StaticBlackout(_)) {
+    if matches!(fault, Fault::StaticBlackout(_) | Fault::PeriodicStatic) {
         assert_eq!(last, fault.last_capture());
         let (capture, received) = *read.last().unwrap();
-        assert!(capture > WARMUP && capture < WARMUP + fault.duration());
+        let pause = if fault.periodic() {
+            periodic::PAUSE
+        } else {
+            fault.duration()
+        };
+        assert!(start + capture > end - pause && start + capture < end);
         assert!(received >= end);
         println!(
             "static {fault:?} {window:?} received={} raw_superseded={} peak_unread={backlog} final_age_ms={:.2} after_restore_ms={:.2}",
@@ -558,6 +612,9 @@ fn report(
         "insufficient baseline or tail"
     );
     let reference = percentile(&ages[..before], 50);
+    if fault.periodic() {
+        periodic::report(start, window, read, &ages, reference);
+    }
     let gap = read[before - 1..]
         .windows(2)
         .map(|w| w[1].1 - w[0].1)
@@ -567,15 +624,7 @@ fn report(
         .iter()
         .filter(|&&age| age > reference + due(1))
         .count();
-    // Time from the end of the impairment to the first of five consecutive
-    // reads within one refresh interval of the pre-event median age. An
-    // in-flight pre-impairment sample cannot start the recovery streak.
-    let eligible = read.partition_point(|v| v.0 < end - start);
-    let fresh = ages[eligible..]
-        .windows(5)
-        .position(|w| w.iter().all(|&age| age <= reference + due(1)))
-        .map(|offset| format!("{:.2}", ms(read[eligible + offset].1 - end)))
-        .unwrap_or_else(|| "unresolved".into());
+    let fresh = fresh_ms(start, end, read, &ages, reference);
     println!(
         "{fault:?},{window:?},{dropped},{},{},{backlog},{:.2},{:.2},{:.2},{:.2},{:.2},{stale},{fresh},{:.2},{},{:.2},{}",
         read.len(),
@@ -687,7 +736,7 @@ async fn with_motion(
         }
         // The final static picture may finish long before position traffic.
         // Observe an actual hide rather than relying on an earlier lease expiry.
-        if matches!(fault, Fault::StaticBlackout(_)) {
+        if matches!(fault, Fault::StaticBlackout(_) | Fault::PeriodicStatic) {
             hidden.notified().await;
         }
     };
@@ -768,7 +817,10 @@ async fn trial(fault: Fault, window: Window, probes: bool) {
         let transfer = async {
             let last = fault.last_capture();
             let (tx, rx) = mpsc::channel(2);
-            let credit = ReadBudget::new(matches!(window, Window::Cursor1024Age));
+            let credit = ReadBudget::new(matches!(
+                window,
+                Window::Cursor512Age | Window::Cursor1024Age
+            ));
             let gate = window.gated().then_some(&credit);
             let (admitted, writer, samples, received, _) = tokio::join!(
                 admit(start, last, tx, gate),
