@@ -3,6 +3,7 @@ from argparse import Namespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import receiver_trial as runner
 from trial_summary import block_report, geometry_times, receiver_hold
@@ -182,6 +183,22 @@ class ReceiverTrials(unittest.TestCase):
             self.assertEqual(result["slow_timer_late_us"]["first"], 9000)
             self.assertNotIn("system_gpu_pct", result)
 
+    def test_existing_session_is_rejected_before_receiver_activation(self):
+        def populate(_size, ids, count):
+            ids[0] = 7
+            count._obj.value = 1
+            return 0
+        with patch.object(runner.ctypes, "CDLL") as load:
+            cg = load.return_value
+            cg.CGGetOnlineDisplayList.side_effect = populate
+            cg.CGDisplayVendorNumber.return_value = 0xF405
+            cg.CGDisplayModelNumber.return_value = 1
+            with self.assertRaisesRegex(RuntimeError, "already online"):
+                runner.online(require_idle=True)
+            self.assertEqual(runner.online(), {7})
+            cg.CGDisplayModelNumber.return_value = 2
+            self.assertEqual(runner.online(require_idle=True), {7})
+
     def test_lease_must_be_new_and_exact(self):
         match = runner.NEGOTIATION.search(
             "capturing desktop display display_id=32 kind=Extend width: 1920, height: 1080, "
@@ -191,8 +208,66 @@ class ReceiverTrials(unittest.TestCase):
                                       ({1}, {1, 32}, 720), ({1}, {1, 2, 32}, 1080)]:
             with self.assertRaises(RuntimeError):
                 runner.verify_display(match, before, after, height)
-        for change in (("Extend", "Mirror"), ("true", "false"), ("60000", "30000")):
+        embedded = runner.NEGOTIATION.search(match.string.replace("true", "false"))
+        with self.assertRaisesRegex(RuntimeError, "cursor"):
+            runner.verify_display(embedded, {1}, {1, 32}, 1080)
+        self.assertEqual(runner.verify_display(embedded, {1}, {1, 32}, 1080, False), "32")
+        for change in (("Extend", "Mirror"), ("true", "unknown"), ("60000", "30000")):
             self.assertIsNone(runner.NEGOTIATION.search(match.string.replace(*change)))
+
+    def test_untraced_rejects_overrides_and_isolates_environment(self):
+        base = dict(untraced=True, already_open=False, credit_kib=512, gop=1)
+        switches = ("tags", "trace_writer", "order", "filler", "demand", "receipts",
+                    "offline", "sparse", "fresh_drawables", "interval", "geometry_clock",
+                    "document_clock", "probe_reference_loss", "probe_receiver_hold", "probe_slow_trace")
+        base.update(dict.fromkeys(switches, False))
+        runner.check_untraced(Namespace(**base))
+        self.assertEqual(runner.sender_environment(Namespace(**base), Path("unused")), {})
+        for opts in [dict(credit_kib=1024), dict(gop=2), dict(untraced=False, already_open=True),
+                     *[{switch: True} for switch in switches]]:
+            with self.assertRaises(ValueError):
+                runner.check_untraced(Namespace(**(base | opts)))
+        with patch.dict(runner.os.environ, {"PATH": "/bin", "RUST_LOG": "trace",
+                                           "LOCAL_DISPLAY_INDEPENDENT_CURSOR": "1",
+                                           "DEVICECTL_CHILD_LOCAL_DISPLAY_TRIAL_FULL_CREDIT": "1"},
+                        clear=True):
+            self.assertEqual(runner.ordinary_environment(), {"PATH": "/bin"})
+
+    def test_receiver_pid_matches_exact_executable_and_handles_missing_tools(self):
+        row = '{"processIdentifier":27,"executable":"file:///A/Local%20Display.app/Local%20Display"}'
+        args = Namespace()
+        with patch.object(runner, "device_cmd") as query:
+            for rows, expected in ((row, 27), (row.replace("A/Local", "A/Other"), None),
+                                   ("", None), (f"{row},{row}", None)):
+                query.return_value = '{"result":{"runningProcesses":[' + rows + ']}}'
+                self.assertEqual(runner.mobile_pid(args), expected)
+            query.side_effect = RuntimeError("unavailable")
+            self.assertIsNone(runner.mobile_pid(args))
+
+    def test_untraced_validates_both_rss_clocks_and_refuses_frame_traces(self):
+        with TemporaryDirectory() as d:
+            run = Path(d)
+            schedule = run / "schedule"
+            schedule.write_text("block 0 scroll 10 30 10.01\nfinished 30.01\n")
+            log = ("capturing desktop display display_id=32 kind=Extend width: 2560, height: 1440, "
+                   "refresh_millihertz: 60000 separate_cursor=false\n"
+                   "macOS sender settings interval_percent=90 send_queue_capacity=2\n")
+            for elapsed in (5, 10, 15, 20):
+                log += ("host network resident_bytes=4194304\n"
+                        f"remote receiver statistics elapsed_secs: {elapsed}, "
+                        "presented_millifps: 59133, hardware_decoder: Some(true), "
+                        "resident_bytes: Some(1048576)\n")
+            host = run / "host.log"
+            host.write_text(log)
+            summary = runner.untraced_summary(run, schedule)
+            self.assertEqual(summary["resources"]["receiver_mib"]["n"], 4)
+            self.assertEqual(summary["send_queue_capacity"], 2)
+            for bad in (log.replace("Some(1048576)", "None"), log.replace("elapsed_secs: 20", "elapsed_secs: 5"),
+                        log.replace("resident_bytes=4194304", ""), log.replace("59133", "0"),
+                        log + "host wrote media frame frame_id=1\n", log + "trial_trace writer=worker\n"):
+                host.write_text(bad)
+                with self.assertRaises(ValueError):
+                    runner.untraced_summary(run, schedule)
 
     def test_schedule_fits_trace_capacity(self):
         blocks = runner.schedule(Namespace(order=None, work="endurance"))

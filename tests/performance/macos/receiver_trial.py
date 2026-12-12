@@ -2,11 +2,15 @@
 
 Output belongs under ignored target/dev/perf. No mirror mode, test pairing,
 phone unlock, trust mutation or user input injection. The mobile development
-build must already be installed with automatic acceptance enabled.
+build must already be installed with automatic acceptance enabled. For
+--untraced, start with a normally launched or closed app. No per-frame
+logging is enabled on either endpoint. The separate tagged-motion source
+still records its own drawing timestamps, without any capture readback.
 """
 import argparse
 import ctypes
 import fcntl
+import json
 import os
 from pathlib import Path
 import re
@@ -22,14 +26,19 @@ MIX = [("static", 20), ("scroll", 65), ("movement", 45), ("video", 145), ("tags"
 STYLES = [s for s, _ in MIX] + ["resize"]
 NEGOTIATION = re.compile(
     r"capturing desktop display display_id=(\d+) kind=Extend.*?width: (\d+), "
-    r"height: (\d+), refresh_millihertz: 60000.*?separate_cursor=true")
+    r"height: (\d+), refresh_millihertz: 60000.*?separate_cursor=(true|false)\b")
 
 
-def online():
+def online(require_idle=False):
     cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
     ids, count = (ctypes.c_uint32 * 64)(), ctypes.c_uint32()
     if cg.CGGetOnlineDisplayList(len(ids), ids, ctypes.byref(count)) or count.value == len(ids):
         raise RuntimeError("unable to enumerate display topology")
+    # Match the native virtual display lease guard, but fail before even
+    # activating a receiver when another extended session owns the display.
+    if require_idle and any(cg.CGDisplayVendorNumber(i) == 0xF405 and cg.CGDisplayModelNumber(i) == 1
+                            for i in ids[:count.value]):
+        raise RuntimeError("Local Display virtual display already online")
     return set(ids[:count.value])
 
 
@@ -56,8 +65,10 @@ def host_pid(exe):
     return None
 
 
-def verify_display(info, before, current, height):
-    display, w, h = map(int, info.groups())
+def verify_display(info, before, current, height, separate_cursor=True):
+    display, w, h = map(int, info.groups()[:3])
+    if (info.group(4) == "true") != separate_cursor:
+        raise RuntimeError("unexpected negotiated cursor policy")
     if ((w, h) != (MODES[height], height) or display in before
             or current != before | {display}):
         raise RuntimeError("unexpected topology or negotiated mode")
@@ -85,6 +96,28 @@ def receiver_launch(credit, fresh):
     if fresh:
         flags.append("--fresh-drawables")
     return flags
+
+
+def check_untraced(args):
+    # Keep this path equivalent to an ordinary launch. Traced trials still
+    # allow --defaults plus explicitly requested diagnostic interventions.
+    if args.already_open and not args.untraced:
+        raise ValueError("--already-open requires --untraced")
+    if not args.untraced:
+        return
+    if (args.trace_writer or args.tags or args.order or args.filler or args.demand
+            or args.receipts or args.offline or args.sparse or args.fresh_drawables
+            or args.credit_kib != 512 or args.gop != 1 or args.interval
+            or args.geometry_clock or args.document_clock or args.probe_reference_loss
+            or args.probe_receiver_hold or args.probe_slow_trace):
+        raise ValueError("--untraced requires ordinary sender and receiver settings")
+
+
+def ordinary_environment():
+    # Keep route hints, experiment knobs and devicectl child overrides out of
+    # both endpoints. The receiver gets neither arguments nor a console attach.
+    return {k: v for k, v in os.environ.items()
+            if not k.startswith(("LOCAL_DISPLAY_", "DEVICECTL_CHILD_")) and k != "RUST_LOG"}
 
 
 def ready(log, credit):
@@ -133,7 +166,7 @@ def exercise(args, output, display, pid, schedule_file):
             cmd = ([args.tools / "tagged-motion", display, str(length + 3)] if style == "tags"
                    else [args.tools / "desktop-workload", display, str(length + 3), args.movie, style])
             with (output / f"{i}-{style}.log").open("x") as source:
-                env = None
+                env = ordinary_environment() if args.untraced else None
                 if args.document_clock:
                     env = dict(os.environ, LOCAL_DISPLAY_DOCUMENT_TAG="1",
                                LOCAL_DISPLAY_WORKLOAD_CLOCK=args.document_clock)
@@ -144,6 +177,9 @@ def exercise(args, output, display, pid, schedule_file):
                                LOCAL_DISPLAY_WORKLOAD_CLOCK=args.geometry_clock)
                     print(f"geometry_clock={args.geometry_clock}", file=source, flush=True)
                     print("trajectory=" + ("ellipse" if args.ellipse else "original"), file=source, flush=True)
+                elif args.ellipse and style == "movement":
+                    env = dict(env if env is not None else os.environ, LOCAL_DISPLAY_ELLIPSE="1")
+                    print("trajectory=ellipse", file=source, flush=True)
                 child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT, env=env)
                 try:
                     while time.monotonic() < deadline:
@@ -189,6 +225,42 @@ def validate(output, schedule_file):
     return len(frames)
 
 
+def untraced_summary(output, schedule_file):
+    """Validate low-frequency control reports without inventing drawable statistics."""
+    from trial_summary import resources
+    blocks = windows(read(schedule_file), 0)
+    duration = (blocks[-1][2] - blocks[0][1]) / 1e9
+    log = read(output / "host.log")
+    if (len(NEGOTIATION.findall(log)) != 1 or "separate_cursor=false" not in log
+            or any(marker in log for marker in ("trial_trace ", "host pulled encoded frame ",
+                                                 "host wrote media frame ", "host decoder receipt ",
+                                                 "gop_trial ", "demand=1"))):
+        raise ValueError("unexpected session count, policy or per-frame trace")
+    settings = re.findall(r"macOS sender settings interval_percent=(\d+) send_queue_capacity=(\d+)", log)
+    if len(settings) != 1:
+        raise ValueError("missing or ambiguous sender settings")
+    stats = resources(output)
+    samples = [line for line in log.splitlines() if "remote receiver statistics " in line]
+    elapsed = [int(sec) for line in samples for sec in re.findall(r"elapsed_secs: (\d+)", line)]
+    # Reports are sampled every five seconds. The remote sample may lag by
+    # one interval. Never subtract the two devices' monotonic timestamps.
+    if (not elapsed or elapsed[0] > 10 or elapsed[-1] < duration - 5
+            or any(not 0 < b-a <= 15 for a, b in zip(elapsed, elapsed[1:]))
+            or len(samples) != len(elapsed) or len(samples) < duration / 5 * .9
+            or stats.get("receiver_mib", {}).get("n") != len(samples)
+            or stats.get("host_mib", {}).get("n", 0) < duration / 5 * .9):
+        raise ValueError("incomplete or stale receiver statistics or missing RSS coverage")
+    if (any("hardware_decoder: Some(true)" not in line for line in samples)
+            or (any(style != "static" for style, _, _ in blocks)
+                and not re.search(r"presented_millifps: [1-9]", log))):
+        raise ValueError("missing hardware decode or scene submission evidence")
+    env = read(output / "environment")
+    return dict(seconds=round(duration, 2), receiver_last_seconds=elapsed[-1],
+                interval_percent=int(settings[0][0]), send_queue_capacity=int(settings[0][1]),
+                host_no_thermal_warning=env.count("no_thermal_warning=yes"),
+                host_environment_samples=len(env.splitlines()), resources=stats)
+
+
 def confirm_repair(frames, host_log, ordinal=240):
     # A repair can replay the same raw frame. Use decoder input order, not
     # a dict keyed by capture timestamps. Withheld deltas never enter the sink.
@@ -213,18 +285,9 @@ def confirm_repair(frames, host_log, ordinal=240):
                 gap_ms=(after.times["presented_us"] - before.times["presented_us"])/1000)
 
 
-def run(args, directory, cycle, height, label, console):
-    stem = f"run-{cycle}-{height}"
-    output = directory / stem
-    output.mkdir()
-    log = output / "host.log"
-    schedule_file = directory / (stem + ".log")
-    bundle = args.tools / "Trial.app"
-    exe = bundle / "Contents/MacOS/display-desktop"
-    if host_pid(exe):
-        raise RuntimeError("trial app already running")
-    before = online()
-    saves = read(console).count("FRAME_PACING_TRACE saved")
+def sender_environment(args, output):
+    if args.untraced:
+        return {}
     env = dict(RUST_LOG="info,display_desktop::session::host=trace,display_desktop::session::burst_trial=trace",
                LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "untriggered"),
                LOCAL_DISPLAY_GOP_SESSION_SECONDS=str(args.gop),
@@ -254,14 +317,30 @@ def run(args, directory, cycle, height, label, console):
     if args.trace_writer:
         env["LOCAL_DISPLAY_TRIAL_TRACE"] = args.trace_writer
         env["LOCAL_DISPLAY_TRIAL_DELAY_LOG"] = str(int(args.probe_slow_trace))
+    return env
+
+
+def run(args, directory, cycle, height, label, console, receiver_pid=None):
+    stem = f"run-{cycle}-{height}"
+    output = directory / stem
+    output.mkdir()
+    log = output / "host.log"
+    schedule_file = directory / (stem + ".log")
+    bundle = args.tools / "Trial.app"
+    exe = bundle / "Contents/MacOS/display-desktop"
+    if host_pid(exe):
+        raise RuntimeError("trial app already running")
+    before = online(require_idle=True)
+    saves = read(console).count("FRAME_PACING_TRACE saved")
     cmd = ["open", "-n", "-g", "-a", str(bundle), "--stderr", str(log)]
-    for key, value in env.items():
+    for key, value in sender_environment(args, output).items():
         cmd += ["--env", f"{key}={value}"]
     pid = None
     log.touch(mode=0o600, exist_ok=False)
     try:
         if sp.call(cmd + ["--args", "--trial-offer", args.route, label, "extend",
-                          str(MODES[height]), str(height), "60"]):
+                          str(MODES[height]), str(height), "60"],
+                   env=ordinary_environment() if args.untraced else None):
             raise RuntimeError("LaunchServices rejected trial")
         pid = wait_for(lambda: host_pid(exe), 8, "host launch failed")
         def negotiated():
@@ -269,14 +348,18 @@ def run(args, directory, cycle, height, label, console):
                 raise RuntimeError("trial exited before negotiation, check private host.log")
             return NEGOTIATION.search(read(log))
         info = wait_for(negotiated, 42, "no negotiated extended display")
-        display = verify_display(info, before, online(), height)
+        display = verify_display(info, before, online(), height, separate_cursor=not args.untraced)
         with (output / "topology.log").open("x") as topo:
             sp.run(["target/debug/macos-probe", "inspect-display", display],
                    stdout=topo, stderr=topo, check=True)
         if f"{MODES[height]}x{height} at 60 Hz, mirror=no" not in read(output / "topology.log"):
             raise RuntimeError("unexpected active display mode")
-        wait_for(lambda: read(console).count("FRAME_PACING_TRACE start") > saves,
-                 6, "receiver did not start tracing")
+        if args.untraced:
+            wait_for(lambda: "remote receiver statistics " in read(log),
+                     18, "no receiver control reports")
+        else:
+            wait_for(lambda: read(console).count("FRAME_PACING_TRACE start") > saves,
+                     6, "receiver did not start tracing")
         with schedule_file.open("x") as f:
             exercise(args, output, display, pid, f)
     finally:
@@ -287,6 +370,15 @@ def run(args, directory, cycle, height, label, console):
         wait_for(lambda: online() == before, 8, "original display topology not restored")
     if "capture and display lease released" not in read(log):
         raise RuntimeError("host cleanup not confirmed")
+    if args.untraced:
+        summary = untraced_summary(output, schedule_file)
+        current = mobile_pid(args) if receiver_pid else None
+        summary["same_receiver_pid_since_launch"] = current == receiver_pid if current else None
+        (output / "untraced.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+        if current and current != receiver_pid:
+            raise RuntimeError("receiver restarted during repeated-session measurement")
+        print("verified receiver reports and restored topology", summary, flush=True)
+        return
     if args.trace_writer:
         check_trace_writer(read(log), args.trace_writer, args.probe_slow_trace)
     wait_for(lambda: read(console).count("FRAME_PACING_TRACE saved") > saves,
@@ -323,10 +415,27 @@ def device_cmd(args, action, rest=(), timeout=10, log=None):
     cmd = ["xcrun", "devicectl", "device", *action, "--device", args.device]
     if log:
         return sp.Popen([*cmd, *rest], stdout=log, stderr=sp.STDOUT)
-    result = sp.run([*cmd, "--timeout", str(timeout), *rest], capture_output=True, text=True, timeout=timeout+8)
+    result = sp.run([*cmd, "--timeout", str(timeout), *rest], capture_output=True, text=True,
+                    timeout=timeout+8, env=ordinary_environment() if args.untraced else None)
     if result.returncode:
         raise RuntimeError(f"device {' '.join(action)} failed")
     return result.stdout
+
+
+def mobile_pid(args):
+    # devicectl lacks a process RSS column. Across repeated sessions verify
+    # continuity when available, then use the next session's in-band RSS.
+    # Don't persist process inventory or confuse missing tooling with proof.
+    try:
+        data = device_cmd(args, ["info", "processes"], ["--search", "Display", "--json-output", "-"])
+        rows = json.loads(data)["result"]["runningProcesses"]
+        ids = [row["processIdentifier"] for row in rows
+               if row.get("executable", "").replace("%20", " ").endswith("/Local Display.app/Local Display")]
+        if len(ids) == 1 and isinstance(ids[0], int) and ids[0] > 0:
+            return ids[0]
+    except (KeyError, ValueError, RuntimeError, sp.SubprocessError):
+        pass
+    return None
 
 
 def main():
@@ -334,6 +443,10 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--tools", type=Path, required=True, help="Isolated Trial.app and workload binaries")
     p.add_argument("--device", default=os.environ.get("LOCAL_DISPLAY_DEVICE"))
+    p.add_argument("--untraced", action="store_true",
+                   help="Use ordinary streaming defaults and 5 s control statistics without frame tracing")
+    p.add_argument("--already-open", action="store_true",
+                   help="LAN only, no device launch. Requires a foreground ordinary receiver (--untraced)")
     p.add_argument("--label-file", type=Path, required=True, help="Existing local peer keychain label")
     p.add_argument("--route", default="auto")
     p.add_argument("--height", type=int, nargs="+", choices=MODES, default=[1080])
@@ -365,6 +478,10 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    try:
+        check_untraced(args)
+    except ValueError as error:
+        p.error(str(error))
     if args.probe_slow_trace and (not args.trace_writer or args.probe_reference_loss
                                   or args.probe_receiver_hold or args.order or args.filler
                                   or args.work not in ("scroll", "movement", "tags", "video")):
@@ -374,8 +491,8 @@ def main():
         p.error("use one motion workload for the receiver hold")
     if args.geometry_clock and (args.work not in ("movement", "resize") or not args.tags):
         p.error("geometry timing requires --work movement or resize and --tags")
-    if args.ellipse and (not args.geometry_clock or args.work != "movement"):
-        p.error("continuous trajectory requires --work movement and --geometry-clock")
+    if args.ellipse and args.work not in ("movement", "quick", "endurance"):
+        p.error("continuous trajectory requires a workload containing movement")
     if args.document_clock and (args.work != "scroll" or not args.tags):
         p.error("document timing requires --work scroll --tags")
     if args.demand and not (args.defaults and args.receipts):
@@ -391,7 +508,7 @@ def main():
         p.error("fresh-encoder comparison requires a single motion workload, 1 s GOP and 12–60 s arms")
     os.umask(0o077)
     label = args.label_file.read_text().strip()
-    if (not args.device or not label or not label.isprintable() or len(label) > 256
+    if ((not args.device and not args.already_open) or not label or not label.isprintable() or len(label) > 256
             or len(set(args.height)) != len(args.height) or not args.movie.is_file()
             or not 10 <= args.seconds <= 330):
         p.error("missing or invalid device, label, movie, mode list or duration")
@@ -400,15 +517,27 @@ def main():
     if not output.is_relative_to(Path("target/dev/perf").resolve()):
         p.error("use a new output directory under target/dev/perf")
     sp.run(["codesign", "--verify", "--strict", args.tools / "Trial.app"], check=True)
-    if "passcodeRequired: false" not in device_cmd(args, ["info", "lockState"]):
+    if not args.already_open and "passcodeRequired: false" not in device_cmd(args, ["info", "lockState"]):
         raise RuntimeError("device locked")
     # Serialise across bundles and receivers. A second process must never
     # relaunch a phone or claim the display owned by another running trial.
     lease = (Path("target/dev/perf") / "receiver.lock").open("a")
     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    online(require_idle=True)
     output.mkdir()
     console = output / "mobile.log"
     launch = ["process", "launch"]
+    if args.untraced:
+        # Activate once without killing a running app. Keep the same receiver
+        # process warm across reconnects so retained resources remain visible.
+        receiver_pid = None
+        if not args.already_open:
+            device_cmd(args, launch, [MOBILE])
+            receiver_pid = mobile_pid(args)
+        for cycle in range(args.cycles):
+            for height in args.height:
+                run(args, output, cycle, height, label, console, receiver_pid)
+        return
     flags = receiver_launch(args.credit_kib, args.fresh_drawables)
     if args.probe_receiver_hold:
         flags.append("--probe-receiver-hold")
