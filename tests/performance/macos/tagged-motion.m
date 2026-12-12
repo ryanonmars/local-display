@@ -149,6 +149,14 @@ int main(int argc, char **argv) {
                 source->phaseTest = true;
                 source->holdPresentation = ![mode isEqualToString:@"phase-control"];
                 source->releaseBacklog = [mode isEqualToString:@"phase-recover"];
+                // Only vary the test producer's surface budget. Keep display
+                // sync enabled and leave the capture/receiver queues alone.
+                NSString *budget = NSProcessInfo.processInfo.environment[@"LOCAL_DISPLAY_PHASE_DRAWABLES"];
+                if (budget != nil) {
+                    if (![budget isEqualToString:@"2"] && ![budget isEqualToString:@"3"]) return 1;
+                    source->layer.maximumDrawableCount = budget.integerValue;
+                    if (source->layer.maximumDrawableCount != (NSUInteger)budget.integerValue) return 1;
+                }
             } else if (![mode isEqualToString:@"default"]) return 1;
             fprintf(stderr, "source_mode=%s sync=%d drawable_count=%lu\n", mode.UTF8String,
                     source->layer.displaySyncEnabled, (unsigned long)source->layer.maximumDrawableCount);

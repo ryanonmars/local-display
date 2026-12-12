@@ -29,6 +29,15 @@ class CaptureAnalysis(unittest.TestCase):
             samples.append((t + .021 + extra, 0, 0, 0, 0, 0, i))
         row = phase_response(events, samples, 'phase-recover')
         self.assertEqual([row[w + '_late'] for w in ('before', 'during', 'after')], [0, 190, 0])
+        alone = phase_response(events, None, 'phase-recover')
+        self.assertEqual([alone[w + '_handler_late'] for w in ('before', 'during', 'after')],
+                         [0, 190, 0])
+        self.assertEqual(alone['during_source_gpu_late'], 0)
+        self.assertNotIn('after_age_p50_ms', alone)
+        shown = events['shown'].pop(465)
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            phase_response(events, None, 'phase-recover')
+        events['shown'][465] = shown
         self.assertLess(row['gpu_minus_target_ms'], 0)
         self.assertGreater(row['call_minus_target_ms'], 0)
         with self.assertRaisesRegex(ValueError, 'incomplete'):
@@ -85,6 +94,8 @@ class CaptureAnalysis(unittest.TestCase):
         self.assertEqual(result['tagged']['gpu_end_to_present']['ms'], '2.00/2.00/2.00/2.00')
         self.assertEqual(result['tagged']['source_gpu_end_to_capture']['ms'], '6.00/506.00/506.00/506.00')
         self.assertEqual(result['tagged']['target_to_source_handler']['ms'], '4.00/4.00/4.00/4.00')
+        self.assertEqual(result['tagged']['earlier_handler_tick_to_capture']['n'], 4)
+        self.assertNotIn('delayed_handler_tick_to_capture', result['tagged'])
         self.assertEqual(result['tagged']['source_handler_to_capture']['ms'], '-10.00/490.00/490.00/490.00')
         pool.add(frames, pulled, written, 2)
         with self.assertRaisesRegex(ValueError, 'coverage'):
@@ -114,6 +125,21 @@ class CaptureAnalysis(unittest.TestCase):
         ack = {fid: fid + 13_000_000 for fid in ids}
         paired = live_summary(source(), tags, frames, pulled, written, 10**9, 3 * 10**9, receipts=ack)
         self.assertEqual(paired['tick_to_present_ceiling_p50_ms'], 28)
+        events = source()
+        # Classify on the app's completion notification. ID 1 has a second,
+        # much later draw which must not contribute. ID 2 misses GPU target.
+        events['submit'][1][3:] = [1, 1.009]
+        events['submit'][2][3:] = [2, 2.0035]
+        samples = {}
+        live_summary(events, tags, frames, pulled, written, 10**9, 3 * 10**9,
+                     samples=samples, receipts=ack)
+        self.assertEqual(samples['delayed_handler_tick_to_capture'], [10])
+        self.assertAlmostEqual(samples['delayed_handler_acquire'][0], 2)
+        self.assertAlmostEqual(samples['delayed_handler_gpu_margin'][0], 5)
+        self.assertAlmostEqual(samples['delayed_handler_handler_to_capture'][0], -10)
+        self.assertEqual(samples['delayed_handler_post_capture_floor'], [11])
+        self.assertEqual(samples['delayed_handler_tick_ceiling'], [28])
+        self.assertNotIn('earlier_handler_tick_floor', samples)
         ack.pop(ids[0])
         with self.assertRaisesRegex(ValueError, 'receipt'):
             live_summary(source(), tags, frames, pulled, written, 10**9, 3 * 10**9, receipts=ack)

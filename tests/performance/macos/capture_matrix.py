@@ -243,9 +243,32 @@ def phase_response(events, samples, mode):
     if (tick[2] >= target) != (mode != 'phase-control'):
         raise ValueError('presentation intervention missed its target')
     arrivals = {}
-    for sample in samples:
-        arrivals.setdefault(sample[6], sample[0])
+    if samples is not None:
+        for sample in samples:
+            arrivals.setdefault(sample[6], sample[0])
     for name, lo, hi in [('before', 305, 430), ('during', 465, 655), ('after', 695, 860)]:
+        # Independent of the capture stream. Measure the callback notification,
+        # not presentedTime (often zero on a virtual monitor) or panel scanout.
+        target_offsets = []
+        acquire = []
+        handler_late = gpu_late = 0
+        for n in range(lo, hi):
+            tick = events['submit'].get(n)
+            gpu = events['gpu'].get(n)
+            handler = events['shown'].get(n)
+            if (not tick or not gpu or gpu[2] != 4 or not handler
+                    or not tick[4] > tick[3] > 0 or handler[1] < tick[0]):
+                raise ValueError('incomplete source notification coverage')
+            target_offsets.append((handler[1] - tick[4]) * 1000)
+            acquire.append((tick[1] - tick[0]) * 1000)
+            handler_late += handler[1] >= 2 * tick[4] - tick[3]
+            gpu_late += gpu[1] > tick[4]
+        describe(row, name + '_handler_offset', target_offsets)
+        describe(row, name + '_source_acquire', acquire)
+        row[name + '_handler_late'] = handler_late
+        row[name + '_source_gpu_late'] = gpu_late
+        if samples is None:
+            continue
         window = [(n, t) for n, t in arrivals.items() if lo <= n < hi]
         counts = source_phase(events, window)
         if counts['matched'] < (hi-lo) * .95 or counts['matched'] != len(window):
@@ -279,6 +302,7 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
                               'source_handler_to_capture', 'offer_to_draw', 'acquire',
                               'submit_to_gpu_start', 'receiver_gpu', 'gpu_end_to_present')}
     presentations = []
+    phased = set()
     target_samples = late_capture = late_handler = both_late = missed_target = 0
     for f in selected:
         frame = f.capture
@@ -301,6 +325,7 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
         if 'presented_us' in t:
             if not (t['decode_start_us'] <= t['decoded_us'] <= t['offered_us'] <= t['presented_us']):
                 raise ValueError('invalid receiver timing')
+            group = None
             gpu = events['gpu'].get(tag)
             if gpu and gpu[2] == 4 and gpu[1] > 0:
                 if not source[0] <= gpu[0] <= gpu[1] <= frame / 1e9:
@@ -320,6 +345,12 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
                         stages['source_handler_to_capture'].append(frame / 1e6 - handler * 1000)
                         # Use the actual display-link interval for this tick.
                         following = target + (target - source[3])
+                        # Classify using only the source's notification, never
+                        # the capture or receive times we're comparing. Exclude
+                        # GPU overruns and count just the first draw of each ID.
+                        if gpu[1] <= target and tag not in phased:
+                            group = 'delayed_handler' if handler >= following else 'earlier_handler'
+                            phased.add(tag)
                         target_samples += 1
                         missed_target += gpu[1] > target
                         late_capture += frame / 1e9 >= following
@@ -338,6 +369,19 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
             stages['offer_to_present'].append((t['presented_us'] - t['offered_us']) / 1000)
             lower = tick_to_write + (t['presented_us'] - t['decode_start_us']) / 1000
             stages['tick_to_present_floor'].append(lower)
+            if group:
+                capture = frame / 1e6 - source[0] * 1000
+                for stage, duration in (
+                        ('tick_to_target', (target - source[0]) * 1000),
+                        ('acquire', (source[1] - source[0]) * 1000),
+                        ('acquired_to_commit', (source[2] - source[1]) * 1000),
+                        ('gpu_margin', (target - gpu[1]) * 1000),
+                        ('target_to_handler', (handler - target) * 1000),
+                        ('handler_to_capture', frame / 1e6 - handler * 1000),
+                        ('tick_to_capture', capture),
+                        ('post_capture_floor', lower - capture),
+                        ('tick_floor', lower)):
+                    stages.setdefault(group + '_' + stage, []).append(duration)
             if receipts:
                 receipt = receipts.get(frame)
                 if not receipt:
@@ -348,6 +392,8 @@ def live_summary(events, tags, frames, pulled, written, start, end, *, samples=N
                 if upper + 0.005 < lower:
                     raise ValueError('inconsistent source receipt bound')
                 stages.setdefault('tick_to_present_ceiling', []).append(upper)
+                if group:
+                    stages.setdefault(group + '_tick_ceiling', []).append(upper)
             presentations.append((t['presented_us'], tag))
     unique = {}
     for stamp, tag in sorted(presentations):
@@ -403,10 +449,12 @@ def main():
         if source_log.exists():
             for line in source_log.read_text().splitlines():
                 if line.startswith('source_mode=phase-'):
-                    if len(spans) != 1 or spans[0][0] != 'short' or args.untagged:
-                        parser.error('phase response requires one tagged short arm')
+                    if (len(spans) != 1 or spans[0][0] not in ('short', 'source')
+                            or (spans[0][0] == 'short' and args.untagged)):
+                        parser.error('phase response requires one source or tagged short arm')
                     mode = line.split()[0].split('=')[1]
-                    rows[0].update(phase_response(events, spans[0][-1], mode))
+                    samples = None if spans[0][0] == 'source' else spans[0][-1]
+                    rows[0].update(phase_response(events, samples, mode))
     if args.expect and [r['phase'] for r in rows] != args.expect.split(','):
         raise ValueError('arm sequence mismatch')
     if not args.live and not args.untagged and any(r['untagged'] for r in rows):
