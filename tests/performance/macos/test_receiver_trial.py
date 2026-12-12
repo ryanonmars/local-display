@@ -11,6 +11,21 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_pool_matches_only_prior_deltas_in_the_same_trimmed_window(self):
+        pool = MotionPool()
+        # The second window has no local delta 100 ms clear of both
+        # the window start and the sync. It must not borrow the first.
+        for offsets, keys in ((range(0, 241, 20), [12]), ([500, 520, 540], [2])):
+            rows, pulled, written = fixture(offsets, keys)
+            last = rows[-1].times
+            last["presented_us"] += 60_000
+            pool.add(rows, pulled, written, .3)
+        report = pool.report()
+        self.assertEqual(report["sync_inputs"], 2)
+        self.assertEqual(report["matched"]["drawable"]["n"], 1)
+        self.assertEqual(report["matched"]["drawable"]["difference_p50"], 60)
+        self.assertEqual(report["matched"]["capture"]["difference_p50"], 0)
+
     def test_gap_peaks_join_by_input_even_across_replaced_sync(self):
         rows, pulled, written = fixture([0, 16, 81, 98, 115], [1, 4])
         rows[1].times["replaced_us"] = rows[1].times.pop("presented_us")

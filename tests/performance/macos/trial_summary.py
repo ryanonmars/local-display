@@ -18,7 +18,7 @@ import re
 from capture_matrix import live_summary, parse_producer, parse_tags
 from gop_trial import distribution, drawable_recovery, read_events, read_host, read_phone, windows
 from persistent_trial import validate_order
-from keyframe_stages import elapsed, timings
+from keyframe_stages import elapsed, matches, report as paired_report, timings
 from rate_matrix import checked_rows, fields
 
 FILL = re.compile(r"filler trial frame_id=(\d+) block=(\d+) slot=(\d+) burst=(true|false) added=(\d+)")
@@ -69,6 +69,7 @@ class MotionPool:
 
     def __init__(self):
         self.samples = defaultdict(list)
+        self.pairs = []
         self.tagged = {}
         self.unique = 0
         self.seconds = 0
@@ -80,8 +81,14 @@ class MotionPool:
         self.inputs += len(rows)
         self.size += sum(r.size for r in rows)
         values = self.samples
-        for a, b in zip(rows, rows[1:]):
+        # Find controls inside this window only. Never match across an
+        # encoder restart or carry a control from a previous workload.
+        pairs = list(matches(rows))
+        selected = {i: None for pair in pairs for i in pair}
+        for index, (a, b) in enumerate(zip(rows, rows[1:]), 1):
             costs = timings(a, b, pulled, written)
+            if index in selected:
+                selected[index] = costs
             for name in ("read", "write_call", "decode", "offered_to_draw", "gpu", "source"):
                 if costs[name] is not None:
                     values[name].append(costs[name])
@@ -121,8 +128,12 @@ class MotionPool:
                     values["capture_to_drawable_ceiling"].append(upper)
         for first, last, gap in span_gaps(rows):
             values["drawable"].append(gap)
+            for index in range(first, last+1):
+                if index in selected:
+                    selected[index]["drawable"] = gap
             if any(f.keyframe for f in rows[first:last+1]):
                 values["sync_gap"].append(gap)
+        self.pairs.extend((selected[i], selected[j]) for i, j in pairs)
         for _, added, recovery in drawable_recovery(rows):
             if added is not None:
                 values["added_age"].append(added)
@@ -144,6 +155,7 @@ class MotionPool:
                                       for name, values in self.tagged.items()})
         return dict(blocks=self.blocks, seconds=round(self.seconds, 3), inputs=self.inputs,
                     sync_inputs=len(self.samples.get("key_kB", ())),
+                    matched=paired_report(self.pairs),
                     presented=self.shown, drawable_fps=round(self.shown/self.seconds, 2),
                     mbps=round(self.size * 8 / self.seconds / 1e6, 2),
                     holds80=sum(g >= 80 for g in self.samples["drawable"]),
