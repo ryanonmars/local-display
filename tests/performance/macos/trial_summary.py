@@ -198,8 +198,14 @@ def gap_events(rows, steps, handoffs, captures):
         # include upstream or local scheduling, not just network transit.
         first_decode = rows[first].times.get("decode_start_us")
         prior = rows[first-1].times["presented_us"]
+        # First observed output on the same media clock. Even a later
+        # replacement was a candidate for the renderer. An input with no
+        # decoded picture (e.g. reference repair) cannot end starvation.
+        ready = min((r.times["decoded_us"] for r in rows[first:last+1]
+                     if "decoded_us" in r.times), default=None)
         yield dict(first=rows[first].sequence, last=rows[last].sequence, sync=syncs,
                    next_decode_start_ms=None if first_decode is None else (first_decode - prior) / 1000,
+                   first_decoded_ms=None if ready is None else (ready - prior) / 1000,
                    drawable_ms=round(gap, 3), between_complete=complete,
                    peak_and_input={k: (round(v, 3), seq) for k, (v, seq) in peaks.items()})
 
