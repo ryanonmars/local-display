@@ -37,24 +37,12 @@ pub struct DisplayMode {
 }
 
 impl DisplayMode {
-    /// The standard modes advertised by the first iPhone and iPad receiver.
-    pub fn supported_by_mobile_receiver(self) -> bool {
-        matches!(
-            (self.width, self.height),
-            (1280, 720) | (1920, 1080) | (2560, 1440)
-        ) && matches!(self.refresh_millihertz, 30_000 | 60_000)
-    }
-
-    /// Additional landscape modes require an explicit iPad extension offer.
-    pub fn supported_mobile_offer(self, ipad: bool, kind: SessionKind) -> bool {
-        self.supported_by_mobile_receiver()
-            || (ipad
-                && kind == SessionKind::Extend
-                && matches!(self.refresh_millihertz, 30_000 | 60_000)
-                && matches!(
-                    (self.width, self.height),
-                    (1600, 1200) | (2048, 1536) | (2732, 2048)
-                ))
+    /// Match a local preset list that supports every combination of dimensions
+    /// and refresh rates. A backend cannot override the wire allocation limits.
+    pub fn matches_presets(self, sizes: &[(u16, u16)], rates_millihertz: &[u32]) -> bool {
+        self.validate().is_ok()
+            && sizes.contains(&(self.width, self.height))
+            && rates_millihertz.contains(&self.refresh_millihertz)
     }
 
     /// Allocation limits for this protocol version, independent of hardware support.

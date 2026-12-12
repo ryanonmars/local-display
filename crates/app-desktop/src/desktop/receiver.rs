@@ -5,6 +5,7 @@ use super::{
 #[cfg(windows)]
 use crate::session::run_windows_receiver;
 use crate::session::{ReceiverProgress, Request, parse_address};
+use display_core::config::{DISPLAY_REFRESH_RATES, DISPLAY_RESOLUTIONS, supports_desktop_mode};
 use display_protocol::{DisplayMode, SessionKind, SessionStatistics};
 use gpui::{Context, Div, ElementId, FocusHandle, KeyDownEvent, Render, Window, div, prelude::*};
 #[cfg(windows)]
@@ -13,7 +14,16 @@ use std::{ffi::OsStr, net::SocketAddr, sync::Arc};
 use tokio::sync::watch;
 
 const MAX_ADDRESS_LENGTH: usize = 64;
-const MODES: [(u16, u16); 4] = [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+
+fn next_preset<T: Copy + PartialEq>(current: T, choices: &[T]) -> T {
+    choices
+        .iter()
+        .position(|&v| v == current)
+        .and_then(|i| choices.get(i + 1))
+        .or_else(|| choices.first())
+        .copied()
+        .unwrap_or(current)
+}
 
 #[derive(Clone, Debug)]
 pub(super) enum PeerSession {
@@ -41,8 +51,7 @@ pub(super) struct ReceiverControl {
     focus: FocusHandle,
     labels: Vec<String>,
     label: Option<String>,
-    mode: usize,
-    fps: u32,
+    mode: DisplayMode,
     stop: Option<watch::Sender<bool>>,
     notice: String,
     theme: display_core::config::Appearance,
@@ -57,7 +66,7 @@ enum Update {
 }
 
 impl ReceiverControl {
-    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+    pub(super) fn new(mode: DisplayMode, cx: &mut Context<Self>) -> Self {
         let mut receiver = Self {
             address: String::new(),
             routes: Vec::new(),
@@ -68,8 +77,7 @@ impl ReceiverControl {
             focus: cx.focus_handle(),
             labels: Vec::new(),
             label: None,
-            mode: 0,
-            fps: 60,
+            mode,
             stop: None,
             notice: String::new(),
             theme: Default::default(),
@@ -197,14 +205,13 @@ impl ReceiverControl {
         } else {
             self.routes.clone()
         };
-        let (width, height) = MODES[self.mode];
+        if !supports_desktop_mode(self.mode) {
+            self.fail("Choose a supported resolution and refresh rate.", cx);
+            return;
+        }
         let request = Request {
             kind,
-            mode: DisplayMode {
-                width,
-                height,
-                refresh_millihertz: self.fps * 1000,
-            },
+            mode: self.mode,
         };
         let (sender, mut updates) = watch::channel(Update::Progress(ReceiverProgress::Connecting));
         let stop = match begin(routes, peer, request, sender, cx) {
@@ -390,11 +397,7 @@ impl ReceiverControl {
     }
 
     pub(super) fn set_mode(&mut self, mode: DisplayMode) {
-        self.mode = MODES
-            .iter()
-            .position(|&(w, h)| w == mode.width && h == mode.height)
-            .unwrap_or(0);
-        self.fps = mode.refresh_millihertz / 1000;
+        self.mode = mode;
     }
 
     pub(super) fn set_theme(
@@ -472,7 +475,8 @@ impl Render for ReceiverControl {
             );
         } else if self.manual || self.notice.is_empty() {
             let focused = self.focus.is_focused(window);
-            let (width, height) = MODES[self.mode];
+            let (width, height) = (self.mode.width, self.mode.height);
+            let hz = f64::from(self.mode.refresh_millihertz) / 1000.0;
             let trust_buttons = self.labels.iter().enumerate().fold(
                 div().flex().flex_wrap().gap_2(),
                 |row, (index, label)| {
@@ -575,16 +579,22 @@ impl Render for ReceiverControl {
                                 .child(
                                     button("resolution", format!("{width} × {height}"), &palette)
                                         .on_click(cx.listener(|view, _, _, cx| {
-                                            view.mode = (view.mode + 1) % MODES.len();
+                                            let current = (view.mode.width, view.mode.height);
+                                            (view.mode.width, view.mode.height) =
+                                                next_preset(current, &DISPLAY_RESOLUTIONS);
                                             cx.notify();
                                         })),
                                 )
                                 .child(
-                                    button("refresh-rate", format!("{} Hz", self.fps), &palette)
-                                        .on_click(cx.listener(|view, _, _, cx| {
-                                            view.fps = 90 - view.fps;
+                                    button("refresh-rate", format!("{hz} Hz"), &palette).on_click(
+                                        cx.listener(|view, _, _, cx| {
+                                            view.mode.refresh_millihertz = next_preset(
+                                                view.mode.refresh_millihertz,
+                                                &DISPLAY_REFRESH_RATES,
+                                            );
                                             cx.notify();
-                                        })),
+                                        }),
+                                    ),
                                 ),
                         )
                         .child(div().flex().flex_wrap().gap_2().when(
@@ -637,6 +647,16 @@ impl Render for ReceiverControl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_receiver_cycles_exact_presets_including_fractional_rates() {
+        let rates = [30_000, 50_000, 59_940];
+        for (from, to) in [(30_000, 50_000), (50_000, 59_940), (59_940, 30_000)] {
+            assert_eq!(next_preset(from, &rates), to);
+        }
+        assert_eq!(next_preset((3840, 2160), &DISPLAY_RESOLUTIONS), (1280, 720));
+        assert_eq!(next_preset(59_940, &[]), 59_940);
+    }
 
     #[test]
     fn progress_preserves_the_negotiated_mode_even_when_events_are_coalesced() {

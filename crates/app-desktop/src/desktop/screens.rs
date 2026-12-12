@@ -1074,12 +1074,11 @@ impl Desktop {
             .enumerate()
             .filter(|(_, ((width, height), _))| {
                 !mobile
-                    || DisplayMode {
+                    || display_receiver::supports_standard_mobile_mode(DisplayMode {
                         width: *width,
                         height: *height,
                         refresh_millihertz: mode.refresh_millihertz,
-                    }
-                    .supported_by_mobile_receiver()
+                    })
             });
         design::segments(p).children(choices.map(|(i, ((width, height), (label, description)))| {
             let control = design::segment(

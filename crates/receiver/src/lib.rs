@@ -30,6 +30,17 @@ use tokio::{
 
 pub type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
+// Presence v1 conveys the ability to receive, without a list of modes.
+// The desktop picker and mobile sink must agree on the conservative presets.
+pub const MOBILE_REFRESH_RATES: [u32; 2] = [30_000, 60_000];
+
+pub fn supports_standard_mobile_mode(mode: DisplayMode) -> bool {
+    mode.matches_presets(
+        &[(1280, 720), (1920, 1080), (2560, 1440)],
+        &MOBILE_REFRESH_RATES,
+    )
+}
+
 #[derive(Clone, Copy)]
 pub struct Request {
     pub kind: SessionKind,

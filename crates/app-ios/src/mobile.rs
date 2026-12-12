@@ -1,7 +1,10 @@
 use super::{Callbacks, video::NativeSink};
 use display_pairing::{PairedDevice, TrustStore, load_identity};
-use display_protocol::{DISPLAY_PORT, VERSION};
-use display_receiver::{ReceiverProgress, Request, SessionResult, run_with};
+use display_protocol::{DISPLAY_PORT, DisplayMode, SessionKind, VERSION};
+use display_receiver::{
+    MOBILE_REFRESH_RATES, ReceiverProgress, Request, SessionResult, run_with,
+    supports_standard_mobile_mode,
+};
 use display_transport::{
     Identity, PairedEndpoint, TrustedPeer, fingerprint, is_local_route,
     pairing::{self, APPROVAL_TIME, IncomingPairing},
@@ -36,6 +39,18 @@ pub(crate) struct Config {
     pub ipad: bool,
     pub auto_accept: bool,
     pub hardware_available: bool,
+}
+
+impl Config {
+    fn supports_offer(&self, kind: SessionKind, mode: DisplayMode) -> bool {
+        // Only an explicit iPad extension can select these additional modes.
+        const TABLET_EXTENSIONS: [(u16, u16); 3] = [(1600, 1200), (2048, 1536), (2732, 2048)];
+        self.hardware_available
+            && (supports_standard_mobile_mode(mode)
+                || (self.ipad
+                    && kind == SessionKind::Extend
+                    && mode.matches_presets(&TABLET_EXTENSIONS, &MOBILE_REFRESH_RATES)))
+    }
 }
 
 #[derive(Deserialize)]
@@ -286,7 +301,7 @@ async fn run_with_identity(
             Some(incoming) = offers.recv() => {
                 if session.is_some() || pending.is_some() || pairing.is_some() {
                     let _ = incoming.decision.send(OfferReply::Busy);
-                } else if !config.hardware_available || !incoming.offer.mode.supported_mobile_offer(config.ipad, incoming.offer.kind) {
+                } else if !config.supports_offer(incoming.offer.kind, incoming.offer.mode) {
                     let _ = incoming.decision.send(OfferReply::Unsupported);
                 } else if let Some((device, _)) = trust.get(&incoming.offer.pin) {
                     if auto {
@@ -512,6 +527,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tablet_modes_are_restricted_to_ipad_extension_offers() {
+        for (width, height, standard, tablet) in [
+            (1280, 720, true, false),
+            (1920, 1080, true, false),
+            (2560, 1440, true, false),
+            (1600, 1200, false, true),
+            (2048, 1536, false, true),
+            (2732, 2048, false, true),
+            (3840, 2160, false, false),
+        ] {
+            for refresh_millihertz in [30_000, 50_000, 60_000] {
+                let mode = DisplayMode {
+                    width,
+                    height,
+                    refresh_millihertz,
+                };
+                mode.validate().unwrap();
+                let supported_rate = refresh_millihertz != 50_000;
+                assert_eq!(
+                    supports_standard_mobile_mode(mode),
+                    supported_rate && standard
+                );
+                for ipad in [false, true] {
+                    let mut config = Config {
+                        path: PathBuf::new(),
+                        name: String::new(),
+                        ipad,
+                        hardware_available: true,
+                        auto_accept: true,
+                    };
+                    assert_eq!(
+                        config.supports_offer(SessionKind::Extend, mode),
+                        supported_rate && (standard || (ipad && tablet)),
+                    );
+                    assert_eq!(
+                        config.supports_offer(SessionKind::Mirror, mode),
+                        supported_rate && standard
+                    );
+                    config.hardware_available = false;
+                    assert!(!config.supports_offer(SessionKind::Extend, mode));
+                    assert!(!config.supports_offer(SessionKind::Mirror, mode));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pairing_routes_reject_nonlocal_or_invalid_addresses_and_bound_work() {
         let routes = [
             "192.168.1.19:123",
@@ -534,7 +596,6 @@ mod tests {
 mod integration {
     use super::*;
     use crate::video::VideoStatistics;
-    use display_protocol::{DisplayMode, SessionKind};
     use serde_json::Value;
     use std::ffi::c_void;
 
