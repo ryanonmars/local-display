@@ -16,6 +16,10 @@ pub const DISPLAY_RESOLUTIONS: [(u16, u16); 4] =
     [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
 pub const DISPLAY_REFRESH_RATES: [u32; 2] = [30_000, 60_000];
 
+pub fn supports_desktop_mode(mode: DisplayMode) -> bool {
+    mode.matches_presets(&DISPLAY_RESOLUTIONS, &DISPLAY_REFRESH_RATES)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Appearance {
@@ -100,10 +104,7 @@ impl Config {
             return Err(ConfigError::Version(self.version));
         }
         validate_name(&self.device_name)?;
-        let mode = self.default_mode;
-        if !DISPLAY_RESOLUTIONS.contains(&(mode.width, mode.height))
-            || !DISPLAY_REFRESH_RATES.contains(&mode.refresh_millihertz)
-        {
+        if !supports_desktop_mode(self.default_mode) {
             return Err(ConfigError::InvalidMode);
         }
         Ok(())

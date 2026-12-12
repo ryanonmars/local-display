@@ -126,7 +126,7 @@ impl Desktop {
             .available
             .get(&pin)
             .is_some_and(|device| device.os.is_mobile())
-            && !self.mode.supported_by_mobile_receiver()
+            && !display_receiver::supports_standard_mobile_mode(self.mode)
         {
             self.mode.width = 1920;
             self.mode.height = 1080;

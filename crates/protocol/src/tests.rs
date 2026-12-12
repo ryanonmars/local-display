@@ -2,24 +2,24 @@ use super::*;
 use std::io::Cursor;
 
 #[test]
-fn tablet_modes_are_restricted_to_ipad_extension_offers() {
-    for (width, height) in [(1600, 1200), (2048, 1536), (2732, 2048)] {
-        for refresh_millihertz in [30_000, 60_000] {
-            let mode = DisplayMode {
-                width,
-                height,
-                refresh_millihertz,
-            };
-            mode.validate().unwrap();
-            assert!(mode.supported_mobile_offer(true, SessionKind::Extend));
-            assert!(!mode.supported_mobile_offer(false, SessionKind::Extend));
-            assert!(!mode.supported_mobile_offer(true, SessionKind::Mirror));
-            let unsupported = DisplayMode {
-                refresh_millihertz: 50_000,
-                ..mode
-            };
-            assert!(!unsupported.supported_mobile_offer(true, SessionKind::Extend));
-        }
+fn local_presets_are_exact_and_cannot_exceed_wire_limits() {
+    let sizes = [(1440, 900), (1680, 1050), (1441, 900), (4096, 4096)];
+    let rates = [50_000, 59_940, 120_000];
+    for (width, height, refresh_millihertz, supported) in [
+        (1440, 900, 50_000, true),
+        (1680, 1050, 59_940, true),
+        (1680, 1050, 60_000, false),
+        (1440, 1050, 50_000, false),
+        (1441, 900, 50_000, false),
+        (4096, 4096, 50_000, false),
+        (1440, 900, 120_000, false),
+    ] {
+        let mode = DisplayMode {
+            width,
+            height,
+            refresh_millihertz,
+        };
+        assert_eq!(mode.matches_presets(&sizes, &rates), supported, "{mode:?}");
     }
 }
 

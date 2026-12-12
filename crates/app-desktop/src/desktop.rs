@@ -175,7 +175,9 @@ impl Desktop {
                 #[cfg(target_os = "macos")]
                 hosting: Some(cx.new(|cx| hosting::Hosting::new(window, cx))),
                 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
-                receiver: Some(cx.new(receiver::ReceiverControl::new)),
+                receiver: Some(
+                    cx.new(|cx| receiver::ReceiverControl::new(this.config.default_mode, cx)),
+                ),
                 ..Live::default()
             });
             #[cfg(target_os = "macos")]
@@ -194,7 +196,6 @@ impl Desktop {
             if let Some(receiver) = this.receiver() {
                 receiver.update(cx, |view, cx| {
                     view.set_theme(this.config.appearance, cx);
-                    view.set_mode(this.config.default_mode);
                 });
                 cx.observe(&receiver, |view, _, cx| {
                     view.record_latest_report(cx);
@@ -257,9 +258,7 @@ impl Desktop {
         }
         if !self.trusted.contains_key(&offer.pin)
             || self.receiver().is_none()
-            || !display_core::config::DISPLAY_RESOLUTIONS
-                .contains(&(offer.mode.width, offer.mode.height))
-            || !display_core::config::DISPLAY_REFRESH_RATES.contains(&offer.mode.refresh_millihertz)
+            || !display_core::config::supports_desktop_mode(offer.mode)
         {
             let _ = answer.send(OfferReply::Unsupported);
             return;
