@@ -20,6 +20,7 @@ REGIONS = ("light", "dark", "photo", "motion")
 PROFILES = {
     "average": (0, 1, 1, "stock"),
     "offline": (0, 1, 1, "offline"),
+    "sparse": (0, 1, 1, "sparse"),
     "cap100": (100, 1.5, 1, "stock"),
     "cap100x2": (100, 2, 1, "stock"),
     "cap150": (150, 1.5, 1, "stock"),
@@ -142,11 +143,15 @@ def measure(root, arm, height, frames):
     keys = [r for r in results[1:] if int(r["key"])]
     sizes = [int(r["bytes"]) for r in results]
     peak_100ms = max(sum(sizes[i:i+6]) for i in range(len(sizes)-5)) / 1000
-    print(f"{height} {arm.name} peak_100ms_kB={peak_100ms:.1f} sync={len(keys)} sync_kB_med={statistics.median(int(r['bytes']) for r in keys)/1000:.1f}"
+    sync_size = f"{statistics.median(int(r['bytes']) for r in keys)/1000:.1f}" if keys else "unavailable"
+    print(f"{height} {arm.name} peak_100ms_kB={peak_100ms:.1f} sync={len(keys)} sync_kB_med={sync_size}"
           f" delivered={len(results)}/{frames} dropped={frames-len(results)} stream_Mbps={sum(int(r['bytes']) for r in results)*8*FPS/frames/1e6:.2f}", flush=True)
     for region in REGIONS:
         score = f"{region}_ssim_Y"
         all_scores = sorted(r[score] for r in results)
+        if not keys:
+            print(f"  {region}: all_p05={all_scores[math.ceil(len(all_scores)*.05)-1]:.5f}", flush=True)
+            continue
         print(f"  {region}: sync_Y_SSIM={statistics.median(r[score] for r in keys):.5f}"
               f" all_p05={all_scores[math.ceil(len(all_scores)*.05)-1]:.5f}"
               f" sync_Y_PSNR={statistics.median(r[f'{region}_psnr_y'] for r in keys):.2f}"

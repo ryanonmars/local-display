@@ -78,6 +78,13 @@ class MotionPool:
         self.inputs += len(rows)
         self.size += sum(r.size for r in rows)
         values = self.samples
+        for a, b in zip(rows, rows[1:]):
+            costs = timings(a, b, pulled, written)
+            for name in ("read", "write_call", "decode", "offered_to_draw", "gpu", "source"):
+                if costs[name] is not None:
+                    values[name].append(costs[name])
+                    if b.keyframe:
+                        values["key_" + name].append(costs[name])
         for r in rows:
             encode = pulled[r.capture][1]
             if encode:
@@ -87,6 +94,8 @@ class MotionPool:
             t = r.times
             if "presented_us" in t:
                 self.shown += 1
+                if "gpu_end_us" in t:
+                    values["gpu_end_to_present"].append(elapsed(t["gpu_end_us"], t["presented_us"]))
                 until_drawable = elapsed(t.get("decode_start_us"), t["presented_us"])
                 if until_drawable is None:
                     raise ValueError("missing decode start for shown frame")
@@ -119,6 +128,7 @@ class MotionPool:
                               tagged={name: dict(n=len(values), ms=distribution(values))
                                       for name, values in self.tagged.items()})
         return dict(blocks=self.blocks, seconds=round(self.seconds, 3), inputs=self.inputs,
+                    sync_inputs=len(self.samples.get("key_kB", ())),
                     presented=self.shown, drawable_fps=round(self.shown/self.seconds, 2),
                     mbps=round(self.size * 8 / self.seconds / 1e6, 2),
                     holds80=sum(g >= 80 for g in self.samples["drawable"]),
@@ -248,7 +258,8 @@ def summarize(run, trim=2, pools=None):
             modes = [fields(line).get("realtime") for line in log
                      if "vt_schedule realtime=" in line and "verified=1" in line]
         validate_order(phases, settings, pulled)
-        if modes != ["1"] + ["0" if p.rate == "offline" else "1" for p in phases]:
+        warmup = "0" if any(p.rate == "sparse" for p in phases) else "1"
+        if modes != [warmup] + ["0" if p.rate in ("offline", "sparse") else "1" for p in phases]:
             raise ValueError("missing or inconsistent VT scheduling readback")
         if (len(blocks) != 1 or phases[0].start < blocks[0][1]
                 or phases[-1].end > blocks[0][2]):

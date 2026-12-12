@@ -348,7 +348,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         fprintf(stderr, "Invalid encoder trial. Use a 1s or 2s session GOP with an optional capped rate.\n");
         return false;
     }
-    const uint32_t keyframeSeconds = _trial.fixedGOPSeconds ?: 1;
+    const uint32_t keyframeSeconds = _trial.sparse ? 60 : (_trial.fixedGOPSeconds ?: 1);
     const uint32_t averageBitrate = _trial.order && !_trial.capAtCreation && !_trial.lowLatency
         ? config.bitrate : _trial.bitrate;
 #else
@@ -417,7 +417,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
                                   kCFBooleanTrue)) return false;
 #ifdef LD_ENCODER_TRIAL
-    if (_trial.compareOffline) {
+    if (_trial.compareSync &&
+        (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                  (__bridge CFTypeRef)@(config.fps * keyframeSeconds)) ||
+         !encoder_property_matches(_encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
+                                  (__bridge CFTypeRef)@(keyframeSeconds)))) return false;
+    if (_trial.compareOffline || _trial.compareSync) {
         if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
                                       realTime ? kCFBooleanTrue : kCFBooleanFalse)) return false;
         fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime);
@@ -858,9 +863,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             return;
         }
         forceIDR = true;
-        fprintf(stderr, "gop_trial phase=%d start_frame_id=%llu gop_seconds=1 rate=%s restart_us=%llu\n",
-                _trial.phase, (unsigned long long)trialFrameID,
-                _trial.offline ? "offline" : _trial.lowLatency ? "lowlat" : _trial.capAtCreation ? "capped" : "average",
+        fprintf(stderr, "gop_trial phase=%d start_frame_id=%llu gop_seconds=%d rate=%s restart_us=%llu\n",
+                _trial.phase, (unsigned long long)trialFrameID, _trial.sparse ? 60 : 1,
+                _trial.sparse ? "sparse" : _trial.offline ? "offline" : _trial.lowLatency ? "lowlat" : _trial.capAtCreation ? "capped" : "average",
                 (unsigned long long)((ld_media_monotonic_ns() - started) / 1000));
     }
     // Measure actual autonomous sync cadence. A second timer forcing a

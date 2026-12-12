@@ -15,6 +15,7 @@ typedef struct {
     uint32_t blockSeconds;
     bool compareLowLatency, lowLatency;
     bool compareOffline, offline;
+    bool compareSync, sparse;
 } LDEncoderTrial;
 
 // Decimal-only parameters, bounded before multiplying by a bitrate or duration.
@@ -39,22 +40,25 @@ static LDEncoderTrial ld_encoder_trial(uint32_t fps, uint32_t bitrate) {
     // Test only the VT scheduling hint. Keep the app's real-time admission
     // limits, capture cadence, no-reorder setting, rate and GOP unchanged.
     bool offline = cap && !strcmp(cap, "offline");
+    bool sparse = cap && !strcmp(cap, "sparse");
     uint32_t window = ld_trial_uint("LOCAL_DISPLAY_TRIAL_WINDOW_MS", 100, 20, 1000);
     uint32_t peak = ld_trial_uint("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT", 150, 100, 400);
     uint32_t target = ld_trial_uint("LOCAL_DISPLAY_TRIAL_TARGET_BPS", bitrate, 1000000, 150000000);
     const char *order = getenv("LOCAL_DISPLAY_TRIAL_ORDER");
     uint32_t duration = ld_trial_uint("LOCAL_DISPLAY_TRIAL_SECONDS", 20, 12, 60);
-    if (order && (!path || path[0] != '/' || !duration || (!capAtCreation && !low && !offline) || seconds != 1 ||
+    if (order && (!path || path[0] != '/' || !duration || (!capAtCreation && !low && !offline && !sparse) || seconds != 1 ||
                   (strcmp(order, "ABBA") && strcmp(order, "BAAB")))) seconds = -1;
-    if (!window || !peak || !target || (cap && !capAtCreation && !low && !offline) ||
+    if (!window || !peak || !target || (cap && !capAtCreation && !low && !offline && !sparse) ||
+        (sparse && seconds != 1) ||
         (cap && seconds <= 0) || (low && !order) ||
         (!capAtCreation && (getenv("LOCAL_DISPLAY_TRIAL_WINDOW_MS") || getenv("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT"))) ||
-        (getenv("LOCAL_DISPLAY_TRIAL_TARGET_BPS") && (seconds <= 0 || offline))) seconds = -1;
+        (getenv("LOCAL_DISPLAY_TRIAL_TARGET_BPS") && (seconds <= 0 || offline || sparse))) seconds = -1;
     return (LDEncoderTrial){.startFile = path && path[0] == '/' ? path : NULL,
                             .fps = fps, .bitrate = target, .windowMs = window, .peakPercent = peak, .phase = -1, .fixedGOPSeconds = seconds,
                             .order = order, .blockSeconds = duration,
                             .compareLowLatency = low,
-                            .compareOffline = offline, .offline = offline && !order,
+                            .compareOffline = offline, .offline = sparse || (offline && !order),
+                            .compareSync = sparse, .sparse = sparse && !order,
                             .capAtCreation = capAtCreation && !order};
 }
 
@@ -80,8 +84,9 @@ static bool ld_trial_next_encoder(LDEncoderTrial *trial, uint64_t frameID) {
     if (trial->phase == (int)phase) return false;
     trial->phase = (int)phase;
     bool candidate = trial->order[phase] == 'B';
-    trial->capAtCreation = candidate && !trial->compareLowLatency && !trial->compareOffline;
-    trial->offline = candidate && trial->compareOffline;
+    trial->capAtCreation = candidate && !trial->compareLowLatency && !trial->compareOffline && !trial->compareSync;
+    trial->offline = trial->compareSync || (candidate && trial->compareOffline);
+    trial->sparse = trial->compareSync && candidate;
     trial->lowLatency = candidate && trial->compareLowLatency;
     return true;
 }

@@ -192,11 +192,13 @@ def run(args, directory, cycle, height, label, console):
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
-    if args.offline:
+    if args.sparse:
+        env["LOCAL_DISPLAY_GOP_SESSION_RATE"] = "sparse"
+    elif args.offline:
         env["LOCAL_DISPLAY_GOP_SESSION_RATE"] = "offline"
     if args.order:
         env.update(LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "start"),
-                   LOCAL_DISPLAY_GOP_SESSION_RATE="offline",
+                   LOCAL_DISPLAY_GOP_SESSION_RATE="sparse" if args.sparse else "offline",
                    LOCAL_DISPLAY_TRIAL_ORDER=args.order,
                    LOCAL_DISPLAY_TRIAL_SECONDS=str(args.seconds))
     if args.filler:
@@ -241,7 +243,7 @@ def run(args, directory, cycle, height, label, console):
     device_cmd(args, ["copy", "from"], ["--domain-type", "appDataContainer",
                "--domain-identifier", MOBILE, "--source", "Library/Caches/frame-pacing.csv",
                "--destination", str(output / "phone.csv")], timeout=60)
-    if args.offline and "vt_schedule realtime=0 verified=1" not in read(log):
+    if (args.offline or args.sparse) and "vt_schedule realtime=0 verified=1" not in read(log):
         raise RuntimeError("requested VT hint not confirmed")
     if args.interval and f"interval_percent={args.interval} " not in read(log):
         raise RuntimeError("capture gate not confirmed")
@@ -249,8 +251,8 @@ def run(args, directory, cycle, height, label, console):
     if args.order or args.filler:
         from trial_summary import summarize
         blocks = summarize(output)
-        if args.order and [b["policy"] for b in blocks] != [
-                "average" if k == "A" else "offline" for k in args.order]:
+        policies = ("offline", "sparse") if args.sparse else ("average", "offline")
+        if args.order and [b["policy"] for b in blocks] != [policies[k == "B"] for k in args.order]:
             raise ValueError("encoder order mismatch")
         if args.filler and not any(set(b.get("probes", {})) == {"even", "burst"} for b in blocks):
             raise ValueError("missing one or both filler probe arms")
@@ -284,6 +286,8 @@ def main():
                    help="Mobile per-stream receive credit within the stock connection budget")
     p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
+    p.add_argument("--sparse", action="store_true",
+                   help="60 s sync ceiling, VT scheduling hint off in both arms if --order is supplied")
     p.add_argument("--interval", choices=["90", "100"], help="Capture gate as a percentage of one refresh")
     arm = p.add_mutually_exclusive_group()
     arm.add_argument("--defaults", action="store_true", help="Use the current automatic sender policy")
@@ -292,6 +296,8 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.sparse and (args.defaults or args.offline or args.filler or args.gop != 1):
+        p.error("use --sparse alone or with --order")
     if args.defaults and (args.gop != 1 or args.interval):
         p.error("automatic policy cannot be combined with manual timing overrides")
     if args.order and (args.work not in STYLES or args.work == "static"

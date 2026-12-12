@@ -51,6 +51,21 @@ class MatrixTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "settings differ"):
                 persistent_trial.validate_order(phases, configs, pulled)
 
+    def test_sparse_trial_must_preserve_scheduling_hint_and_bit_budget(self):
+        phases = [gop_trial.Phase(str(i), i * 20, (i+1) * 20, 60 if p else 1,
+                                  "sparse" if p else "offline")
+                  for i, p in enumerate([True, False, False, True])]
+        configs = [{"window_ms": 0, "target_bps": 12000000} for _ in range(5)]
+        pulled = {p.start: (True, 1, 1) for p in phases}
+        persistent_trial.validate_order(phases, configs, pulled)
+        for i in (1, 4):
+            configs[i]["target_bps"] //= 2
+        with self.assertRaisesRegex(ValueError, "settings"):
+            persistent_trial.validate_order(phases, configs, pulled)
+        phases[0].gop = 1
+        with self.assertRaisesRegex(ValueError, "configuration"):
+            persistent_trial.validate_order(phases, configs, pulled)
+
     def test_unobservable_drawables_invalidate_comparison(self):
         report = dict(presented_us_count=10, offer_to_drawable_count=10, acquire_count=10,
                       submit_us_count=10, offer_to_draw_count=10, skipped_count=0,

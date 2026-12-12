@@ -32,19 +32,24 @@ def validate_order(phases, config, pulled):
     if len(phases) != 4 or len(config) != 5:
         raise ValueError("need a warm-up encoder and four fresh measured sessions")
     rates = [phase.rate for phase in phases]
-    candidate = next((r for r in rates if r in ("capped", "lowlat", "offline")), None)
-    if not candidate or rates not in (["average", candidate, candidate, "average"],
-                                      [candidate, "average", "average", candidate]):
+    baseline = "offline" if "sparse" in rates else "average"
+    candidate = "sparse" if "sparse" in rates else next(
+        (r for r in rates if r in ("capped", "lowlat", "offline")), None)
+    if not candidate or rates not in ([baseline, candidate, candidate, baseline],
+                                      [candidate, baseline, baseline, candidate]):
         raise ValueError("expected ABBA or BAAB")
     if max(p.end - p.start for p in phases) - min(p.end - p.start for p in phases) > 250_000_000:
         raise ValueError("block lengths differ by over 250 ms")
     for i, phase in enumerate(phases):
-        if phase.name != str(i) or phase.gop != 1 or (int(config[i+1]["window_ms"]) > 0) != (phase.rate == "capped"):
+        expected_gop = 60 if phase.rate == "sparse" else 1
+        if phase.name != str(i) or phase.gop != expected_gop or (int(config[i+1]["window_ms"]) > 0) != (phase.rate == "capped"):
             raise ValueError("encoder configuration differs from phase marker")
         if not pulled.get(phase.start) or not pulled[phase.start][0]:
             raise ValueError("missing sync frame after encoder restart")
     if config[1] != config[4] or config[2] != config[3]:
         raise ValueError("repeated encoder settings differ")
+    if candidate == "sparse" and any(c != config[0] for c in config[1:]):
+        raise ValueError("sync experiment changed rate settings")
 
 
 def validate_outcomes(report):
