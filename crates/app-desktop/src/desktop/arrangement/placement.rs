@@ -10,6 +10,8 @@ pub(super) struct Rect {
     pub height: f32,
 }
 
+pub(super) type Seam = ((f32, f32), (f32, f32));
+
 impl Rect {
     fn right(self) -> f32 {
         self.x + self.width
@@ -41,13 +43,31 @@ impl Rect {
     }
 
     fn touches(self, other: Self) -> bool {
-        // Respect existing monitor arrangements with short pointer crossings.
-        // The larger snap target is for the new docking edge only.
-        let horizontal = overlap(self.x, self.right(), other.x, other.right()) >= 1. - EDGE_EPSILON
-            && (same_edge(self.y, other.bottom()) || same_edge(self.bottom(), other.y));
-        let vertical = overlap(self.y, self.bottom(), other.y, other.bottom()) >= 1. - EDGE_EPSILON
-            && (same_edge(self.x, other.right()) || same_edge(self.right(), other.x));
-        horizontal || vertical
+        self.shared_edge(other).is_some()
+    }
+
+    // Respect existing monitor arrangements with short pointer crossings.
+    // The larger snap target is for the new docking edge only.
+    pub(super) fn shared_edge(self, other: Self) -> Option<Seam> {
+        if overlap(self.x, self.right(), other.x, other.right()) >= 1. - EDGE_EPSILON
+            && (same_edge(self.y, other.bottom()) || same_edge(self.bottom(), other.y))
+        {
+            let y = self.y.max(other.y);
+            Some((
+                (self.x.max(other.x), y),
+                (self.right().min(other.right()), y),
+            ))
+        } else if overlap(self.y, self.bottom(), other.y, other.bottom()) >= 1. - EDGE_EPSILON
+            && (same_edge(self.x, other.right()) || same_edge(self.right(), other.x))
+        {
+            let x = self.x.max(other.x);
+            Some((
+                (x, self.y.max(other.y)),
+                (x, self.bottom().min(other.bottom())),
+            ))
+        } else {
+            None
+        }
     }
 }
 
@@ -70,7 +90,7 @@ impl Edge {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Snap {
     pub rect: Rect,
-    pub seam: ((f32, f32), (f32, f32)),
+    pub seam: Seam,
 }
 
 /// Finds a shared edge near the requested origin without moving any other
@@ -106,11 +126,11 @@ pub(super) fn nearest_snap(
             if preferred.is_some_and(|preferred| edge != preferred) {
                 continue;
             }
-            let (fixed, seam_line) = match edge {
-                Edge::Left => (anchor.x - original.width, anchor.x),
-                Edge::Right => (anchor.right(), anchor.right()),
-                Edge::Top => (anchor.y - original.height, anchor.y),
-                Edge::Bottom => (anchor.bottom(), anchor.bottom()),
+            let fixed = match edge {
+                Edge::Left => anchor.x - original.width,
+                Edge::Right => anchor.right(),
+                Edge::Top => anchor.y - original.height,
+                Edge::Bottom => anchor.bottom(),
             };
             let (length, target) = if edge.vertical() {
                 (original.height, desired.1)
@@ -159,12 +179,8 @@ pub(super) fn nearest_snap(
                 {
                     continue;
                 }
-                let from = start.max(offset);
-                let to = end.min(offset + length);
-                let seam = if edge.vertical() {
-                    ((seam_line, from), (seam_line, to))
-                } else {
-                    ((from, seam_line), (to, seam_line))
+                let Some(seam) = rect.shared_edge(anchor) else {
+                    continue;
                 };
                 best = Some(Snap { rect, seam });
                 best_distance = distance;
