@@ -4,6 +4,7 @@
 //! cargo test --locked -p display-transport wireless_read_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_cursor_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport bounded_cursor_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport asymmetric_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -15,7 +16,7 @@
 //! AckGate keeps stock QUIC settings and delays releasing a writer slot
 //! during sustained ACK silence, allowing late raw captures to supersede.
 //! Receipts and ReadGate return one sequence number per complete frame on
-//! a test-only reverse QUIC stream. Only ReadGate budgets unread frames.
+//! a test-only reverse QUIC stream. Gated arms budget unread frames.
 
 use super::*;
 use std::{cell::Cell, collections::VecDeque};
@@ -69,6 +70,8 @@ enum Fault {
     Burst,
     LoseOne,
     Blackout(u32),
+    ForwardBlackout(u32),
+    ReverseBlackout(u32),
     BurstBlackout(u32),
     ReaderPause(u32),
 }
@@ -76,8 +79,21 @@ enum Fault {
 impl Fault {
     fn duration(self) -> Duration {
         match self {
-            Self::Blackout(ms) | Self::BurstBlackout(ms) | Self::ReaderPause(ms) => MS * ms,
+            Self::Blackout(ms)
+            | Self::ForwardBlackout(ms)
+            | Self::ReverseBlackout(ms)
+            | Self::BurstBlackout(ms)
+            | Self::ReaderPause(ms) => MS * ms,
             _ => Duration::ZERO,
+        }
+    }
+
+    fn blocks(self, forward: bool) -> bool {
+        match self {
+            Self::Blackout(_) | Self::BurstBlackout(_) => true,
+            Self::ForwardBlackout(_) => forward,
+            Self::ReverseBlackout(_) => !forward,
+            _ => false,
         }
     }
 
@@ -98,7 +114,7 @@ impl Fault {
 }
 
 // Shape the forward path only. Replies pass through immediately. Drop at
-// proxy ingress in both directions during blackouts. Keep pre-event packets
+// proxy ingress in the specified directions. Keep pre-event packets
 // already on the simulated link. No modification of OS networking or traffic.
 async fn relay(
     socket: &UdpSocket,
@@ -128,8 +144,7 @@ async fn relay(
         let now = Instant::now();
         if let Some(t) = onset.get()
             && now >= t
-            && ((matches!(fault, Fault::Blackout(_) | Fault::BurstBlackout(_))
-                && now < t + fault.duration())
+            && ((fault.blocks(source == host) && now < t + fault.duration())
                 || matches!(fault, Fault::LoseOne)
                     && source == host
                     && count > 512
@@ -165,6 +180,20 @@ fn latest_raw_source_is_never_early_and_includes_the_final_static_picture() {
         assert_eq!(latest(due(index) - Duration::from_nanos(1), 200), index - 1);
     }
     assert_eq!(latest(Duration::from_secs(8), 200), 200);
+}
+
+#[test]
+fn interruption_direction_does_not_affect_the_opposite_path() {
+    for (fault, expected) in [
+        (Fault::ReaderPause(300), [false, false]),
+        (Fault::ForwardBlackout(300), [true, false]),
+        (Fault::ReverseBlackout(300), [false, true]),
+        (Fault::Blackout(300), [true, true]),
+        (Fault::BurstBlackout(300), [true, true]),
+    ] {
+        assert_eq!(fault.duration(), 300 * MS);
+        assert_eq!([fault.blocks(true), fault.blocks(false)], expected);
+    }
 }
 
 #[test]
@@ -438,7 +467,9 @@ fn report(
             assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
         }
         Fault::LoseOne => assert_eq!(dropped, 1),
-        Fault::Blackout(_) => assert!(dropped > 0),
+        Fault::Blackout(_) | Fault::ForwardBlackout(_) | Fault::ReverseBlackout(_) => {
+            assert!(dropped > 0);
+        }
     }
     if window.gated() {
         assert!(backlog <= READ_BUDGET);
@@ -717,20 +748,42 @@ async fn bounded_cursor_recovery() {
     compare(&[Window::Cursor1024, Window::Cursor1024Bounded]).await;
 }
 
+// Reverse loss removes both receipt feedback and transport ACKs. Comparing
+// the two arms measures the incremental effect of gating under that fault.
+#[tokio::test]
+#[ignore = "local-only one-way interruption with media and independent cursor"]
+async fn asymmetric_recovery() {
+    compare_faults(
+        &[Window::Cursor1024, Window::Cursor1024Bounded],
+        [100, 300, 600]
+            .into_iter()
+            .flat_map(|ms| [Fault::ForwardBlackout(ms), Fault::ReverseBlackout(ms)]),
+    )
+    .await;
+}
+
 async fn compare(policies: &[Window]) {
+    compare_faults(
+        policies,
+        [
+            Fault::Clean,
+            Fault::Burst,
+            Fault::LoseOne,
+            Fault::Blackout(100),
+            Fault::Blackout(300),
+            Fault::Blackout(600),
+            Fault::ReaderPause(300),
+            Fault::BurstBlackout(300),
+        ],
+    )
+    .await;
+}
+
+async fn compare_faults(policies: &[Window], faults: impl IntoIterator<Item = Fault>) {
     println!(
         "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms,waits,held_ms,timeouts"
     );
-    for fault in [
-        Fault::Clean,
-        Fault::Burst,
-        Fault::LoseOne,
-        Fault::Blackout(100),
-        Fault::Blackout(300),
-        Fault::Blackout(600),
-        Fault::ReaderPause(300),
-        Fault::BurstBlackout(300),
-    ] {
+    for fault in faults {
         if matches!(fault, Fault::BurstBlackout(_)) && !policies.iter().any(|w| w.motion()) {
             continue;
         }
