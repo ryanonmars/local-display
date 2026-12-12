@@ -2,6 +2,7 @@
 //! cargo test --locked -p display-transport wireless_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_ack_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_read_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport wireless_cursor_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -36,6 +37,8 @@ enum Window {
     AckGate,
     Receipts,
     ReadGate,
+    Cursor512,
+    Cursor1024,
 }
 
 const READ_BUDGET: usize = 4;
@@ -43,6 +46,10 @@ const READ_BUDGET: usize = 4;
 impl Window {
     fn receipts(self) -> bool {
         matches!(self, Self::Receipts | Self::ReadGate)
+    }
+
+    fn motion(self) -> bool {
+        matches!(self, Self::Cursor512 | Self::Cursor1024)
     }
 }
 
@@ -52,13 +59,14 @@ enum Fault {
     Burst,
     LoseOne,
     Blackout(u32),
+    BurstBlackout(u32),
     ReaderPause(u32),
 }
 
 impl Fault {
     fn duration(self) -> Duration {
         match self {
-            Self::Blackout(ms) | Self::ReaderPause(ms) => MS * ms,
+            Self::Blackout(ms) | Self::BurstBlackout(ms) | Self::ReaderPause(ms) => MS * ms,
             _ => Duration::ZERO,
         }
     }
@@ -66,7 +74,7 @@ impl Fault {
     // One sync burst and 59 smaller deltas in place of 60 ordinary
     // markers. The offered byte budget is identical over that second.
     fn marker(self, raw: u64) -> (bool, usize) {
-        if matches!(self, Self::Burst) && (HZ..2 * HZ).contains(&raw) {
+        if matches!(self, Self::Burst | Self::BurstBlackout(_)) && (HZ..2 * HZ).contains(&raw) {
             const SAVED: usize = 10_315;
             if raw == HZ {
                 (true, BYTES + (HZ as usize - 1) * SAVED)
@@ -110,7 +118,8 @@ async fn relay(
         let now = Instant::now();
         if let Some(t) = onset.get()
             && now >= t
-            && ((matches!(fault, Fault::Blackout(_)) && now < t + fault.duration())
+            && ((matches!(fault, Fault::Blackout(_) | Fault::BurstBlackout(_))
+                && now < t + fault.duration())
                 || matches!(fault, Fault::LoseOne)
                     && source == host
                     && count > 512
@@ -414,8 +423,8 @@ fn report(
     }
     match fault {
         Fault::Clean | Fault::ReaderPause(_) => assert_eq!(dropped, 0),
-        Fault::Burst => {
-            assert_eq!(dropped, 0);
+        Fault::Burst | Fault::BurstBlackout(_) => {
+            assert_eq!(dropped == 0, matches!(fault, Fault::Burst));
             assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
         }
         Fault::LoseOne => assert_eq!(dropped, 1),
@@ -467,13 +476,135 @@ fn report(
     );
 }
 
-async fn trial(fault: Fault, window: Window) {
-    let a = Identity::generate().unwrap();
-    let b = Identity::generate().unwrap();
+// Drive the negotiated cursor implementation without moving the OS pointer.
+// The shape channel is opened first here, so wait for its first revision
+// before allowing the media reader to accept another unidirectional stream.
+async fn with_motion(
+    host: &PeerConnection,
+    receiver: &PeerConnection,
+    start: Instant,
+    fault: Fault,
+    window: Window,
+    transfer: impl Future<Output = ()>,
+) {
+    use cursor::{Event, Position, Shape};
+    assert!(host.supports_cursor() && receiver.supports_cursor());
+    let mut stream = host.open_video().await.unwrap();
+    let mut shape = Shape {
+        revision: 1,
+        width: 32,
+        height: 32,
+        geometry: [0.02, 0.03, 0.01, 0.015],
+        rgba: vec![128; 4096],
+    };
+    cursor::write_shape(&mut stream, &shape).await.unwrap();
+    let mut revision = 0;
+    let mut visible = false;
+    let mut newest = 0;
+    let mut age = Vec::new();
+    let mut arrivals = Vec::new();
+    let (sender, ready) = tokio::sync::oneshot::channel();
+    let mut first = Some(sender);
+    let step = 8 * MS;
+    let resume = start + WARMUP + fault.duration();
+    let mut recovered = None;
+    let listener = cursor::receive(receiver, |event| match event {
+        Event::Shape(s) => {
+            assert_eq!(s.revision, revision + 1);
+            revision = s.revision;
+            if let Some(notify) = first.take() {
+                notify.send(()).unwrap();
+            }
+        }
+        Event::Position(p) => {
+            visible = p.visible;
+            if visible {
+                assert_eq!(p.revision, revision);
+                assert!(p.sequence > newest);
+                newest = p.sequence;
+                let now = Instant::now();
+                let scheduled = start + step * (p.sequence - 1) as u32;
+                assert!(now >= scheduled);
+                age.push(now - scheduled);
+                arrivals.push(now);
+                if scheduled >= resume {
+                    recovered.get_or_insert(now - resume);
+                }
+            }
+        }
+    });
+    let positions = async {
+        let mut next = 0u32;
+        let mut changed = false;
+        let mut hides = 0;
+        while hides < 3 {
+            sleep_until(start + next * step).await;
+            let tick = (start.elapsed().as_millis() / step.as_millis()) as u32;
+            let delay = tick * step;
+            if !changed && delay >= WARMUP {
+                shape.revision = 2;
+                shape.rgba.fill(224);
+                cursor::write_shape(&mut stream, &shape).await.unwrap();
+                changed = true;
+            }
+            let show = start + delay < resume + 1100 * MS;
+            if !show {
+                hides += 1;
+            }
+            cursor::send_position(
+                host,
+                Position {
+                    sequence: u64::from(tick) + 1,
+                    revision: if changed { 2 } else { 1 },
+                    visible: show,
+                    x: tick.wrapping_mul(1543) as u16,
+                    y: tick.wrapping_mul(3011) as u16,
+                },
+            )
+            .unwrap();
+            next = tick + 1;
+        }
+    };
+    tokio::select! {
+        result = listener => panic!("cursor receiver stopped early: {result:?}"),
+        _ = async {
+            ready.await.unwrap();
+            assert!(Instant::now() < start);
+            tokio::join!(positions, transfer);
+        } => {}
+    }
+    assert_eq!(revision, 2);
+    assert!(!visible, "stale pointer after exit");
+    assert!(age.len() >= 2);
+    let gap = arrivals.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    println!(
+        "cursor {fault:?} {window:?} updates={} scheduled_age_p50_p95_p99_max_ms={:.2}/{:.2}/{:.2}/{:.2} gap_ms={:.2} fresh_ms={:.2}",
+        age.len(),
+        ms(percentile(&age, 50)),
+        ms(percentile(&age, 95)),
+        ms(percentile(&age, 99)),
+        ms(percentile(&age, 100)),
+        ms(gap),
+        ms(recovered.unwrap())
+    );
+}
+
+fn peers(a: &Identity, b: &Identity, window: Window) -> (PairedEndpoint, PairedEndpoint) {
+    if window.motion() {
+        let cert = a.certificate_der();
+        let receiver = PairedEndpoint::bind_cursor_with_credit(
+            "127.0.0.1:0".parse().unwrap(),
+            b,
+            &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
+            matches!(window, Window::Cursor1024),
+        )
+        .unwrap();
+        return (with_cursor(a, b), receiver);
+    }
     let cert = b.certificate_der();
     let host = PairedEndpoint::bind_with_transport(
         "127.0.0.1:0".parse().unwrap(),
-        &a,
+        a,
         &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
         &[STATISTICS_ALPN, ALPN],
         |config| {
@@ -483,7 +614,15 @@ async fn trial(fault: Fault, window: Window) {
         },
     )
     .unwrap();
-    let receiver = endpoint(&b, &a);
+    (host, endpoint(b, a))
+}
+
+async fn trial(fault: Fault, window: Window) {
+    let (host, receiver) = peers(
+        &Identity::generate().unwrap(),
+        &Identity::generate().unwrap(),
+        window,
+    );
     let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let onset = Cell::new(None);
     let dropped = Cell::new(0);
@@ -498,29 +637,36 @@ async fn trial(fault: Fault, window: Window) {
     let run = async {
         let (h, r) =
             tokio::try_join!(host.connect(proxy.local_addr().unwrap()), receiver.accept()).unwrap();
-        let start = Instant::now() + 20 * MS;
+        let start = Instant::now() + if window.motion() { 100 * MS } else { 20 * MS };
         onset.set(Some(start + WARMUP));
-        let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
-        let (tx, rx) = mpsc::channel(2);
-        let credit = Semaphore::new(READ_BUDGET);
-        let gate = matches!(window, Window::ReadGate).then_some(&credit);
-        let (admitted, writer, samples, received) = tokio::join!(
-            admit(start, last, tx, gate),
-            write(&h, fault, window, rx),
-            read(&r, fault, last, start, window),
-            receipts(&h, window, &credit),
-        );
-        assert_eq!(received, if window.receipts() { samples.len() } else { 0 });
-        assert_eq!(credit.available_permits(), READ_BUDGET);
-        report(
-            start,
-            fault,
-            dropped.get(),
-            window,
-            writer,
-            &admitted,
-            &samples,
-        );
+        let transfer = async {
+            let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
+            let (tx, rx) = mpsc::channel(2);
+            let credit = Semaphore::new(READ_BUDGET);
+            let gate = matches!(window, Window::ReadGate).then_some(&credit);
+            let (admitted, writer, samples, received) = tokio::join!(
+                admit(start, last, tx, gate),
+                write(&h, fault, window, rx),
+                read(&r, fault, last, start, window),
+                receipts(&h, window, &credit),
+            );
+            assert_eq!(received, if window.receipts() { samples.len() } else { 0 });
+            assert_eq!(credit.available_permits(), READ_BUDGET);
+            report(
+                start,
+                fault,
+                dropped.get(),
+                window,
+                writer,
+                &admitted,
+                &samples,
+            );
+        };
+        if window.motion() {
+            with_motion(&h, &r, start, fault, window, transfer).await;
+        } else {
+            transfer.await;
+        }
         h.close();
     };
     tokio::select! {
@@ -547,6 +693,12 @@ async fn wireless_read_recovery() {
     compare(&[Window::Stock, Window::Receipts, Window::ReadGate]).await;
 }
 
+#[tokio::test]
+#[ignore = "local-only media burst and independent cursor experiment"]
+async fn wireless_cursor_recovery() {
+    compare(&[Window::Cursor512, Window::Cursor1024]).await;
+}
+
 async fn compare(policies: &[Window]) {
     println!(
         "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms,waits,held_ms,timeouts"
@@ -559,8 +711,14 @@ async fn compare(policies: &[Window]) {
         Fault::Blackout(300),
         Fault::Blackout(600),
         Fault::ReaderPause(300),
+        Fault::BurstBlackout(300),
     ] {
-        if matches!(fault, Fault::ReaderPause(_)) && !policies.iter().any(|w| w.receipts()) {
+        if matches!(fault, Fault::BurstBlackout(_)) && !policies.iter().any(|w| w.motion()) {
+            continue;
+        }
+        if matches!(fault, Fault::ReaderPause(_))
+            && !policies.iter().any(|w| w.receipts() || w.motion())
+        {
             continue;
         }
         for &window in policies.iter().chain(policies.iter().rev()) {
