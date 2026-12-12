@@ -94,8 +94,26 @@ pub(super) async fn send(
         let mut visible_moves = 0_u64;
         let mut hide_retries = HideRetries::default();
         loop {
-            ticks.tick().await;
+            let _deadline = ticks.tick().await;
+            #[cfg(debug_assertions)]
+            let timer_late = _deadline.elapsed();
+            #[cfg(debug_assertions)]
+            let poll = Instant::now();
             let location = native::location(display);
+            // This synchronous query shares a task with video writes.
+            // Record timing only. No cursor coordinates or image data.
+            #[cfg(debug_assertions)]
+            {
+                let duration = poll.elapsed();
+                if duration.max(timer_late) >= Duration::from_millis(8) {
+                    tracing::trace!(
+                        target: "display_desktop::session::host",
+                        timer_late_us = timer_late.as_micros() as u64,
+                        location_us = duration.as_micros() as u64,
+                        "host slow cursor tick"
+                    );
+                }
+            }
             if location.is_some() && !inside.get() {
                 entry.set(entry.get() + 1);
             }

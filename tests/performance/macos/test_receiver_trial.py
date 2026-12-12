@@ -56,12 +56,18 @@ class ReceiverTrials(unittest.TestCase):
                 "macOS sender settings interval_percent=90 send_queue_capacity=1\n"
                 "gop_trial configured target_bps=6000000 window_ms=0 peak_percent=0\n"
                 "host network cpu_one_core_millipercent=22210 resident_bytes=2097152 rtt_ms=9.18\n"
-                "remote receiver statistics resident_bytes: Some(4194304)\n")
+                "remote receiver statistics resident_bytes: Some(4194304)\n"
+                "host pulled encoded frame frame_id=1000000 pulled_ns=4010000 encode_us=3000\n"
+                "host wrote media frame frame_id=1000000 capture_to_write_start_us=3810\n"
+                "host slow cursor tick timer_late_us=9000 location_us=17\n")
             self.assertEqual(settings(run), ("1280x720 at 60 Hz, mirror=no", 90, 1, 6000000))
             result = resources(run)
             self.assertEqual(result["host_one_core_pct"]["first"], 22.21)
             self.assertEqual(result["host_mib"]["first"], 2)
             self.assertEqual(result["receiver_mib"]["last"], 4)
+            self.assertEqual(result["capture_to_pull_less_encode_us"]["last"], 10)
+            self.assertEqual(result["pull_to_write_start_us"]["first"], 800)
+            self.assertEqual(result["slow_timer_late_us"]["first"], 9000)
             self.assertNotIn("system_gpu_pct", result)
 
     def test_lease_must_be_new_and_exact(self):
