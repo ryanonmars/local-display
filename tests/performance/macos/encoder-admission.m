@@ -16,6 +16,11 @@
 @end
 
 @implementation AdmissionTestCapture
+- (bool)hasSyncCount:(int)count {
+    return _encoder && encoder_property_matches(_encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                                 (__bridge CFNumberRef)@(count));
+}
+
 - (bool)hasRealTimeHint:(bool)realtime {
     return _encoder && encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
                                                  realtime ? kCFBooleanTrue : kCFBooleanFalse);
@@ -241,13 +246,23 @@ static void check_prepared_encoder(void) {
     assert([automatic configureEncoder:config]);
     bool measured = measured_host_encoder(config) != NULL;
     assert([automatic hasRealTimeHint:!measured]);
+    assert([automatic hasSyncCount:60]);
     [automatic stop];
+
+    config.demand_refresh = true;
+    AdmissionTestCapture *feedback = [AdmissionTestCapture new];
+    assert([feedback configureEncoder:config]);
+    assert([feedback hasRealTimeHint:!measured]);
+    assert([feedback hasSyncCount:60] || (measured && [feedback hasSyncCount:18000]));
+    printf("demand sync verified=%d\n", [feedback hasSyncCount:18000]);
+    [feedback stop];
 
     // Simulate a different encoder being allocated by the driver. The
     // previous session must be discarded before any sample can reach it.
     AdmissionTestCapture *fallback = [AdmissionTestCapture new];
     assert([fallback configureEncoder:config measuredEncoder:CFSTR("unavailable-test-encoder")]);
     assert([fallback hasRealTimeHint:true]);
+    assert([fallback hasSyncCount:60]);
     [fallback stop];
     printf("PASS: prepared encoder realtime=%d, mismatched encoder fallback verified\n", !measured);
 }

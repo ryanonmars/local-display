@@ -168,7 +168,15 @@ async fn serve_session(
     let separate_cursor = kind == SessionKind::Extend
         && connection.supports_cursor()
         && super::cursor::available().await;
-    let (mut capture, ready) = CaptureWorker::new(kind, mode, local, separate_cursor)?;
+    let feedback = connection.supports_receipts();
+    // Opt-in during physical validation. Legacy receivers never depend on
+    // return traffic or lose their regular random access points.
+    let demand_refresh = feedback
+        && kind == SessionKind::Extend
+        && cfg!(debug_assertions)
+        && std::env::var("LOCAL_DISPLAY_TRIAL_DEMAND").as_deref() == Ok("1");
+    let (mut capture, ready) =
+        CaptureWorker::new(kind, mode, local, separate_cursor, demand_refresh)?;
     // Keep the media stream open through native cleanup, so a graceful stop is
     // visible on the control stream before the receiver sees the media end.
     let mut media = None;
@@ -244,7 +252,6 @@ async fn serve_session(
         // When negotiated, keep the capture reservation until the receiver
         // has consumed that access unit. Only ordinal metadata crosses this
         // channel. Backpressure reaches the latest raw surface, never a delta.
-        let feedback = connection.supports_receipts();
         let (tickets, mut pending) = mpsc::channel::<(u64, bool)>(8);
         let acknowledgements = async {
             let mut input = None;
@@ -529,6 +536,7 @@ impl CaptureWorker {
         mode: DisplayMode,
         local: bool,
         separate_cursor: bool,
+        demand_refresh: bool,
     ) -> SessionResult<(Self, Startup)> {
         let override_size = std::env::var("LOCAL_DISPLAY_SEND_QUEUE").ok();
         let queue_capacity = send_queue_capacity(kind, mode, override_size.as_deref());
@@ -580,6 +588,7 @@ impl CaptureWorker {
                     shorter_capture_interval,
                     separate_cursor,
                     extended_display: kind == SessionKind::Extend,
+                    demand_refresh,
                 };
                 let capture = match Capture::start(config) {
                     Ok(capture) => Arc::new(capture),

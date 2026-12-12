@@ -21,6 +21,7 @@ PROFILES = {
     "average": (0, 1, 1, "stock"),
     "offline": (0, 1, 1, "offline"),
     "sparse": (0, 1, 1, "sparse"),
+    "demand": (0, 1, 1, "demand"),
     "cap100": (100, 1.5, 1, "stock"),
     "cap100x2": (100, 2, 1, "stock"),
     "cap150": (150, 1.5, 1, "stock"),

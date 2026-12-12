@@ -29,6 +29,7 @@ typedef struct {
     bool shorter_capture_interval;
     bool separate_cursor;
     bool extended_display;
+    bool demand_refresh;
 } LDCaptureConfig;
 
 // A writable RealTime hint alone cannot establish low latency. On the measured
@@ -355,6 +356,12 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     const uint32_t keyframeSeconds = 1;
     const uint32_t averageBitrate = config.bitrate;
 #endif
+    // Only the negotiated, verified path sets this. Zero frame count
+    // selects the driver default (30 pictures on the measured AVC encoder).
+    // Count pictures, not elapsed idle time. A request or broken dependency
+    // always forces sync immediately, regardless of the safety ceiling.
+    const uint32_t maxFrames = config.fps * (config.demand_refresh ? 300 : keyframeSeconds);
+    const uint32_t maxSeconds = config.demand_refresh ? 0 : keyframeSeconds;
     NSDictionary *encoderSpec = @{
         (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
     };
@@ -381,8 +388,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(config.fps),
         (__bridge NSString *)kVTCompressionPropertyKey_AverageBitRate: @(averageBitrate),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(config.fps * keyframeSeconds),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(keyframeSeconds),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(maxFrames),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(maxSeconds),
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel: (__bridge NSString *)kVTProfileLevel_H264_High_AutoLevel,
         (__bridge NSString *)kVTCompressionPropertyKey_ColorPrimaries: (__bridge NSString *)kCMFormatDescriptionColorPrimaries_ITU_R_709_2,
         (__bridge NSString *)kVTCompressionPropertyKey_TransferFunction: (__bridge NSString *)kCMFormatDescriptionTransferFunction_ITU_R_709_2,
@@ -416,12 +423,16 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 #endif
     if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
                                   kCFBooleanTrue)) return false;
+    bool verifySync = config.demand_refresh;
 #ifdef LD_ENCODER_TRIAL
-    if (_trial.compareSync &&
+    verifySync |= _trial.compareSync;
+#endif
+    if (verifySync &&
         (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                                  (__bridge CFTypeRef)@(config.fps * keyframeSeconds)) ||
+                                  (__bridge CFTypeRef)@(maxFrames)) ||
          !encoder_property_matches(_encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration,
-                                  (__bridge CFTypeRef)@(keyframeSeconds)))) return false;
+                                  (__bridge CFTypeRef)@(maxSeconds)))) return false;
+#ifdef LD_ENCODER_TRIAL
     if (_trial.compareOffline || _trial.compareSync) {
         if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
                                       realTime ? kCFBooleanTrue : kCFBooleanFalse)) return false;
@@ -432,7 +443,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 }
 
 - (bool)configureEncoder:(LDCaptureConfig)config measuredEncoder:(CFStringRef)encoderID {
-    if (encoderID) {
+    // A failed refresh probe must not disable a separately verified
+    // scheduling improvement. Retry the old GOP before the realtime path.
+    while (encoderID) {
         // The driver chooses the actual encoder. Verify the prepared session
         // before submitting any input, including for systems with multiple GPUs.
         if ([self configureEncoder:config realTime:false] &&
@@ -440,7 +453,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             encoder_property_matches(_encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) &&
             encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)) {
 #ifdef LD_ENCODER_TRIAL
-            fprintf(stderr, "vt_schedule realtime=0 verified=1 automatic=1\n");
+            fprintf(stderr, "vt_schedule realtime=0 verified=1 automatic=1 demand=%d\n", config.demand_refresh);
 #endif
             return true;
         }
@@ -451,7 +464,10 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             CFRelease(_encoder);
             _encoder = NULL;
         }
+        if (!config.demand_refresh) break;
+        config.demand_refresh = false;
     }
+    config.demand_refresh = false;
     return [self configureEncoder:config realTime:true];
 }
 
@@ -459,6 +475,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 #ifdef LD_ENCODER_TRIAL
     // Explicit experiments must fail if their requested hint is unavailable.
     if (_trial.fixedGOPSeconds || _trial.startFile) {
+        if (config.demand_refresh) return false;
         return [self configureEncoder:config realTime:!_trial.offline];
     }
 #endif

@@ -221,6 +221,8 @@ def run(args, directory, cycle, height, label, console):
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
+    if args.demand:
+        env["LOCAL_DISPLAY_TRIAL_DEMAND"] = "1"
     if args.receipts:
         env["LOCAL_DISPLAY_TRIAL_RECEIPTS"] = "1"
     if args.sparse:
@@ -276,6 +278,8 @@ def run(args, directory, cycle, height, label, console):
                "--destination", str(output / "phone.csv")], timeout=60)
     if args.probe_reference_loss:
         print(confirm_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
+    if args.demand and "verified=1 automatic=1 demand=1" not in read(log):
+        raise RuntimeError("demand refresh unavailable for this hardware/mode")
     if args.receipts and "host decoder receipt" not in read(log):
         raise RuntimeError("missing negotiated decoder feedback")
     if (args.offline or args.sparse) and "vt_schedule realtime=0 verified=1" not in read(log):
@@ -323,6 +327,7 @@ def main():
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
     p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
     p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
+    p.add_argument("--demand", action="store_true", help="Probe negotiated reference repair on measured encoders")
     p.add_argument("--receipts", action="store_true", help="Hold capture admission until negotiated synchronous decoder receipt")
     p.add_argument("--sparse", action="store_true",
                    help="60 s sync ceiling, VT scheduling hint off in both arms if --order is supplied")
@@ -336,8 +341,10 @@ def main():
     args = p.parse_args()
     if args.document_clock and (args.work != "scroll" or not args.tags):
         p.error("document timing requires --work scroll --tags")
-    if args.probe_reference_loss and not (args.receipts and args.sparse and not args.order):
-        p.error("recovery probe requires standalone --sparse --receipts")
+    if args.demand and not (args.defaults and args.receipts):
+        p.error("use --demand with --defaults and --receipts")
+    if args.probe_reference_loss and not (args.receipts and (args.sparse or args.demand) and not args.order):
+        p.error("recovery probe requires standalone --sparse or --demand and --receipts")
     if args.sparse and (args.defaults or args.offline or args.filler or args.gop != 1):
         p.error("use --sparse alone or with --order")
     if args.defaults and (args.gop != 1 or args.interval):

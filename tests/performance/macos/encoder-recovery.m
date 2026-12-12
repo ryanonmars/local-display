@@ -134,14 +134,16 @@ static bool restartDecoder(Packet *packets, int start) {
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
     if (argc != 3 || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440") && strcmp(argv[1], "2048")) ||
-        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "sparse") && strcmp(argv[2], "cap100") && strcmp(argv[2], "cap100x2") &&
+        (strcmp(argv[2], "ordinary") && strcmp(argv[2], "sparse") && strcmp(argv[2], "auto") && strcmp(argv[2], "demand") && strcmp(argv[2], "cap100") && strcmp(argv[2], "cap100x2") &&
          strcmp(argv[2], "slice16k") &&
          strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr"))) {
-        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
+        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|auto|demand|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
         return 2;
     }
     int height = atoi(argv[1]), width = height == 2048 ? 2732 : height * 16 / 9;
-    bool sparse = !strcmp(argv[2], "sparse");
+    bool automatic = !strcmp(argv[2], "auto");
+    bool demand = !strcmp(argv[2], "demand");
+    bool sparse = automatic || demand || !strcmp(argv[2], "sparse");
     bool ltr = !strcmp(argv[2], "lowlat-ltr");
     bool low = !strncmp(argv[2], "lowlat", 6);
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
@@ -163,8 +165,8 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         (__bridge id)kVTCompressionPropertyKey_ProfileLevel:(__bridge id)kVTProfileLevel_H264_High_AutoLevel,
         (__bridge id)kVTCompressionPropertyKey_ExpectedFrameRate:@60,
         (__bridge id)kVTCompressionPropertyKey_AverageBitRate:@(width * height * 6),
-        (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(sparse ? 3600 : 60),
-        (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:@(sparse ? 60 : 1)} mutableCopy];
+        (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameInterval:@(automatic ? 0 : demand ? 18000 : sparse ? 3600 : 60),
+        (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration:@((automatic || demand) ? 0 : sparse ? 60 : 1)} mutableCopy];
     if (ltr) settings[(__bridge id)kVTCompressionPropertyKey_EnableLTR] = @YES;
     status = VTSessionSetProperties(encoder, (__bridge CFDictionaryRef)settings);
     if (!status && !strncmp(argv[2], "cap100", 6)) {
@@ -179,6 +181,16 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         printf("slice_limit_bytes=16384 property_status=%d\n", status);
     }
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(encoder);
+    if (!status && (automatic || demand)) {
+        for (NSString *key in @[(__bridge id)kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                                (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration]) {
+            CFTypeRef value = NULL;
+            OSStatus read = VTSessionCopyProperty(encoder, (__bridge CFStringRef)key, NULL, &value);
+            printf("readback %s status=%d value=%s\n", key.UTF8String, read,
+                   value ? [(__bridge NSObject *)value description].UTF8String : "absent");
+            if (value) CFRelease(value);
+        }
+    }
     CVPixelBufferRef pictures[4] = {};
     Packet packets[FrameCount] = {};
     for (int i = 0; i < 4 && !status; i++) if (!(pictures[i] = picture(width,height,i))) status = -1;
