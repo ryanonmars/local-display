@@ -326,7 +326,7 @@ static bool run(int width, int height, uint32_t depth, size_t count, ClockPolicy
         }
     }
     bool hardware_confirmed = false;
-    OSStatus status = make_test_encoder(codec, width, height, bitrate, gop, clock.expected_hz,
+    OSStatus status = make_test_encoder(codec, width, height, bitrate, gop, gop / (double)FPS, clock.expected_hz,
         !strcmp(rate, "cap100ms") ? 0.1 : 0, 1.5, policy, encoded, &state, &session, &hardware_confirmed);
     if (status != noErr) {
         fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);

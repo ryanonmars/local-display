@@ -20,6 +20,8 @@ pub struct CaptureConfig {
     pub shorter_capture_interval: bool,
     pub separate_cursor: bool,
     pub extended_display: bool,
+    /// Receiver acknowledged decoding and can explicitly request a sync sample.
+    pub demand_refresh: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]

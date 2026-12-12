@@ -39,7 +39,7 @@ static bool benchmark_check_policy(VTCompressionSessionRef session, BenchmarkRat
     return true;
 }
 
-static OSStatus make_test_encoder(CMVideoCodecType codec, int width, int height, int bitrate, int gop,
+static OSStatus make_test_encoder(CMVideoCodecType codec, int width, int height, int bitrate, int gop, double maxSeconds,
                                   int expected_fps, double window_seconds, double peak_multiple, BenchmarkRateControl policy,
                                   VTCompressionOutputCallback callback, void *state,
                                   VTCompressionSessionRef *session, bool *hardware_confirmed) {
@@ -60,7 +60,7 @@ static OSStatus make_test_encoder(CMVideoCodecType codec, int width, int height,
         (__bridge NSString *)kVTCompressionPropertyKey_AllowFrameReordering: @NO,
         (__bridge NSString *)kVTCompressionPropertyKey_ExpectedFrameRate: @(expected_fps),
         (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameInterval: @(gop),
-        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(gop / (double)FPS),
+        (__bridge NSString *)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: @(maxSeconds),
         (__bridge NSString *)kVTCompressionPropertyKey_ProfileLevel:
             (__bridge NSString *)(codec == kCMVideoCodecType_HEVC ? kVTProfileLevel_HEVC_Main_AutoLevel
                                                                  : kVTProfileLevel_H264_High_AutoLevel),
