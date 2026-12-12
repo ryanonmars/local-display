@@ -10,16 +10,17 @@ enum { FPS = 60 };
 
 typedef struct {
     CMSampleBufferRef sample;
+    dispatch_semaphore_t ready;
 } Frame;
 
 static void encoded(void *context, void *source, OSStatus status,
                     VTEncodeInfoFlags flags, CMSampleBufferRef sample) {
-    dispatch_semaphore_t slots = (__bridge dispatch_semaphore_t)context;
+    (void)context;
     Frame *frame = source;
     if (!status && sample && !(flags & kVTEncodeInfo_FrameDropped)) {
         frame->sample = (CMSampleBufferRef)CFRetain(sample);
     }
-    dispatch_semaphore_signal(slots);
+    dispatch_semaphore_signal(frame->ready);
 }
 
 static bool write_nal(FILE *output, const uint8_t *nal, size_t length) {
@@ -90,9 +91,23 @@ static CVPixelBufferRef read_source(FILE *file, int width, int height) {
     return buffer;
 }
 
+static bool consume(Frame *frame, int i, int timeScale, FILE *output, CMVideoCodecType codec) {
+    if (dispatch_semaphore_wait(frame->ready, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) return false;
+    CMSampleBufferRef sample = frame->sample;
+    if (!sample) return false;
+    frame->sample = NULL;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
+    bool sync = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
+    bool ok = CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(i, timeScale)) == 0 &&
+              save_annex_b(output, sample, sync, codec);
+    if (ok) printf("%d,%d,%zu\n", i, sync, CMSampleBufferGetTotalSampleSize(sample));
+    CFRelease(sample);
+    return ok;
+}
+
 int main(int argc, const char **argv) { @autoreleasepool {
-    if (argc != 9) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|sparse|demand|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT\n");
+    if (argc != 9 && argc != 10) {
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|sparse|demand|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT [REPEATS]\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h == 2048 ? 2732 : h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
@@ -114,6 +129,8 @@ int main(int argc, const char **argv) { @autoreleasepool {
     if ((h != 720 && h != 1080 && h != 1440 && h != 2048) || count < 60 || count > 900 || bps < 1000000 ||
         bps > 100000000 || !isfinite(window) || window < 0 || window > 2 ||
         !isfinite(peak) || peak < 1 || peak > 5) return 2;
+    int repeats = argc == 10 ? atoi(argv[9]) : 1;
+    if (repeats < 1 || repeats > 20000 / count) return 2;
     FILE *file = fopen(argv[7], "rb");
     FILE *output = fopen(argv[8], "wx");
     if (!file || !output) {
@@ -122,22 +139,31 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if (output) fclose(output);
         return 1;
     }
-    __attribute__((objc_precise_lifetime)) dispatch_semaphore_t slots = dispatch_semaphore_create(4);
-    Frame *frames = calloc(count, sizeof(*frames));
+    // Keep output ordered and bounded even across a multi-minute GOP.
+    // Never drain, reconfigure or reset timestamps at a reference wrap.
+    enum { Depth = 4 };
+    Frame frames[Depth] = {0};
+    for (int i = 0; i < Depth; i++) frames[i].ready = dispatch_semaphore_create(0);
     VTCompressionSessionRef session = NULL;
     int countLimit = demand ? 300 * FPS : sparse ? 60 * FPS : FPS;
     OSStatus status = make_test_encoder(codec, w, h, bps, countLimit, demand ? 0 : countLimit / (double)FPS,
                                        FPS, window, peak, policy, encoded,
-                                       (__bridge void *)slots, &session, NULL);
-    bool ok = !status && frames;
-    for (int i = 0; ok && i < count; i++) { @autoreleasepool {
-        if (dispatch_semaphore_wait(slots, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC))) { ok = false; break; }
+                                       NULL, &session, NULL);
+    bool ok = !status;
+    int total = count * repeats;
+    puts("frame,key,bytes");
+    for (int i = 0; ok && i < total; i++) { @autoreleasepool {
+        Frame *slot = &frames[i % Depth];
+        if (i >= Depth && !consume(slot, i - Depth, timeScale, output, codec)) { ok = false; break; }
+        if (i && !(i % count) && (fgetc(file) != EOF || ferror(file) || fseek(file, 0, SEEK_SET))) {
+            ok = false; break;
+        }
         CVPixelBufferRef buffer = read_source(file, w, h);
         if (!buffer) { ok = false; break; }
         NSDictionary *options = policy == BenchmarkLowLatency && i % FPS == 0 ?
             @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
         status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(i, timeScale), CMTimeMake(1, timeScale),
-            (__bridge CFDictionaryRef)options, frames + i, NULL);
+            (__bridge CFDictionaryRef)options, slot, NULL);
         CVPixelBufferRelease(buffer);
         ok = status == noErr;
     } }
@@ -148,18 +174,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
         CFRelease(session);
     }
     ok = ok && !status && fgetc(file) == EOF && !ferror(file);
-    puts("frame,key,bytes");
-    for (int i = 0; frames && i < count; i++) { @autoreleasepool {
-        CMSampleBufferRef sample = frames[i].sample;
-        if (!sample) { ok = false; continue; }
-        if (CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(i, timeScale)) != 0) ok = false;
-        NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
-        bool sync = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
-        if (ok) ok = save_annex_b(output, sample, sync, codec);
-        printf("%d,%d,%zu\n", i, sync, CMSampleBufferGetTotalSampleSize(sample));
-        CFRelease(sample);
+    for (int i = total - Depth; ok && i < total; i++) { @autoreleasepool {
+        ok = consume(&frames[i % Depth], i, timeScale, output, codec);
     } }
-    free(frames); fclose(file);
+    for (int i = 0; i < Depth; i++) if (frames[i].sample) CFRelease(frames[i].sample);
+    fclose(file);
     if (fclose(output)) ok = false;
     if (!ok) fprintf(stderr, "Incomplete quality fixture or VideoToolbox failure (status %d).\n", (int)status);
     return ok ? 0 : 1;

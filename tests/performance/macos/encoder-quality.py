@@ -115,10 +115,37 @@ def source_fixture(root, h, frames, photo, video, scroll_dark=False):
     manifest.write_text(json.dumps({"inputs": inputs, "nv12_sha256": digest(ref)}, indent=2))
 
 
-def measure(root, arm, height, frames):
+def align_tail(encoded, scores, frames, repeats):
+    """Score indices restart at the reference wrap. Preserve original stream ordinals."""
+    if len(encoded) != frames * repeats or len(scores) != frames:
+        raise ValueError("Score count mismatch")
+    if any(int(row["frame"]) != i for i, row in enumerate(encoded)):
+        raise ValueError("Encoder history is not contiguous")
+    if any(int(row["frame"]) != i for i, row in enumerate(scores)):
+        raise ValueError("Frame alignment mismatch")
+    return [dict(row, **{k: float(v) for k, v in score.items() if k != "frame"})
+            for row, score in zip(encoded[-frames:], scores)]
+
+
+def summarize_stream(history):
+    sizes = [int(row["bytes"]) for row in history]
+    indices = [int(row["frame"]) for row in history if int(row["key"])]
+    if not indices or indices[0] != 0 or min(sizes) <= 0:
+        raise ValueError("Missing initial sync or empty access unit")
+    return dict(pictures=len(sizes), syncs=len(indices), last_sync=indices[-1],
+                peak_bytes=max(sizes),
+                peak_six_bytes=max(sum(sizes[i:i+6]) for i in range(len(sizes)-5)),
+                avg_mbps=round(sum(sizes)*8*FPS/len(sizes)/1e6, 4))
+
+
+def measure(root, arm, height, frames, repeats):
     ref = root / "reference.nv12"
+    # Decode every dependency, then compare the last complete repetition to
+    # the same input pixels. A seek would test a different decoder history.
+    offset = frames * (repeats-1)
+    last = f"trim=start_frame={offset}," if offset else ""
     decode = ["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-threads", "2", "-i", str(elementary_stream(arm)),
-              "-vf", "scale=in_range=pc:out_range=pc,format=nv12", "-threads", "1", "-fps_mode", "passthrough",
+              "-vf", last + "scale=in_range=pc:out_range=pc,format=nv12", "-threads", "1", "-fps_mode", "passthrough",
               "-f", "rawvideo", "pipe:1"]
     with subprocess.Popen(decode, stdout=subprocess.PIPE) as decoder, (arm / "scores.csv").open("x") as out:
         try:
@@ -129,35 +156,42 @@ def measure(root, arm, height, frames):
         if decoder.wait():
             raise ValueError("Software reference decoder failed")
     with (arm / "frames.csv").open() as f, (arm / "scores.csv").open() as q:
-        results = list(csv.DictReader(f))
-        quality = list(csv.DictReader(q))
-    if len(results) != frames or len(quality) != frames:
-        raise ValueError("Score count mismatch")
-    for i, (encoded, scored) in enumerate(zip(results, quality)):
-        if int(encoded["frame"]) != i or int(scored["frame"]) != i:
-            raise ValueError("Frame alignment mismatch")
-        encoded.update({k: float(v) for k, v in scored.items() if k != "frame"})
+        history = list(csv.DictReader(f))
+        results = align_tail(history, list(csv.DictReader(q)), frames, repeats)
+        summary = summarize_stream(history)
     with (arm / "quality.csv").open("x", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=results[0])
         writer.writeheader()
         writer.writerows(results)
-    keys = [r for r in results[1:] if int(r["key"])]
+    print("  complete stream", summary, flush=True)
+    report_window(height, arm.name, results)
+
+
+def report_window(height, name, results):
+    keys = [r for r in results if int(r["frame"]) and int(r["key"])]
     sizes = [int(r["bytes"]) for r in results]
     peak_100ms = max(sum(sizes[i:i+6]) for i in range(len(sizes)-5)) / 1000
     sync_size = f"{statistics.median(int(r['bytes']) for r in keys)/1000:.1f}" if keys else "unavailable"
-    print(f"{height} {arm.name} peak_100ms_kB={peak_100ms:.1f} sync={len(keys)} sync_kB_med={sync_size}"
-          f" delivered={len(results)}/{frames} dropped={frames-len(results)} stream_Mbps={sum(int(r['bytes']) for r in results)*8*FPS/frames/1e6:.2f}", flush=True)
+    print(f"{height} {name} scored_from={results[0]['frame']} scored={len(results)}"
+          f" peak_100ms_kB={peak_100ms:.1f} sync={len(keys)} sync_kB_med={sync_size}"
+          f" scored_Mbps={sum(sizes)*8*FPS/len(results)/1e6:.2f}", flush=True)
     for region in REGIONS:
         score = f"{region}_ssim_Y"
         all_scores = sorted(r[score] for r in results)
+        # Index zero has no previous error in the scorer. Do not treat
+        # the absent temporal sample as zero, even if it is a renewal.
+        print(f"  {region}: Y_SSIM_p05={all_scores[math.ceil(len(all_scores)*.05)-1]:.5f}"
+              f" Y_PSNR_med={statistics.median(r[f'{region}_psnr_y'] for r in results[1:]):.2f}"
+              f" edges_75pct_med={statistics.median(r[f'{region}_edge75_pct'] for r in results[1:]):.3f}"
+              f" temporal_MAE_med={statistics.median(r[f'{region}_temporal_mae'] for r in results[1:]):.3f}", flush=True)
         if not keys:
-            print(f"  {region}: all_p05={all_scores[math.ceil(len(all_scores)*.05)-1]:.5f}", flush=True)
             continue
+        temporal = [r[f'{region}_temporal_mae'] for r in keys if r is not results[0]]
+        change = f"{statistics.median(temporal):.3f}" if temporal else "unavailable"
         print(f"  {region}: sync_Y_SSIM={statistics.median(r[score] for r in keys):.5f}"
-              f" all_p05={all_scores[math.ceil(len(all_scores)*.05)-1]:.5f}"
               f" sync_Y_PSNR={statistics.median(r[f'{region}_psnr_y'] for r in keys):.2f}"
               f" sync_edges_75pct={statistics.median(r[f'{region}_edge75_pct'] for r in keys):.2f}"
-              f" sync_temporal_MAE={statistics.median(r[f'{region}_temporal_mae'] for r in keys):.3f}",
+              f" sync_temporal_MAE={change}",
               flush=True)
 
 
@@ -197,6 +231,8 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--height", type=int, choices=[720, 1080, 1440, 2048], required=True)
     parser.add_argument("--frames", type=int, default=241)
+    parser.add_argument("--repeats", type=int, default=1,
+                        help="repeat the reference in a single encoder session and score only the final loop")
     parser.add_argument("--profiles", nargs="+", choices=PROFILES,
                         default=[p for p in PROFILES if not p.startswith("hevc")])
     stages = parser.add_mutually_exclusive_group()
@@ -213,6 +249,10 @@ def main():
     args = parser.parse_args()
     if not 121 <= args.frames <= 900:
         parser.error("use 121–900 frames")
+    if args.repeats < 1 or args.frames * args.repeats > 20000:
+        parser.error("use at least one repetition and at most 20,000 total pictures")
+    if args.repeats != 1 and args.crops_only:
+        parser.error("crops are for single-pass streams only")
     root = (args.directory / str(args.height)).resolve()
     root.mkdir(parents=True, exist_ok=True)
     if args.crops_only:
@@ -240,10 +280,10 @@ def main():
             arm.mkdir()
             with (arm / "frames.csv").open("x") as out, (arm / "encoder.log").open("x") as diagnostics:
                 subprocess.run([exe, str(args.height), str(args.frames), str(round(base*scale)), str(ms),
-                                str(peak), encoder, root / "reference.nv12", elementary_stream(arm)],
+                                str(peak), encoder, root / "reference.nv12", elementary_stream(arm), str(args.repeats)],
                                stdout=out, stderr=diagnostics, check=True)
         if not args.encode_only:
-            measure(root, arm, args.height, args.frames)
+            measure(root, arm, args.height, args.frames, args.repeats)
 
 
 if __name__ == "__main__":
