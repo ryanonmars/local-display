@@ -199,6 +199,29 @@ class ReceiverTrials(unittest.TestCase):
             cg.CGDisplayModelNumber.return_value = 2
             self.assertEqual(runner.online(require_idle=True), {7})
 
+    def test_demand_requires_confirmed_prepared_session_and_feedback(self):
+        line = ("capturing desktop display decoder_feedback=true\n"
+                "macOS sender settings initial_encoder=EncoderSettings { real_time: Some(false), "
+                "reordering: Some(false), sync_frames: Some(18000), sync_seconds: Some(0) }\n")
+        self.assertTrue(runner.demand_prepared(line))
+        self.assertTrue(runner.demand_prepared("vt_schedule realtime=0 verified=1 automatic=1 demand=1"))
+        for bad in (line + line, line.replace("true", "false"), line.replace("18000", "60"),
+                    line.replace("Some(0)", "None"), line.replace("false", "true")):
+            self.assertFalse(runner.demand_prepared(bad))
+
+    def test_placement_requires_all_edges_restored_position_and_subsequent_output(self):
+        receiver = "remote receiver statistics remote=ReceiverStatistics { presented_millifps: 59000 }"
+        moved = "placement trial moved x=0 y=100\n" * 4
+        end = "placement trial complete x=1512 y=-91\n"
+        start = "placement trial restored x=1512 y=-91 changed=true\n"
+        first = runner.verify_placement(moved + end + receiver)
+        self.assertEqual(runner.verify_placement(start + receiver, first), ("1512", "-91"))
+        for log in (end+receiver, moved+end, moved+end+receiver+"placement trial failed"):
+            with self.assertRaises(ValueError):
+                runner.verify_placement(log)
+        with self.assertRaises(ValueError):
+            runner.verify_placement(start+receiver, ("1512", "0"))
+
     def test_lease_must_be_new_and_exact(self):
         match = runner.NEGOTIATION.search(
             "capturing desktop display display_id=32 kind=Extend width: 1920, height: 1080, "

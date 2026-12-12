@@ -263,6 +263,8 @@ def resources(run):
                     ("resident_bytes", "host_mib", 2**20),
                     ("rtt_ms", "rtt_ms", 1),
                     ("remote_keyframe_requests_total", "keyframe_requests_total", 1),
+                    ("max_sync_bytes", "interval_largest_sync_kb", 1000),
+                    ("max_sync_write_us", "interval_slowest_sync_write_ms", 1000),
                 ):
                     match = re.search(fr"\b{field}=(\d+(?:\.\d+)?)", line)
                     if match:

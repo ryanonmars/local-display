@@ -234,7 +234,7 @@ def untraced_summary(output, schedule_file):
     if (len(NEGOTIATION.findall(log)) != 1 or "separate_cursor=false" not in log
             or any(marker in log for marker in ("trial_trace ", "host pulled encoded frame ",
                                                  "host wrote media frame ", "host decoder receipt ",
-                                                 "gop_trial ", "demand=1"))):
+                                                 "gop_trial ", "demand=1", "decoder_feedback=true"))):
         raise ValueError("unexpected session count, policy or per-frame trace")
     settings = re.findall(r"macOS sender settings interval_percent=(\d+) send_queue_capacity=(\d+)", log)
     if len(settings) != 1:
@@ -292,6 +292,8 @@ def sender_environment(args, output):
                LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "untriggered"),
                LOCAL_DISPLAY_GOP_SESSION_SECONDS=str(args.gop),
                LOCAL_DISPLAY_INDEPENDENT_CURSOR="1")
+    if args.embedded:
+        env["LOCAL_DISPLAY_INDEPENDENT_CURSOR"] = "0"
     if args.defaults:
         del env["LOCAL_DISPLAY_GOP_TRIAL_START"]
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
@@ -320,6 +322,32 @@ def sender_environment(args, output):
     return env
 
 
+def demand_prepared(log):
+    # With an ordinary signed debug host, require the actual prepared
+    # driver properties. A requested policy can fall back before capture.
+    prepared = [line for line in log.splitlines() if "initial_encoder=" in line]
+    if not prepared:
+        return "verified=1 automatic=1 demand=1" in log
+    return (len(prepared) == 1 and "decoder_feedback=true" in log
+            and all(s in prepared[0] for s in (
+                "real_time: Some(false)", "reordering: Some(false)",
+                "sync_frames: Some(18000)", "sync_seconds: Some(0)")))
+
+
+def verify_placement(log, first=None):
+    """Reject a disconnected capture or a restore without independent readback."""
+    stage = "complete" if first is None else "restored"
+    results = re.findall(r"placement trial " + stage + r" x=(-?\d+) y=(-?\d+)", log)
+    if ("placement trial failed" in log or len(results) != 1
+            or log.count("placement trial moved") != (4 if first is None else 0)
+            or (first is not None and results[0] != first)):
+        raise ValueError("incomplete or mismatched live display arrangement")
+    after = log.split("placement trial " + stage, 1)[1]
+    if not re.search(r"remote receiver statistics .*?presented_millifps: [1-9]", after):
+        raise ValueError("no scene submissions after display movement")
+    return results[0]
+
+
 def run(args, directory, cycle, height, label, console, receiver_pid=None):
     stem = f"run-{cycle}-{height}"
     output = directory / stem
@@ -335,6 +363,8 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     cmd = ["open", "-n", "-g", "-a", str(bundle), "--stderr", str(log)]
     for key, value in sender_environment(args, output).items():
         cmd += ["--env", f"{key}={value}"]
+    if args.verify_placement:
+        cmd += ["--env", f"LOCAL_DISPLAY_TRIAL_LAYOUT={directory / 'layout-probe'}"]
     pid = None
     log.touch(mode=0o600, exist_ok=False)
     try:
@@ -348,7 +378,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
                 raise RuntimeError("trial exited before negotiation, check private host.log")
             return NEGOTIATION.search(read(log))
         info = wait_for(negotiated, 42, "no negotiated extended display")
-        display = verify_display(info, before, online(), height, separate_cursor=not args.untraced)
+        display = verify_display(info, before, online(), height, separate_cursor=not (args.untraced or args.embedded))
         with (output / "topology.log").open("x") as topo:
             sp.run(["target/debug/macos-probe", "inspect-display", display],
                    stdout=topo, stderr=topo, check=True)
@@ -372,6 +402,9 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         raise RuntimeError("host cleanup not confirmed")
     if args.untraced:
         summary = untraced_summary(output, schedule_file)
+        if args.verify_placement:
+            first = verify_placement(read(directory / f"run-0-{height}" / "host.log")) if cycle else None
+            summary["verified_placement"] = verify_placement(read(log), first)
         current = mobile_pid(args) if receiver_pid else None
         summary["same_receiver_pid_since_launch"] = current == receiver_pid if current else None
         (output / "untraced.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
@@ -391,7 +424,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         print(receiver_hold(read_phone(output / "phone.csv")), flush=True)
     if args.probe_reference_loss:
         print(confirm_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
-    if args.demand and "verified=1 automatic=1 demand=1" not in read(log):
+    if args.demand and not demand_prepared(read(log)):
         raise RuntimeError("demand refresh unavailable for this hardware/mode")
     if args.receipts and "host decoder receipt" not in read(log):
         raise RuntimeError("missing negotiated decoder feedback")
@@ -443,6 +476,8 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--tools", type=Path, required=True, help="Isolated Trial.app and workload binaries")
     p.add_argument("--device", default=os.environ.get("LOCAL_DISPLAY_DEVICE"))
+    p.add_argument("--embedded", action="store_true",
+                   help="Trace the ordinary embedded cursor path without decoder feedback")
     p.add_argument("--untraced", action="store_true",
                    help="Use ordinary streaming defaults and 5 s control statistics without frame tracing")
     p.add_argument("--already-open", action="store_true",
@@ -450,6 +485,9 @@ def main():
     p.add_argument("--label-file", type=Path, required=True, help="Existing local peer keychain label")
     p.add_argument("--route", default="auto")
     p.add_argument("--height", type=int, nargs="+", choices=MODES, default=[1080])
+    p.add_argument("--verify-placement", action="store_true",
+                   help="Exercise four real GPUI model moves and restore on a new signed host. "
+                        "Use --untraced --cycles 2 --work scroll --seconds 25 and one mode.")
     p.add_argument("--cycles", type=int, choices=range(1, 11), default=1)
     p.add_argument("--seconds", type=int, default=20)
     p.add_argument("--work", choices=STYLES + ["quick", "endurance"], default="quick")
@@ -491,6 +529,11 @@ def main():
         p.error("use one motion workload for the receiver hold")
     if args.geometry_clock and (args.work not in ("movement", "resize") or not args.tags):
         p.error("geometry timing requires --work movement or resize and --tags")
+    if args.embedded and (not args.defaults or args.receipts or args.untraced):
+        p.error("--embedded requires --defaults without --receipts or --untraced")
+    if args.verify_placement and (not args.untraced or args.cycles < 2 or len(args.height) != 1
+                                  or args.work != "scroll" or args.seconds < 25):
+        p.error("placement requires --untraced, one mode and at least two 25s scroll cycles")
     if args.ellipse and args.work not in ("movement", "quick", "endurance"):
         p.error("continuous trajectory requires a workload containing movement")
     if args.document_clock and (args.work != "scroll" or not args.tags):
@@ -525,6 +568,8 @@ def main():
     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
     online(require_idle=True)
     output.mkdir()
+    if args.verify_placement:
+        (output / "layout-probe").mkdir()
     console = output / "mobile.log"
     launch = ["process", "launch"]
     if args.untraced:
