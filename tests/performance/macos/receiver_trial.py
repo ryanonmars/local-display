@@ -1,7 +1,8 @@
 """Run a local extended-display trial with an already trusted Apple receiver.
 
 Output belongs under ignored target/dev/perf. No mirror mode, test pairing,
-phone unlock, trust mutation or user input injection. The mobile development
+phone unlock, clicks, typing or trust mutation. Only the explicit interaction
+probe warps the Mac pointer for 12 seconds. The mobile development
 build must already be installed with automatic acceptance enabled. For
 --untraced, start with a normally launched or closed app. No per-frame
 logging is enabled on either endpoint. The separate tagged-motion source
@@ -142,7 +143,23 @@ def verify_display(info, before, current, height, separate_cursor=True):
     return str(display)
 
 
+def check_pointer_trial(args):
+    if args.work != "interaction":
+        if args.drive_pointer or args.settle_seconds is not None:
+            raise ValueError("cursor probe options require --work interaction")
+        return
+    if (not args.drive_pointer or not args.drive_pointer.is_file() or not args.expect_interface
+            or not (args.defaults or args.untraced) or args.cycles != 1 or len(args.height) != 1):
+        raise ValueError("interaction requires --drive-pointer, --expect-interface, "
+                         "one cycle, one mode and --defaults or --untraced")
+    if args.settle_seconds is not None and not 8 <= args.settle_seconds <= 120:
+        raise ValueError("interaction pre-roll must be 8–120 seconds")
+
+
 def schedule(args):
+    if args.work == "interaction":
+        return [("static", args.settle_seconds or 8), ("pointer", 16)] + [
+            (s, args.seconds) for s in ("scroll", "movement", "video", "tags")]
     if args.order:
         return [(args.work, 4 * args.seconds + 7)]
     if args.work == "endurance":
@@ -246,8 +263,9 @@ def exercise(args, output, display, pid, schedule_file):
             start, deadline = deadline, deadline + length
             print("block", i, style, start, deadline, time.monotonic(), file=schedule_file, flush=True)
             print(output.name, style, length, flush=True)
+            workload = "static" if style == "pointer" else style
             cmd = ([args.tools / "tagged-motion", display, str(length + 3)] if style == "tags"
-                   else [args.tools / "desktop-workload", display, str(length + 3), args.movie, style])
+                   else [args.tools / "desktop-workload", display, str(length + 3), args.movie, workload])
             with (output / f"{i}-{style}.log").open("x") as source:
                 env = ordinary_environment() if args.untraced else None
                 if args.document_clock:
@@ -265,6 +283,13 @@ def exercise(args, output, display, pid, schedule_file):
                     print("trajectory=ellipse", file=source, flush=True)
                 child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT, env=env)
                 try:
+                    if style == "pointer":
+                        time.sleep(max(0, start + 2 - time.monotonic()))
+                        if child.poll() is not None or host_pid(executable) != pid:
+                            raise RuntimeError("fixture stopped before cursor trial")
+                        with (output / "pointer.log").open("x") as pointer:
+                            sp.run([args.drive_pointer, display, "--drive"], stdout=pointer, stderr=pointer,
+                                   check=True, timeout=16)
                     while time.monotonic() < deadline:
                         if child.poll() is not None or host_pid(executable) != pid:
                             raise RuntimeError("workload or host stopped unexpectedly")
@@ -311,7 +336,7 @@ def check_trace_writer(log, writer, probe):
         raise ValueError("incomplete trace, unexpected writer or unverified logging delay")
 
 
-def validate(output, schedule_file):
+def validate(output, schedule_file, require_tags=False):
     blocks = windows(read(schedule_file), 2)
     with (output / "host.log").open(errors="replace") as f:
         _, _, pulled, written = read_events(f)
@@ -319,8 +344,16 @@ def validate(output, schedule_file):
     if (not frames or any(f.capture not in written or f.capture not in pulled for f in frames)
             or any(f.recording == 1 for f in frames)):
         raise ValueError("missing, stale, unmatched or screen-recorded trace")
+    if require_tags:
+        from capture_matrix import parse_tags
+        with (output / "host.log").open() as f:
+            tags = parse_tags(f)
+        if any(frame.capture not in tags for frame in frames):
+            raise ValueError("missing capture tags, check instrumented host build")
     for task, left, right in blocks:
-        if task != "static" and not any(
+        if task == "static" or (task == "pointer" and "separate_cursor=true" in read(output / "host.log")):
+            continue
+        if not any(
                 left <= f.capture < right and "presented_us" in f.times for f in frames):
             raise ValueError(f"no drawable samples in {task}")
     return len(frames)
@@ -395,6 +428,8 @@ def sender_environment(args, output):
                LOCAL_DISPLAY_GOP_TRIAL_START=str(output / "untriggered"),
                LOCAL_DISPLAY_GOP_SESSION_SECONDS=str(args.gop),
                LOCAL_DISPLAY_INDEPENDENT_CURSOR="1")
+    if args.work == "interaction" and not args.embedded:
+        env["RUST_LOG"] += ",display_desktop::session::cursor=trace"
     if args.embedded:
         env["LOCAL_DISPLAY_INDEPENDENT_CURSOR"] = "0"
     if args.defaults:
@@ -459,7 +494,7 @@ def wifi_media_bytes(rows, interface, port):
                if line.startswith(f"udp4 *:{port}<->*:*,")]
     if (len(sockets) != 1 or len(sockets[0]) < 4 or sockets[0][1] != interface
             or not sockets[0][3].isdigit() or int(sockets[0][3]) == 0):
-        raise RuntimeError("could not verify outgoing media on the Wi-Fi interface")
+        raise RuntimeError("could not verify outgoing media on the requested interface")
     return int(sockets[0][3])
 
 
@@ -501,6 +536,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     log.touch(mode=0o600, exist_ok=False)
     try:
         route = args.route
+        interface = args.expect_interface
         if args.verify_wifi:
             interface = wifi_interface()
             route = f"auto-lan:{interface}"
@@ -526,14 +562,15 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         else:
             wait_for(lambda: read(console).count("FRAME_PACING_TRACE start") > saves,
                      6, "receiver did not start tracing")
-        if args.verify_wifi:
+        if interface:
             sent = sample_wifi(pid, log, interface)
         with schedule_file.open("x") as f:
             exercise(args, output, display, pid, f)
-        if args.verify_wifi:
+        if interface:
             end_sent = sample_wifi(pid, log, interface)
             if end_sent <= sent:
-                raise RuntimeError("no consistent Wi-Fi media path across workload")
+                raise RuntimeError("no consistent media path across workload")
+            (output / "interface").write_text(f"{interface} {end_sent - sent}\n")
     finally:
         stop_trial(exe, pid)
         wait_for(lambda: not host_pid(exe), 12, "trial host still running")
@@ -574,7 +611,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         raise RuntimeError("requested VT hint not confirmed")
     if args.interval and f"interval_percent={args.interval} " not in read(log):
         raise RuntimeError("capture gate not confirmed")
-    size = validate(output, schedule_file)
+    size = validate(output, schedule_file, require_tags=args.tags)
     if args.order or args.filler:
         from trial_summary import summarize
         blocks = summarize(output)
@@ -637,7 +674,12 @@ def main():
                         "Use --untraced --cycles 2 --work scroll --seconds 25 and one mode.")
     p.add_argument("--cycles", type=int, choices=range(1, 11), default=1)
     p.add_argument("--seconds", type=int, default=20)
-    p.add_argument("--work", choices=STYLES + ["quick", "endurance"], default="quick")
+    p.add_argument("--work", choices=STYLES + ["quick", "endurance", "interaction"], default="quick")
+    p.add_argument("--drive-pointer", type=Path,
+                   help="Explicit opt-in for interaction only. Path to compiled cursor-motion.swift. "
+                        "Moves the Mac pointer on the extension for 12 seconds.")
+    p.add_argument("--settle-seconds", type=int, help="Static lead-in before pointer motion (8–120 s)")
+    p.add_argument("--expect-interface", help="Verify the actual media interface without overriding discovery")
     p.add_argument("--movie", type=Path, default=Path("target/dev/perf/motion.mp4"))
     p.add_argument("--fresh-drawables", action="store_true")
     p.add_argument("--credit-kib", type=int, choices=[512, 1024], default=512,
@@ -663,9 +705,12 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.expect_interface and args.verify_wifi:
+        p.error("select one interface check")
     if args.verify_wifi and (not args.untraced or args.route != "auto"):
         p.error("Wi-Fi verification requires untraced automatic discovery")
     try:
+        check_pointer_trial(args)
         check_untraced(args)
     except ValueError as error:
         p.error(str(error))
@@ -683,7 +728,7 @@ def main():
     if args.verify_placement and (not args.untraced or args.cycles < 2 or len(args.height) != 1
                                   or args.work != "scroll" or args.seconds < 25):
         p.error("placement requires --untraced, one mode and at least two 25s scroll cycles")
-    if args.ellipse and args.work not in ("movement", "quick", "endurance"):
+    if args.ellipse and args.work not in ("movement", "quick", "endurance", "interaction"):
         p.error("continuous trajectory requires a workload containing movement")
     if args.document_clock and (args.work != "scroll" or not args.tags):
         p.error("document timing requires --work scroll --tags")
