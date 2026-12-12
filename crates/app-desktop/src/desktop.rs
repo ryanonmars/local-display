@@ -109,6 +109,12 @@ struct Desktop {
 #[derive(Default)]
 struct Live {
     presence: Option<Presence>,
+    #[cfg(target_os = "macos")]
+    browse_watch: Option<gpui::Task<()>>,
+    #[cfg(target_os = "macos")]
+    browse_retry: bool,
+    #[cfg(target_os = "macos")]
+    network: permission::NetworkAccess,
     pairing: Option<(pairing::Service, PairingDiscovery)>,
     pair_generation: u64,
     pair_status: Option<pairing::Status>,
@@ -117,6 +123,15 @@ struct Live {
     hosting: Option<gpui::Entity<hosting::Hosting>>,
     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     receiver: Option<gpui::Entity<receiver::ReceiverControl>>,
+}
+
+impl Live {
+    fn end_pairing(&mut self, outcome: Option<pairing::Status>) {
+        self.pair_generation += 1;
+        self.pair_status = outcome;
+        self.pairing = None;
+        self.nearby.clear();
+    }
 }
 
 impl Desktop {
@@ -137,6 +152,13 @@ impl Desktop {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     view.refresh_trust(cx);
+                    #[cfg(target_os = "macos")]
+                    if view.network_blocked()
+                        || view.live.as_ref().is_some_and(|live| live.browse_retry)
+                    {
+                        // A failed (rather than waiting) system browser is terminal.
+                        view.observe_network(cx);
+                    }
                 }
             })
             .detach();
@@ -209,9 +231,85 @@ impl Desktop {
                 .detach();
             }
             this.reload_trust(cx);
+            #[cfg(target_os = "macos")]
+            this.observe_network(cx);
             this.start_presence(cx);
         }
         this
+    }
+
+    fn network_blocked(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.live
+                .as_ref()
+                .is_some_and(|live| live.network.blocked())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn observe_network(&mut self, cx: &mut Context<Self>) {
+        use display_platform_macos::permissions::{BrowseEvent, BrowseWatch};
+        let Some(live) = &mut self.live else { return };
+        let started = Instant::now();
+        let (events, mut changes) = tokio::sync::watch::channel(None);
+        let Some(watch) = BrowseWatch::start(move |event| {
+            events.send_replace(Some(event));
+        }) else {
+            return;
+        };
+        live.browse_watch = Some(cx.spawn(async move |view, cx| {
+            let _watch = watch;
+            while changes.changed().await.is_ok() {
+                let Some(event) = *changes.borrow_and_update() else {
+                    continue;
+                };
+                let result = view.update(cx, |view, cx| {
+                    let Some(live) = &mut view.live else { return };
+                    live.browse_retry = event == BrowseEvent::Stopped;
+                    if live.browse_retry {
+                        tracing::warn!("Bonjour status monitor stopped. Will retry on activation");
+                        return;
+                    }
+                    let blocked = event == BrowseEvent::Blocked;
+                    if !blocked && live.network == permission::NetworkAccess::Unknown {
+                        tracing::info!(
+                            "macOS Bonjour browser ready, checking authenticated routes"
+                        );
+                    }
+                    let changed = live.network.blocked() != blocked;
+                    let missed_start =
+                        started.elapsed() >= Duration::from_secs(1) && view.available.is_empty();
+                    if live.network.observe(blocked, missed_start)
+                        && let Some(presence) = &live.presence
+                    {
+                        presence.restart_discovery();
+                    }
+                    if changed {
+                        if blocked {
+                            tracing::warn!(
+                                "macOS blocked Bonjour. Check Privacy & Security → Local Network"
+                            );
+                            view.available.clear();
+                            if live.pairing.is_some() {
+                                live.end_pairing(Some(pairing::Status::Unavailable(
+                                    "Local network access blocked.".into(),
+                                )));
+                                view.pair_candidate = None;
+                            }
+                        }
+                        cx.notify();
+                    }
+                });
+                if result.is_err() {
+                    break;
+                }
+            }
+        }));
     }
 
     fn start_presence(&mut self, cx: &mut Context<Self>) {
@@ -225,6 +323,15 @@ impl Desktop {
                         let available = updates.borrow_and_update().clone();
                         if view
                             .update(cx, |view, cx| {
+                                if view.network_blocked() {
+                                    return;
+                                }
+                                if view.available.len() != available.len() {
+                                    tracing::info!(
+                                        available = available.len(),
+                                        "authenticated discovery changed"
+                                    );
+                                }
                                 view.available = available;
                                 view.reload_trust(cx);
                             })
@@ -402,6 +509,10 @@ impl Desktop {
     fn add_device(&mut self, cx: &mut Context<Self>) {
         self.pair_candidate = None;
         self.dialog = Some(Dialog::Add);
+        if self.network_blocked() {
+            cx.notify();
+            return;
+        }
         let Some(live) = &mut self.live else {
             if let Some(preview) = &mut self.preview {
                 preview.pair = design_preview::Pair::Nearby;
@@ -536,10 +647,7 @@ impl Desktop {
                 self.notice = Some((format!("{name} was added to My Devices."), false));
                 self.page = Page::Displays;
             }
-            live.pair_generation += 1;
-            live.pair_status = None;
-            live.pairing = None;
-            live.nearby.clear();
+            live.end_pairing(None);
         }
         self.dialog = None;
         self.pair_candidate = None;
@@ -1061,6 +1169,35 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_pairing_invalidates_pending_consent_and_cached_routes() {
+        let (answer, pending) = tokio::sync::watch::channel(None);
+        let mut live = Live {
+            pair_generation: 3,
+            pair_status: Some(pairing::Status::Prompt {
+                name: "Example".into(),
+                code: None,
+                answer,
+            }),
+            nearby: vec![NearbyDevice {
+                name: "Example".into(),
+                os: OperatingSystem::Mac,
+                addresses: vec![([192, 168, 1, 2], 3000).into()],
+                fingerprint: Some([42; 32]),
+            }],
+            ..Default::default()
+        };
+        live.end_pairing(Some(pairing::Status::Unavailable("Blocked".into())));
+        assert!(pending.has_changed().is_err());
+        assert_eq!(*pending.borrow(), None);
+        assert!(live.nearby.is_empty());
+        assert_ne!(live.pair_generation, 3);
+        assert!(matches!(
+            live.pair_status,
+            Some(pairing::Status::Unavailable(_))
+        ));
+    }
 
     #[test]
     fn only_the_normal_launch_can_construct_live_services() {

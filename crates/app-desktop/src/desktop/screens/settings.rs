@@ -268,6 +268,26 @@ impl Desktop {
                 page.child(settings_group(
                     "Local diagnostics",
                     [
+                        #[cfg(target_os = "macos")]
+                        design::settings_row(
+                            "Local Network",
+                            Some(if self.network_blocked() {
+                                "Access blocked. Allow Local Display in Local Network."
+                            } else if self.available.is_empty() {
+                                "Missing a device? Check access in Local Network."
+                            } else {
+                                "A trusted device has responded."
+                            }),
+                            p,
+                        )
+                        .child(button(
+                            "network-privacy",
+                            "Privacy & security",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            Self::network_settings,
+                        )),
                         design::settings_row("Application logs", None, p).child(button(
                             "open-log-folder",
                             "Open Log Folder",

@@ -46,13 +46,15 @@ pub(super) struct AvailableDevice {
 }
 
 pub(super) struct Presence {
-    refresh: watch::Sender<()>,
+    // Trust notifications wake the worker without changing this generation.
+    // A later trust notification must not overwrite a pending network restart.
+    refresh: watch::Sender<u64>,
     devices: watch::Receiver<Devices>,
 }
 
 impl Presence {
     pub fn start(os: OperatingSystem) -> Result<(Self, mpsc::Receiver<IncomingOffer>)> {
-        let (refresh, changes) = watch::channel(());
+        let (refresh, changes) = watch::channel(0);
         let (available, devices) = watch::channel(Devices::new());
         let (offers, incoming) = mpsc::channel(1);
         thread::Builder::new()
@@ -73,7 +75,13 @@ impl Presence {
 
     /// Reload confirmed certificate roots and immediately remove revoked identities.
     pub fn refresh_trust(&self) {
-        self.refresh.send_replace(());
+        self.refresh.send_modify(|_| {});
+    }
+
+    #[cfg(any(target_os = "macos", test))]
+    pub fn restart_discovery(&self) {
+        self.refresh
+            .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
     }
 }
 
@@ -125,7 +133,7 @@ impl PairingDiscovery {
 
 async fn supervise(
     os: OperatingSystem,
-    mut changes: watch::Receiver<()>,
+    mut changes: watch::Receiver<u64>,
     publish: watch::Sender<Devices>,
     offers: mpsc::Sender<IncomingOffer>,
 ) {
@@ -167,7 +175,7 @@ async fn supervise(
 async fn run(
     identity: &Identity,
     os: OperatingSystem,
-    changes: &mut watch::Receiver<()>,
+    changes: &mut watch::Receiver<u64>,
     publish: &watch::Sender<Devices>,
     offers: &mpsc::Sender<IncomingOffer>,
 ) -> Result {
@@ -184,6 +192,7 @@ async fn run(
         can_receive: cfg!(any(target_os = "macos", target_arch = "x86_64")),
     };
     let mut endpoint = PresenceEndpoint::bind((Ipv4Addr::UNSPECIFIED, 0).into(), identity, local)?;
+    let mut generation = *changes.borrow_and_update();
     let mut trust = read_trust(ours);
     endpoint.set_trusted(trust.values().cloned().collect())?;
     let mut browser = NearbyBrowser::presence()?;
@@ -244,7 +253,21 @@ async fn run(
         };
         if reload {
             refreshed = Instant::now();
+            let current = *changes.borrow_and_update();
             let revised = read_trust(ours);
+            if current != generation {
+                // Queries and initial announcements can have been lost while
+                // macOS awaited consent. Replace just the routing hints. Keep
+                // the pinned endpoint and any in-flight session intact.
+                generation = current;
+                browser = NearbyBrowser::presence()?;
+                advertisement.take();
+                hints.clear();
+                probes = JoinSet::new();
+                reachability = Reachability::default();
+                advertisement = advertise(os, &endpoint, ours, &revised)?;
+                tracing::info!("resumed local discovery after network access changed");
+            }
             if !revised.keys().eq(trust.keys()) {
                 requests.abort_all();
                 endpoint.set_trusted(revised.values().cloned().collect())?;
@@ -575,5 +598,24 @@ impl Reachability {
                     .map(|(device, _)| (*pin, device.clone()))
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn a_trust_reload_cannot_swallow_a_pending_network_restart() {
+        let (refresh, mut events) = watch::channel(0);
+        let (_, devices) = watch::channel(Devices::new());
+        let presence = Presence { refresh, devices };
+        presence.refresh_trust();
+        assert_eq!(*events.borrow_and_update(), 0);
+        presence.restart_discovery();
+        presence.refresh_trust();
+        assert_eq!(*events.borrow_and_update(), 1);
+        assert!(!events.has_changed().unwrap());
+        assert!(presence.devices.borrow().is_empty());
     }
 }

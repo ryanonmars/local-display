@@ -1,6 +1,67 @@
 #import <AppKit/AppKit.h>
+#import <Network/Network.h>
 #include <dns_sd.h>
 #include <poll.h>
+
+// Keep the callback alive through cancellation, including any state handler
+// already queued by Network.framework. The browser never supplies peer data.
+@interface LDBrowseSink : NSObject {
+@public
+    void *context;
+    void (*releaseContext)(void *);
+}
+@end
+
+@implementation LDBrowseSink
+- (void)dealloc { releaseContext(context); }
+@end
+
+void *ld_observe_browse_policy(void *context, void (*report)(void *, int32_t, bool),
+                               void (*releaseContext)(void *)) {
+    @autoreleasepool {
+        LDBrowseSink *sink = [LDBrowseSink new];
+        sink->context = context;
+        sink->releaseContext = releaseContext;
+        if (@available(macOS 15.0, *)) {
+            nw_browse_descriptor_t service = nw_browse_descriptor_create_bonjour_service(
+                "_ldpresence._udp", "local.");
+            nw_browser_t browser = nw_browser_create(service, NULL);
+            if (!browser) return NULL;
+            nw_browser_set_queue(browser, dispatch_get_main_queue());
+            // Required before start. Results are deliberately ignored, including
+            // any cached local advertisements without a working multicast path.
+            nw_browser_set_browse_results_changed_handler(browser,
+                ^(nw_browse_result_t old, nw_browse_result_t current, bool complete) {
+                    (void)old; (void)current; (void)complete;
+                });
+            nw_browser_set_state_changed_handler(browser, ^(nw_browser_state_t state, nw_error_t error) {
+                if (state == nw_browser_state_ready) {
+                    report(sink->context, 0, false);
+                } else if (state == nw_browser_state_waiting || state == nw_browser_state_failed) {
+                    int32_t code = error && nw_error_get_error_domain(error) == nw_error_domain_dns
+                        ? nw_error_get_error_code(error) : kDNSServiceErr_Unknown;
+                    report(sink->context, code, state == nw_browser_state_failed);
+                }
+            });
+            nw_browser_start(browser);
+            return (__bridge_retained void *)browser;
+        }
+        return NULL;
+    }
+}
+
+void ld_cancel_browse_policy(void *handle) {
+    nw_browser_t browser = (__bridge_transfer nw_browser_t)handle;
+    nw_browser_cancel(browser);
+}
+
+bool ld_open_network_settings(void) {
+    @autoreleasepool {
+        NSString *pane = @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension";
+        // Open the parent pane. Do not assume a Local Network anchor exists.
+        return [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
+    }
+}
 
 // A raw multicast timeout is inconclusive. Ask the system browser in this
 // process, once, so a policy rejection isn't blamed on a trusted receiver.

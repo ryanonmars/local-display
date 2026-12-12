@@ -146,3 +146,54 @@ mod tests {
         assert!(!revoked_at_launch.begin_request());
     }
 }
+
+/// A browser becoming ready isn't proof of permission for other sockets.
+#[derive(Default, Clone, Copy, PartialEq)]
+pub(super) enum NetworkAccess {
+    #[default]
+    Unknown,
+    Blocked,
+    Browsing,
+}
+
+impl NetworkAccess {
+    pub(super) fn blocked(self) -> bool {
+        self == Self::Blocked
+    }
+
+    /// The raw discovery queries back off exponentially. Restart them once
+    /// after consent or a first result that missed the initial queries.
+    pub(super) fn observe(&mut self, blocked: bool, missed_start: bool) -> bool {
+        let restart = !blocked && (self.blocked() || (*self == Self::Unknown && missed_start));
+        *self = if blocked {
+            Self::Blocked
+        } else {
+            Self::Browsing
+        };
+        restart
+    }
+}
+
+#[cfg(test)]
+mod browse_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_policy_block_or_a_slow_first_start_restarts_routing() {
+        let mut browser = NetworkAccess::default();
+        assert!(!browser.blocked());
+        assert!(!browser.observe(false, false));
+        assert!(!browser.observe(false, true));
+        assert!(!browser.blocked());
+        assert!(!browser.observe(true, false));
+        assert!(browser.blocked());
+        assert!(!browser.observe(true, false));
+        assert!(browser.observe(false, false));
+        assert!(!browser.blocked());
+        assert!(!browser.observe(false, false));
+
+        let mut delayed = NetworkAccess::default();
+        assert!(delayed.observe(false, true));
+        assert!(!delayed.observe(false, true));
+    }
+}

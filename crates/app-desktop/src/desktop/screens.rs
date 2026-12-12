@@ -456,16 +456,35 @@ impl Desktop {
             }))
             .child(div().flex_1())
             .child(div().px_2().child(status(
-                if ready {
+                if self.network_blocked() {
+                    "Network blocked"
+                } else if ready {
                     "Local discovery"
                 } else {
                     "Discovery unavailable"
                 },
-                if ready { p.success } else { p.muted },
+                if self.network_blocked() {
+                    p.warning
+                } else if ready {
+                    p.success
+                } else {
+                    p.muted
+                },
             )))
     }
 
     fn add_button(&self, p: Palette, cx: &Context<Self>, id: &'static str) -> gpui::Stateful<Div> {
+        #[cfg(target_os = "macos")]
+        if self.network_blocked() {
+            return button(
+                id,
+                "Privacy & security",
+                p,
+                Button::Secondary,
+                cx,
+                Self::network_settings,
+            );
+        }
         on_activate(
             control(id, p, Button::Secondary)
                 .child(icon("plus", p.accent, 15.))
@@ -473,6 +492,20 @@ impl Desktop {
             cx,
             |view, _, cx| view.add_device(cx),
         )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn network_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog == Some(Dialog::Add) {
+            self.close_dialog(window, cx);
+        }
+        if !display_platform_macos::permissions::open_network_settings() {
+            self.notice = Some((
+                "Open System Settings → Privacy & Security → Local Network.".into(),
+                true,
+            ));
+            cx.notify();
+        }
     }
 
     fn screen_title(
@@ -576,6 +609,19 @@ impl Desktop {
             body = body.child(self.active_display_card(pin, session, p, motion_enabled, cx));
         } else if let Some(pin) = selected {
             body = body.child(self.available_display_card(pin, p, busy, cx));
+        } else if self.network_blocked() {
+            return body
+                .child(self.this_computer(p))
+                .child(heading(available_heading))
+                .child(design::grouped_surface(
+                    [design::empty(
+                        "devices",
+                        "Local network access blocked",
+                        "Allow Local Display in System Settings → Privacy & Security → Local Network.",
+                        p,
+                    )],
+                    p,
+                ));
         } else {
             return body
                 .child(self.this_computer(p))
