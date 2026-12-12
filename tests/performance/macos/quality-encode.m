@@ -92,7 +92,7 @@ static CVPixelBufferRef read_source(FILE *file, int width, int height) {
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 9) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT\n");
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|sparse|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h == 2048 ? 2732 : h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
@@ -103,10 +103,11 @@ int main(int argc, const char **argv) { @autoreleasepool {
     // Change only the encoder-local clock and matching rate budget. The
     // quality harness still measures one picture per 1/60 s of real content.
     bool fastClock = !strcmp(argv[6], "double-clock");
+    bool sparse = !strcmp(argv[6], "sparse");
     int timeScale = fastClock ? FPS * 2 : FPS;
     if (!strcmp(argv[6], "lowlat")) policy = BenchmarkLowLatency;
     else if (!strcmp(argv[6], "vbv")) policy = BenchmarkVBV;
-    else if (!strcmp(argv[6], "offline") || !strcmp(argv[6], "hevc-offline")) policy = BenchmarkOffline;
+    else if (sparse || !strcmp(argv[6], "offline") || !strcmp(argv[6], "hevc-offline")) policy = BenchmarkOffline;
     else if (!strcmp(argv[6], "speed")) policy = BenchmarkSpeed;
     else if (!hevc && !fastClock && strcmp(argv[6], "stock")) return 2;
     if ((h != 720 && h != 1080 && h != 1440 && h != 2048) || count < 60 || count > 900 || bps < 1000000 ||
@@ -123,7 +124,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     __attribute__((objc_precise_lifetime)) dispatch_semaphore_t slots = dispatch_semaphore_create(4);
     Frame *frames = calloc(count, sizeof(*frames));
     VTCompressionSessionRef session = NULL;
-    OSStatus status = make_test_encoder(codec, w, h, bps, FPS, FPS, window, peak, policy, encoded,
+    OSStatus status = make_test_encoder(codec, w, h, bps, sparse ? 60 * FPS : FPS, FPS, window, peak, policy, encoded,
                                        (__bridge void *)slots, &session, NULL);
     bool ok = !status && frames;
     for (int i = 0; ok && i < count; i++) { @autoreleasepool {

@@ -36,6 +36,7 @@ class ReceiverTrials(unittest.TestCase):
         self.assertEqual(result["presented"], 6)
         self.assertEqual(result["drawable_fps"], 30)
         self.assertEqual(result["sync_holds80"], 1)
+        self.assertEqual(result["sync_inputs"], 2)
         self.assertEqual(result["unconfirmed_recovery"], 1)
 
     def test_pool_rejects_different_workloads_and_duplicated_order(self):
