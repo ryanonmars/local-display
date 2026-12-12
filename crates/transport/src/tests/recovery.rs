@@ -6,6 +6,7 @@
 //! cargo test --locked -p display-transport bounded_cursor_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport asymmetric_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport receipt_age_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport paced_cursor_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -13,7 +14,8 @@
 //! Timing is from scheduled capture to read completion on a single clock.
 //! Stock uses the normal 1 MiB sender budget. Tight limits it to 128 KiB.
 //! Relief temporarily restores 1 MiB for a large sync write. This global
-//! budget also affects control streams, timed only by receipt_age_recovery.
+//! budget also affects control streams. The receipt-age and pacing fixtures
+//! separately time control delivery.
 //! AckGate keeps stock QUIC settings and delays releasing a writer slot
 //! during sustained ACK silence, allowing late raw captures to supersede.
 //! Receipts and ReadGate return one sequence number per complete frame on
@@ -47,6 +49,9 @@ enum Window {
     Cursor1024,
     Cursor1024Bounded,
     Cursor1024Age,
+    Priority,
+    Chunked,
+    Paced,
 }
 
 const READ_BUDGET: usize = 4;
@@ -59,15 +64,17 @@ impl Window {
     fn gated(self) -> bool {
         matches!(
             self,
-            Self::ReadGate | Self::Cursor1024Bounded | Self::Cursor1024Age
+            Self::ReadGate
+                | Self::Cursor1024Bounded
+                | Self::Cursor1024Age
+                | Self::Priority
+                | Self::Chunked
+                | Self::Paced
         )
     }
 
     fn full_credit(self) -> bool {
-        matches!(
-            self,
-            Self::Cursor1024 | Self::Cursor1024Bounded | Self::Cursor1024Age
-        )
+        matches!(self, Self::Cursor1024) || (self.gated() && !matches!(self, Self::ReadGate))
     }
 
     fn motion(self) -> bool {
@@ -135,6 +142,10 @@ impl Fault {
     }
 }
 
+fn serialization_time(bytes: usize) -> Duration {
+    Duration::from_nanos(bytes as u64 * 125) // 64 Mbit/s
+}
+
 // Shape the forward path only. Replies pass through immediately. Drop at
 // proxy ingress in the specified directions. Keep pre-event packets
 // already on the simulated link. No modification of OS networking or traffic.
@@ -178,7 +189,7 @@ async fn relay(
         if source == host {
             // 64 Mbit/s, 8ms fixed propagation. Fail on proxy overload rather
             // than introducing unmeasured queue loss.
-            free = free.max(now) + Duration::from_nanos(count as u64 * 125);
+            free = free.max(now) + serialization_time(count);
             assert!(pending.len() < 1024);
             pending.push_back((free + 8 * MS, buf[..count].to_vec()));
         } else {
@@ -327,6 +338,9 @@ async fn write(
     mut rx: mpsc::Receiver<u64>,
 ) -> WriterMeasurements {
     let mut media = host.open_video().await.unwrap();
+    if matches!(window, Window::Priority) {
+        media.set_priority(-1).unwrap();
+    }
     let mut metrics = WriterMeasurements::default();
     let mut gate = AckSilence::default();
     let mut previous = Duration::ZERO;
@@ -350,10 +364,28 @@ async fn write(
             host.0.set_send_window(1024 * 1024);
         }
         let start = Instant::now();
-        timeout(
-            Duration::from_secs(2),
-            video::write_frame(&mut media, &picture),
-        )
+        timeout(Duration::from_secs(2), async {
+            if size > 128 * 1024 && matches!(window, Window::Chunked | Window::Paced) {
+                // Both controls pay exactly the same fixture-only copy.
+                // Keep the wire format, bytes, order and reader unchanged.
+                let mut unit = Vec::with_capacity(size + 64);
+                video::write_frame(&mut unit, &picture).await?;
+                for (i, part) in unit.chunks(16_384).enumerate() {
+                    if matches!(window, Window::Paced) && i != 0 {
+                        // Optimistic oracle: only the fixture knows the
+                        // forward service rate. No pacing after a late wake.
+                        let deadline = start + serialization_time(i * 16_384);
+                        if deadline > Instant::now() {
+                            sleep_until(deadline).await;
+                        }
+                    }
+                    media.write_all(part).await?;
+                }
+                Ok(())
+            } else {
+                video::write_frame(&mut media, &picture).await
+            }
+        })
         .await
         .expect("production write timeout")
         .unwrap();
@@ -810,6 +842,27 @@ async fn wireless_cursor_recovery() {
 #[ignore = "local-only combined complete-read and independent cursor experiment"]
 async fn bounded_cursor_recovery() {
     compare(&[Window::Cursor1024, Window::Cursor1024Bounded]).await;
+}
+
+// Bound how much of the cursor tail can be attributed to filling the link
+// ahead of a datagram. The oracle may only be used on this simulated path.
+#[tokio::test]
+#[ignore = "local-only burst serialization, stream priority and cursor scheduling"]
+async fn paced_cursor_recovery() {
+    report_header();
+    let arms = [
+        Window::Cursor1024Bounded,
+        Window::Priority,
+        Window::Chunked,
+        Window::Paced,
+    ];
+    for fault in [Fault::Burst, Fault::BurstBlackout(300)] {
+        for &window in arms.iter().chain(arms.iter().rev()) {
+            timeout(Duration::from_secs(8), trial(fault, window, true))
+                .await
+                .unwrap();
+        }
+    }
 }
 
 // Reverse loss removes both receipt feedback and transport ACKs. Comparing
