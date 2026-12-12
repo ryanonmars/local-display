@@ -82,6 +82,40 @@ def checked_rows(frames, pulled, written, start, end):
     return rows
 
 
+def severe_holds(rows, pts):
+    """Match adjacent shown IDs, including all intervening replaced pictures.
+
+    Source PTS gaps apply to transmitted samples only. An admission drop can
+    therefore also explain one. Never subtract times across the endpoints.
+    """
+    if len(pts) != len(rows):
+        raise ValueError("incomplete source PTS join")
+    counts = dict(total=0, sync=0, source50=0, source80=0, sync_and_source50=0,
+                  unknown_source=0, reordered=0)
+    previous = None
+    for index, frame in enumerate(rows):
+        if "presented_us" not in frame.times:
+            continue
+        if previous is not None:
+            gap = frame.times["presented_us"] - rows[previous].times["presented_us"]
+            if gap <= 0:
+                counts["reordered"] += 1
+            if gap >= 80_000:
+                counts["total"] += 1
+                sync = any(f.keyframe for f in rows[previous + 1:index + 1])
+                counts["sync"] += sync
+                pairs = list(zip(pts[previous:index], pts[previous + 1:index + 1]))
+                if any(a is None or b is None or b <= a for a, b in pairs):
+                    counts["unknown_source"] += 1
+                else:
+                    longest = max(b - a for a, b in pairs)
+                    counts["source50"] += longest >= 50_000_000
+                    counts["source80"] += longest >= 80_000_000
+                    counts["sync_and_source50"] += sync and longest >= 50_000_000
+        previous = index
+    return {"hold80_" + name: value for name, value in counts.items()}
+
+
 def arm(path, host_path, workload, bounds=None):
     phases, pulled, written = trial.read_host(host_path)
     if len(phases) != 1:
@@ -155,6 +189,7 @@ def measure_phase(path, workload, phase, pulled, written, bounds=None, config=No
             describe(report, f"{name}_{label}_ms",
                      [(f.times[b] - f.times[a]) / 1000 for f in group if a in f.times and b in f.times])
     pts = [pulled[f.capture][2] for f in rows]
+    report.update(severe_holds(rows, pts))
     describe(report, "transmitted_source_pts_gap_ms",
              [(b-a)/1e6 for a,b in zip(pts, pts[1:]) if a is not None and b is not None and b>a])
     for kind, match in (("host", "host network transmitted_fps="),
