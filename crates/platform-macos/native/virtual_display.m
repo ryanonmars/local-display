@@ -238,8 +238,7 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
             return display_virtual_topology_invalid;
         }
         for (uint32_t i = 0; i < count; ++i) {
-            if (CGDisplayVendorNumber(ids[i]) == 0xF405 && CGDisplayModelNumber(ids[i]) == 1 &&
-                CGDisplaySerialNumber(ids[i]) == serial) {
+            if (CGDisplayVendorNumber(ids[i]) == 0xF405 && CGDisplayModelNumber(ids[i]) == 1) {
                 return display_virtual_topology_invalid;
             }
         }
