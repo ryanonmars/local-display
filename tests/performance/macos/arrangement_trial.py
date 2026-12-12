@@ -12,7 +12,7 @@ import re
 import subprocess as sp
 import time
 
-from receiver_trial import MODES, online, read, stop, verify_seam, wait_for
+from receiver_trial import MODES, host_pid, online, read, stop, verify_seam, wait_for
 
 
 def cycle(args, name, prior):
@@ -64,6 +64,10 @@ def cycle(args, name, prior):
         finally:
             stop(producer)
     wait_for(lambda: observed("lifecycle cycles complete cycles=1"), 6, "missing lifecycle completion")
+    # The completion log precedes AppKit shutdown. Keep the trial lock until
+    # the next launch can safely reuse this same signed bundle.
+    executable = args.app / "Contents/MacOS/display-desktop"
+    wait_for(lambda: host_pid(executable) is None, 12, "arrangement host still running")
     if online() != before or not observed("capture and display lease released"):
         raise RuntimeError("missing release or incorrect final topology")
     if not observed("verified new scene after placement"):
