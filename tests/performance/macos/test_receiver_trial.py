@@ -12,6 +12,22 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_stop_only_signals_the_exact_trial_process(self):
+        exe = Path("/dev/Local Display.app/Contents/MacOS/display-desktop")
+        with patch.object(runner, "host_pid", return_value=12), \
+             patch.object(runner.sp, "run") as probe, patch.object(runner.os, "kill") as kill:
+            runner.stop_trial(exe, None)
+            runner.stop_trial(exe, 10)
+            probe.assert_not_called()
+            for suffix in ("", " --design-preview", " --trial-offer-extra"):
+                probe.return_value = SimpleNamespace(returncode=0, stdout=f"{exe}{suffix}\n")
+                with self.assertRaisesRegex(RuntimeError, "refusing"):
+                    runner.stop_trial(exe, 12)
+            kill.assert_not_called()
+            probe.return_value = SimpleNamespace(returncode=0, stdout=f"{exe} --trial-offer auto x\n")
+            runner.stop_trial(exe, 12)
+            kill.assert_called_once_with(12, runner.signal.SIGTERM)
+
     def test_pool_matches_only_prior_deltas_in_the_same_trimmed_window(self):
         pool = MotionPool()
         # The second window has no local delta 100 ms clear of both
