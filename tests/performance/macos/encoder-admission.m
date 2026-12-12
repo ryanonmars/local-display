@@ -16,6 +16,11 @@
 @end
 
 @implementation AdmissionTestCapture
+- (bool)hasRealTimeHint:(bool)realtime {
+    return _encoder && encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
+                                                 realtime ? kCFBooleanTrue : kCFBooleanFalse);
+}
+
 // Hold one completion without blocking a VideoToolbox callback thread. The
 // test can now deliver a newer source before a genuine submission fails.
 - (void)encoded:(uintptr_t)token status:(OSStatus)status flags:(VTEncodeInfoFlags)flags
@@ -197,26 +202,63 @@ static void exercise(bool realtime) {
 }
 
 
-int main(void) {
+static void check_schedule_policy(void) {
     LDCaptureConfig config = {.width = 2732, .height = 2048, .fps = 60, .extended_display = true};
-    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
-    assert(!measured_full_speed_mode(config, "Apple M1", 27));
-    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 26));
+    CFStringRef id = measured_encoder(config, "Apple M3 Pro", 27);
+    assert(id && CFEqual(id, CFSTR("com.apple.videotoolbox.videoencoder.ave.avc")));
+    assert(!measured_encoder(config, NULL, 27));
+    assert(!measured_encoder(config, "Apple M1", 27));
+    assert(!measured_encoder(config, "Intel", 27));
+    assert(!measured_encoder(config, "Apple M3 Pro", 26));
+    assert(!measured_encoder(config, "Apple M3 Pro", 28));
     config.extended_display = false;
-    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(!measured_encoder(config, "Apple M3 Pro", 27));
     config.extended_display = true;
     config.width = 2560;
     config.height = 1440;
-    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(measured_encoder(config, "Apple M3 Pro", 27));
     config.fps = 30;
-    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(!measured_encoder(config, "Apple M3 Pro", 27));
     config.fps = 60;
     config.width = 1920;
     config.height = 1080;
-    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(measured_encoder(config, "Apple M3 Pro", 27));
     config.width = 1280;
     config.height = 720;
-    assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    assert(!measured_encoder(config, "Apple M3 Pro", 27));
+    assert(!encoder_value_matches(NULL, kCFBooleanFalse));
+    assert(!encoder_value_matches((__bridge CFTypeRef)@0, kCFBooleanFalse));
+    assert(!encoder_value_matches((__bridge CFTypeRef)@1, kCFBooleanTrue));
+    assert(!encoder_value_matches(kCFBooleanTrue, kCFBooleanFalse));
+    assert(encoder_value_matches((__bridge CFTypeRef)@NO, kCFBooleanFalse));
+    puts("PASS: measured scheduling profiles and strict property types");
+}
+
+static void check_prepared_encoder(void) {
+    LDCaptureConfig config = {.width = 1920, .height = 1080, .fps = 60, .bitrate = 12441600,
+                              .extended_display = true};
+    AdmissionTestCapture *automatic = [AdmissionTestCapture new];
+    assert([automatic configureEncoder:config]);
+    bool measured = measured_host_encoder(config) != NULL;
+    assert([automatic hasRealTimeHint:!measured]);
+    [automatic stop];
+
+    // Simulate a different encoder being allocated by the driver. The
+    // previous session must be discarded before any sample can reach it.
+    AdmissionTestCapture *fallback = [AdmissionTestCapture new];
+    assert([fallback configureEncoder:config measuredEncoder:CFSTR("unavailable-test-encoder")]);
+    assert([fallback hasRealTimeHint:true]);
+    [fallback stop];
+    printf("PASS: prepared encoder realtime=%d, mismatched encoder fallback verified\n", !measured);
+}
+
+int main(int argc, const char *argv[]) {
+    @autoreleasepool {
+        check_schedule_policy();
+        if (argc == 2 && strcmp(argv[1], "--policy-only") == 0) return 0;
+        if (argc != 1) return 2;
+        check_prepared_encoder();
+    }
     exercise(true);
     exercise(false);
 }

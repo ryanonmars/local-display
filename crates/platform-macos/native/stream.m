@@ -31,30 +31,58 @@ typedef struct {
     bool extended_display;
 } LDCaptureConfig;
 
-// On this measured host the AVE encoder slows after ~3 * ExpectedFrameRate
-// inputs even at a constant 60 Hz. The same hint reduced 1080p service
-// time without changing decoded fixture pixels. Admission,
-// timestamps, rate control, recovery and display cadence are still real-time.
-// RealTime=false can buffer on other encoders. Keep the old policy there.
-static bool measured_full_speed_mode(LDCaptureConfig config, const char *chip, NSInteger osMajor) {
-    return config.extended_display && config.fps == 60 &&
-           ((config.width == 1920 && config.height == 1080) ||
-            (config.width == 2732 && config.height == 2048) ||
-            (config.width == 2560 && config.height == 1440)) &&
-           osMajor == 27 && !strcmp(chip, "Apple M3 Pro");
+// A writable RealTime hint alone cannot establish low latency. On the measured
+// AVE path, disabling the hint avoids a slowdown after ~3 * ExpectedFrameRate
+// inputs. Other encoders may buffer. Extend these H.264 profiles only after
+// paced, warmed-up comparisons of service time, recovery and decoded quality.
+typedef struct {
+    uint32_t width, height, fps;
+} LDMeasuredMode;
+
+typedef struct {
+    const char *chip;
+    NSInteger osMajor;
+    CFStringRef encoderID;
+    const LDMeasuredMode *modes;
+    size_t modeCount;
+} LDMeasuredSchedule;
+
+static CFStringRef measured_encoder(LDCaptureConfig config, const char *chip, NSInteger osMajor) {
+    static const LDMeasuredMode aveModes[] = {{1920, 1080, 60}, {2560, 1440, 60}, {2732, 2048, 60}};
+    static const LDMeasuredSchedule profiles[] = {
+        {"Apple M3 Pro", 27, CFSTR("com.apple.videotoolbox.videoencoder.ave.avc"),
+         aveModes, sizeof(aveModes) / sizeof(aveModes[0])},
+    };
+    if (!config.extended_display || !chip) return NULL;
+    for (size_t n = 0; n < sizeof(profiles) / sizeof(profiles[0]); ++n) {
+        const LDMeasuredSchedule *p = &profiles[n];
+        if (p->osMajor != osMajor || strcmp(p->chip, chip)) continue;
+        for (size_t i = 0; i < p->modeCount; ++i) {
+            LDMeasuredMode mode = p->modes[i];
+            if (mode.width == config.width && mode.height == config.height && mode.fps == config.fps) {
+                return p->encoderID;
+            }
+        }
+    }
+    return NULL;
 }
 
-static bool prefer_full_speed(LDCaptureConfig config) {
+static CFStringRef measured_host_encoder(LDCaptureConfig config) {
     char chip[128] = {0};
     size_t size = sizeof(chip) - 1;
-    return sysctlbyname("machdep.cpu.brand_string", chip, &size, NULL, 0) == 0 &&
-           measured_full_speed_mode(config, chip, NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+    if (sysctlbyname("machdep.cpu.brand_string", chip, &size, NULL, 0) != 0) return NULL;
+    return measured_encoder(config, chip, NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
+}
+
+// NSNumber compares @0 and @NO equal. VideoToolbox properties have exact types.
+static bool encoder_value_matches(CFTypeRef actual, CFTypeRef expected) {
+    return actual && CFGetTypeID(actual) == CFGetTypeID(expected) && CFEqual(actual, expected);
 }
 
 static bool encoder_property_matches(VTCompressionSessionRef session, CFStringRef key, CFTypeRef expected) {
     CFTypeRef actual = NULL;
     OSStatus status = VTSessionCopyProperty(session, key, NULL, &actual);
-    bool matched = status == noErr && actual && CFGetTypeID(actual) == CFGetTypeID(expected) && CFEqual(actual, expected);
+    bool matched = status == noErr && encoder_value_matches(actual, expected);
     if (actual) CFRelease(actual);
     return matched;
 }
@@ -362,11 +390,6 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     };
     if (VTSessionSetProperties(_encoder, (__bridge CFDictionaryRef)properties) != noErr) return false;
 #ifdef LD_ENCODER_TRIAL
-    if (_trial.compareOffline) {
-        if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
-                                      realTime ? kCFBooleanTrue : kCFBooleanFalse)) return false;
-        fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime);
-    }
     if (_trial.fixedGOPSeconds) fprintf(stderr, "gop_trial configured target_bps=%u window_ms=%u peak_percent=%u\n",
                                          averageBitrate, _trial.capAtCreation ? _trial.windowMs : 0,
                                          _trial.capAtCreation ? _trial.peakPercent : 0);
@@ -385,27 +408,31 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         CFTypeRef active = NULL;
         OSStatus status = VTSessionCopyProperty(_encoder,
             kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &active);
-        bool confirmed = status == noErr && active && CFEqual(active, kCFBooleanTrue);
+        bool confirmed = status == noErr && encoder_value_matches(active, kCFBooleanTrue);
         if (active) CFRelease(active);
         fprintf(stderr, "trial_low_latency hardware_required=1 activation_readback=%d\n", (int)status);
         return confirmed || status == kVTPropertyNotSupportedErr;
     }
 #endif
-    return hardware_active(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder);
-}
-
-- (bool)configureEncoder:(LDCaptureConfig)config {
+    if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+                                  kCFBooleanTrue)) return false;
 #ifdef LD_ENCODER_TRIAL
-    // Keep reference arms reproducible. Explicit experiments must fail if
-    // their requested hint is unavailable, never silently change arms.
-    if (_trial.fixedGOPSeconds || _trial.startFile) {
-        return [self configureEncoder:config realTime:!_trial.offline];
+    if (_trial.compareOffline) {
+        if (!encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime,
+                                      realTime ? kCFBooleanTrue : kCFBooleanFalse)) return false;
+        fprintf(stderr, "vt_schedule realtime=%d verified=1\n", realTime);
     }
 #endif
-    if (prefer_full_speed(config)) {
+    return true;
+}
+
+- (bool)configureEncoder:(LDCaptureConfig)config measuredEncoder:(CFStringRef)encoderID {
+    if (encoderID) {
+        // The driver chooses the actual encoder. Verify the prepared session
+        // before submitting any input, including for systems with multiple GPUs.
         if ([self configureEncoder:config realTime:false] &&
-            encoder_property_matches(_encoder, kVTCompressionPropertyKey_EncoderID,
-                                     CFSTR("com.apple.videotoolbox.videoencoder.ave.avc")) &&
+            encoder_property_matches(_encoder, kVTCompressionPropertyKey_EncoderID, encoderID) &&
+            encoder_property_matches(_encoder, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse) &&
             encoder_property_matches(_encoder, kVTCompressionPropertyKey_RealTime, kCFBooleanFalse)) {
 #ifdef LD_ENCODER_TRIAL
             fprintf(stderr, "vt_schedule realtime=0 verified=1 automatic=1\n");
@@ -421,6 +448,16 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         }
     }
     return [self configureEncoder:config realTime:true];
+}
+
+- (bool)configureEncoder:(LDCaptureConfig)config {
+#ifdef LD_ENCODER_TRIAL
+    // Explicit experiments must fail if their requested hint is unavailable.
+    if (_trial.fixedGOPSeconds || _trial.startFile) {
+        return [self configureEncoder:config realTime:!_trial.offline];
+    }
+#endif
+    return [self configureEncoder:config measuredEncoder:measured_host_encoder(config)];
 }
 
 - (int)start:(LDCaptureConfig)config {
