@@ -106,6 +106,16 @@ final class BenchScene: UIResponder, UIWindowSceneDelegate {
 
 final class BenchScreen: UIViewController {
     private var started = false
+    private var refreshProbe: CADisplayLink?
+    private var refreshTicks = 0
+    private var fastTicks = 0
+
+    @objc private func tick(_ link: CADisplayLink) {
+        refreshTicks += 1
+        let interval = link.targetTimestamp - link.timestamp
+        if interval > 0 && interval < 1.0 / 90 { fastTicks += 1 }
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         guard !started else { return }
@@ -124,11 +134,26 @@ final class BenchScreen: UIViewController {
             view.addSubview(host.view)
             host.didMove(toParent: self)
             surface = pipeline
+            // Isolate compositor scheduling from the 60 Hz producer. Neither
+            // rate issues draws or duplicates a video frame on display ticks.
+            if CommandLine.arguments.contains("--probe-refresh") {
+                let high = CommandLine.arguments.contains("--high-refresh")
+                let hz: Float = high ? 120 : 60
+                let link = CADisplayLink(target: self, selector: #selector(tick(_:)))
+                link.preferredFrameRateRange = CAFrameRateRange(minimum: hz, maximum: hz, preferred: hz)
+                link.add(to: .main, forMode: .common)
+                refreshProbe = link
+            }
         }
         NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil,
                                                queue: nil) { _ in ReceiverSurfaceProbe.shared.interrupted() }
         UIApplication.shared.isIdleTimerDisabled = true
         runProbe(layer: layer, surface: surface) { result, succeeded in
+            if let link = self.refreshProbe {
+                link.invalidate()
+                self.refreshProbe = nil
+                print("refresh_probe requested=\(link.preferredFrameRateRange.preferred ?? 0) ticks=\(self.refreshTicks) above90=\(self.fastTicks)")
+            }
             print(result)
             fflush(stdout)
             let label = UILabel(frame: self.view.bounds.insetBy(dx: 20, dy: 50))

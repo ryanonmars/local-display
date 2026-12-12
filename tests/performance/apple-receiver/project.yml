@@ -34,6 +34,7 @@ targets:
       base:
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: LOCAL_DISPLAY_RECEIVER_BENCH
         TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Refresh.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown"

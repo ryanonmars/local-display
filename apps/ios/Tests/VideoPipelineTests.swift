@@ -6,6 +6,18 @@ import XCTest
 @testable import LocalDisplay
 
 final class VideoPipelineTests: XCTestCase {
+    func testMotionWindowExpiresAndRequiresNewInputAfterAStall() {
+        var motion = MotionWindow()
+        XCTAssertFalse(motion.active(at: 1))
+        XCTAssertFalse(motion.offer(at: 1))
+        XCTAssertFalse(motion.offer(at: 1.02))
+        XCTAssertTrue(motion.offer(at: 1.04))
+        XCTAssertTrue(motion.active(at: 1.15))
+        XCTAssertFalse(motion.active(at: 1.17))
+        XCTAssertFalse(motion.offer(at: 1.18))
+        XCTAssertFalse(motion.offer(at: 1.5))
+    }
+
     private final class WakeCounter: @unchecked Sendable {
         private let lock = NSLock()
         private var count = 0

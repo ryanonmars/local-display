@@ -271,6 +271,7 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
     result["cursor_fixture_enabled"] = overlay
     result["two_drawables"] = CommandLine.arguments.contains("--two-drawables")
     result["immediate_draw"] = CommandLine.arguments.contains("--immediate-draw")
+    result["motion_refresh_requested"] = CommandLine.arguments.contains("--fresh-drawables")
     result["foreground_interruptions"] = ReceiverSurfaceProbe.shared.interruptionCount
     if let surface {
         let probe = ReceiverSurfaceProbe.shared
