@@ -4,7 +4,9 @@
 # Physical iPhone: DEVELOPMENT_TEAM=TEAM ./run.sh DEVICE_UDID FIXTURE_DIR
 # Set BENCH_HEIGHTS or BENCH_STAGES to run selected trials, e.g. BENCH_STAGES=surface.
 # For the phone surface stage, set BENCH_CURSOR_OVERLAY=1, BENCH_TWO_DRAWABLES=1,
-# or BENCH_IMMEDIATE_DRAW=1 for isolated A/B trials. Defaults reproduce production.
+# or BENCH_IMMEDIATE_DRAW=1 for isolated A/B trials. BENCH_REFRESH=60 or
+# 120 holds a display link for the probe. BENCH_REFRESH=motion exercises
+# the idle-expiring path instead. Input is always 60 Hz.
 # Generate the three synthetic fixtures with scripts/build-receiver-bench-fixtures.sh.
 # ios uses a separate development-only application and existing provisioning.
 set -euo pipefail
@@ -56,6 +58,19 @@ for height in "${heights[@]}"; do
                 [[ ${BENCH_CURSOR_OVERLAY:-0} == 1 ]] && flags+=(--cursor-overlay)
                 [[ ${BENCH_TWO_DRAWABLES:-0} == 1 ]] && flags+=(--two-drawables)
                 [[ ${BENCH_IMMEDIATE_DRAW:-0} == 1 ]] && flags+=(--immediate-draw)
+                case "${BENCH_REFRESH:-default}" in
+                    default) ;;
+                    60) flags+=(--probe-refresh) ;;
+                    120) flags+=(--probe-refresh --high-refresh) ;;
+                    motion)
+                        if [[ ${BENCH_IMMEDIATE_DRAW:-0} == 1 ]]; then
+                            echo "Motion controls immediate drawing itself" >&2
+                            exit 2
+                        fi
+                        flags+=(--fresh-drawables)
+                        ;;
+                    *) echo "BENCH_REFRESH must be default, 60, 120 or motion" >&2; exit 2 ;;
+                esac
             fi
             xcrun devicectl device process launch --timeout 45 --device "$device" --terminate-existing \
                 --console "$bundle" -- "${flags[@]}"

@@ -31,6 +31,24 @@ struct MobileReceiverView: UIViewRepresentable {
     }
 }
 
+// A diagnostic opt-in. Keep the producer at its negotiated cadence. Ask the
+// compositor for shorter intervals only while frames are actually arriving.
+struct MotionWindow {
+    private var last: CFTimeInterval?
+    private var consecutive = 0
+
+    mutating func offer(at now: CFTimeInterval) -> Bool {
+        consecutive = active(at: now) ? min(3, consecutive + 1) : 1
+        last = now
+        return consecutive == 3
+    }
+
+    func active(at now: CFTimeInterval) -> Bool {
+        guard let last else { return false }
+        return now >= last && now - last < 0.125
+    }
+}
+
 @MainActor
 private final class PlaybackSurface: MTKView {
     var pipeline: MobileVideoPipeline?
@@ -38,6 +56,41 @@ private final class PlaybackSurface: MTKView {
     private let surface = UUID()
     private var cursorOverlay: MobileCursorOverlay?
     private var cursorState: CursorSnapshot?
+    private static let probe = CommandLine.arguments.contains("--fresh-drawables")
+        && Bundle.main.object(forInfoDictionaryKey: "CADisableMinimumFrameDurationOnPhone") as? Bool == true
+    private var motion = MotionWindow()
+    private var refresh: CADisplayLink?
+
+    private func endRefresh() {
+        refresh?.invalidate()
+        refresh = nil
+        motion = MotionWindow()
+    }
+
+    @objc private func checkIdle(_ link: CADisplayLink) {
+        if !motion.active(at: CACurrentMediaTime()) || window == nil {
+            endRefresh()
+        }
+    }
+
+    private func drawIfMoving() -> Bool {
+        guard let scene = window?.windowScene, scene.activationState == .foregroundActive,
+              traitCollection.userInterfaceIdiom == .phone, scene.screen.maximumFramesPerSecond >= 120,
+              motion.offer(at: CACurrentMediaTime()) else { return false }
+        if refresh == nil {
+            guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
+                  ProcessInfo.processInfo.thermalState.rawValue < ProcessInfo.ThermalState.serious.rawValue
+            else { return false }
+            // The link never issues draws. The single-flight mailbox wakes
+            // Metal once for each newest pending picture, including after idle.
+            let link = CADisplayLink(target: self, selector: #selector(checkIdle(_:)))
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+            link.add(to: .main, forMode: .common)
+            refresh = link
+        }
+        draw()
+        return true
+    }
 
     func bind(_ pipeline: MobileVideoPipeline) {
         guard self.pipeline !== pipeline else { return }
@@ -69,6 +122,7 @@ private final class PlaybackSurface: MTKView {
         }
         pipeline.display.attach(surface) { [weak self] in
             DispatchQueue.main.async { [weak self] in
+                if Self.probe, self?.drawIfMoving() == true { return }
                 #if LOCAL_DISPLAY_RECEIVER_BENCH
                 if Self.immediateDraw {
                     self?.draw()
@@ -85,6 +139,7 @@ private final class PlaybackSurface: MTKView {
     #endif
 
     func unbind() {
+        endRefresh()
         pipeline?.display.detach(surface)
         pipeline?.cursor.detach(surface)
         cursorState = nil
@@ -117,7 +172,7 @@ private final class PlaybackSurface: MTKView {
     override func didMoveToWindow() {
         super.didMoveToWindow()
         cursorOverlay?.update(window == nil ? nil : cursorState, in: bounds)
-        if window != nil { setNeedsDisplay() }
+        if window != nil { setNeedsDisplay() } else { endRefresh() }
     }
 }
 
