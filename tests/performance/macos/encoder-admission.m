@@ -213,6 +213,9 @@ int main(void) {
     config.fps = 60;
     config.width = 1920;
     config.height = 1080;
+    assert(measured_full_speed_mode(config, "Apple M3 Pro", 27));
+    config.width = 1280;
+    config.height = 720;
     assert(!measured_full_speed_mode(config, "Apple M3 Pro", 27));
     exercise(true);
     exercise(false);

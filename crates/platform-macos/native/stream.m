@@ -32,12 +32,14 @@ typedef struct {
 } LDCaptureConfig;
 
 // On this measured host the AVE encoder slows after ~3 * ExpectedFrameRate
-// inputs even at a constant 60 Hz. Let VT finish at full speed. Admission,
+// inputs even at a constant 60 Hz. The same hint reduced 1080p service
+// time without changing decoded fixture pixels. Admission,
 // timestamps, rate control, recovery and display cadence are still real-time.
 // RealTime=false can buffer on other encoders. Keep the old policy there.
 static bool measured_full_speed_mode(LDCaptureConfig config, const char *chip, NSInteger osMajor) {
     return config.extended_display && config.fps == 60 &&
-           ((config.width == 2732 && config.height == 2048) ||
+           ((config.width == 1920 && config.height == 1080) ||
+            (config.width == 2732 && config.height == 2048) ||
             (config.width == 2560 && config.height == 1440)) &&
            osMajor == 27 && !strcmp(chip, "Apple M3 Pro");
 }
