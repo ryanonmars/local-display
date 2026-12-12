@@ -65,6 +65,29 @@ fn rejects_unknown_virtual_display_mode_before_accessing_window_server() {
 }
 
 #[test]
+fn position_helper_rejects_a_standalone_launch() {
+    let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+        .arg("--local-display-position-helper")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(output.stdout.is_empty());
+}
+
+#[test]
+#[ignore = "requires one active Mac display, temporarily moves a leased extension"]
+fn moves_only_the_live_extension_and_releases_it() {
+    let baseline = online_displays();
+    let status = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+        .arg("verify-placement")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(online_displays(), baseline);
+}
+
+#[test]
 #[ignore = "requires an active macOS desktop and creates temporary displays"]
 fn supported_resolutions_and_refresh_rates_can_be_recreated() {
     let baseline = online_displays();
