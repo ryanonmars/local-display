@@ -91,6 +91,16 @@ final class MobileVideoPipeline: @unchecked Sendable {
                     frameTrace?.begin(frameID, row: .init(hostID: hostID, readUs: readElapsedUs,
                                                          keyframe: !sps.isEmpty, bytes: video.count,
                                                          decodeStart: CACurrentMediaTime()))
+                    #if LOCAL_DISPLAY_RECOVERY_BENCH
+                    // Dedicated signed test binary only. Withhold exactly one
+                    // input, exercising the real return path for a missing
+                    // synchronous output. No transport fault or bit corruption.
+                    if frameTrace != nil, frameID == 240,
+                       CommandLine.arguments.contains("--probe-reference-loss") {
+                        display.recordDecoderDrop()
+                        return true
+                    }
+                    #endif
                     switch try decoder.decode(video: video, sps: sps, pps: pps, frameID: frameID) {
                     case .waitingForParameterSets:
                         return true

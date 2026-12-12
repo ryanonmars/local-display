@@ -20,11 +20,28 @@ guard (4...5).contains(arguments.count), selected.allSatisfy({ workloads.contain
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-let area = screen.visibleFrame
-let size = NSSize(width: floor(area.width * 0.75), height: floor(area.height * 0.75))
+// A guarded strip in the same AppKit transaction as the text scroll.
+// The stamp times the mutation, not WindowServer or the physical panel.
+// Never advance it until the document actually moves.
+final class ScrollStamp: NSView {
+    var serial: UInt16 = 0
+    override var isOpaque: Bool { true }
+    override func draw(_ dirtyRect: NSRect) {
+        let bits = 0xa5 | (UInt64(serial) << 8) | (UInt64(~serial) << 24)
+        for i in 0..<40 {
+            let left = floor(CGFloat(i) * bounds.width / 40)
+            let right = floor(CGFloat(i + 1) * bounds.width / 40)
+            (bits & (1 << i) == 0 ? NSColor.black : NSColor.white).setFill()
+            NSRect(x: left, y: 0, width: right - left, height: bounds.height).fill()
+        }
+    }
+}
+let taggedDocument = selected == ["scroll"] && ProcessInfo.processInfo.environment["LOCAL_DISPLAY_DOCUMENT_TAG"] == "1"
+let area = taggedDocument ? screen.frame : screen.visibleFrame
+let size = taggedDocument ? area.size : NSSize(width: floor(area.width * 0.75), height: floor(area.height * 0.75))
 let origin = NSPoint(x: area.midX - size.width / 2, y: area.midY - size.height / 2)
 let window = NSWindow(contentRect: NSRect(origin: origin, size: size),
-    styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+    styleMask: taggedDocument ? [.borderless] : [.titled, .closable, .resizable], backing: .buffered, defer: false)
 window.title = "Extended desktop workload"
 window.isReleasedWhenClosed = false
 window.setFrameOrigin(origin)
@@ -43,6 +60,8 @@ text.string = (1...400).map {
 }.joined(separator: "\n")
 scroll.documentView = text
 content.addSubview(scroll)
+let stamp = ScrollStamp(frame: NSRect(x: 0, y: floor(content.bounds.midY) - 3, width: area.width, height: 6))
+if taggedDocument { content.addSubview(stamp) }
 window.orderFrontRegardless()
 
 let player = AVQueuePlayer()
@@ -67,7 +86,7 @@ report("workload window=\(window.windowNumber) target=\(target) screen=\(window.
 // Record application updates on the same Mac host clock as capture. These
 // timestamps prove when mutations ran, not when WindowServer composited them.
 // Defer all additional I/O until the measurement is over.
-let traceUpdates = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
+let traceUpdates = taggedDocument || ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
 var updates: [Int64] = []
 if traceUpdates { updates.reserveCapacity(Int(phaseSeconds * Double(selected.count) * 60) + 1) }
 let finish: () -> Never = {
@@ -78,6 +97,14 @@ let finish: () -> Never = {
         print("updates_ns=" + updates.map(String.init).joined(separator: ","))
     }
     exit(0)
+}
+// The trial driver ends each workload at a monotonic deadline instead
+// of relying on process startup time. Flush on the main queue, not in a signal handler.
+let shutdown = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+if traceUpdates {
+    signal(SIGTERM, SIG_IGN)
+    shutdown.setEventHandler { finish() }
+    shutdown.resume()
 }
 let tick: () -> Void = {
     let elapsed = ProcessInfo.processInfo.systemUptime - start
@@ -96,8 +123,14 @@ let tick: () -> Void = {
     }
     if phase == "scroll" {
         let offset = (230 * localTime).truncatingRemainder(dividingBy: 4300)
+        let previous = scroll.contentView.bounds.origin
         scroll.contentView.scroll(to: NSPoint(x: 0, y: offset))
         scroll.reflectScrolledClipView(scroll.contentView)
+        if taggedDocument {
+            guard scroll.contentView.bounds.origin != previous else { return }
+            stamp.serial += 1
+            stamp.needsDisplay = true
+        }
     } else if phase == "resize" {
         let width = floor(size.width * (0.87 + 0.13 * sin(localTime * 2.1)))
         let height = floor(size.height * (0.87 + 0.13 * cos(localTime * 2.6)))
