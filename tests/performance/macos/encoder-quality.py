@@ -55,7 +55,7 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def source_fixture(root, h, frames, photo, video):
+def source_fixture(root, h, frames, photo, video, scroll_dark=False):
     w = h * 16 // 9
     tw, th = w // 2, h // 2
     ref = root / "reference.nv12"
@@ -63,6 +63,8 @@ def source_fixture(root, h, frames, photo, video):
     inputs = {"frames": frames, "width": w, "height": h, "photo_sha256": digest(photo),
               "video_sha256": digest(video) if video else "FFmpeg testsrc2 at 60 Hz",
               "source_version": 2}
+    if scroll_dark:
+        inputs["scrolling_text"] = "dark"
     if ref.exists() or manifest.exists():
         expected = json.loads(manifest.read_text())
         if expected["inputs"] != inputs or ref.stat().st_size != frames * w * h * 3 // 2 or digest(ref) != expected["nv12_sha256"]:
@@ -79,8 +81,10 @@ def source_fixture(root, h, frames, photo, video):
     moving = (["-protocol_whitelist", "file,pipe", "-stream_loop", "-1", "-i", video.resolve()] if video else
               ["-f", "lavfi", "-i", f"testsrc2=size={tw}x{th}:rate={FPS}"])
     # One text region scrolls, one stays static. The photograph slowly pans.
-    graph = (f"[0:v]crop={tw}:{th}:0:'mod(2*n,256)',format=yuv444p[l];"
-             f"[1:v]crop={tw}:{th}:0:0,format=yuv444p[d];"
+    scroll = "'mod(2*n,256)'"
+    light_y, dark_y = ("0", scroll) if scroll_dark else (scroll, "0")
+    graph = (f"[0:v]crop={tw}:{th}:0:{light_y},format=yuv444p[l];"
+             f"[1:v]crop={tw}:{th}:0:{dark_y},format=yuv444p[d];"
              f"[2:v]crop={tw}:{th}:'floor(64+60*sin(n/65))':'floor(64+60*cos(n/75))',format=yuv444p[p];"
              f"[3:v]fps={FPS},scale={tw}:{th}:force_original_aspect_ratio=increase,"
              f"crop={tw}:{th},setsar=1,format=yuv444p[v];"
@@ -179,6 +183,8 @@ def main():
                         help="measure existing elementary streams without using the hardware encoder")
     parser.add_argument("--photo", type=Path, default=Path("/Library/User Pictures/Animals/Zebra.heic"))
     parser.add_argument("--video", type=Path)
+    parser.add_argument("--scroll-dark", action="store_true",
+                        help="scroll the dark code sample and keep light text stationary")
     stages.add_argument("--crops-only", action="store_true",
                         help="compare already encoded profiles without recompression")
     args = parser.parse_args()
@@ -192,7 +198,7 @@ def main():
                 continue
             crops(root, args.height, args.profiles, f)
         return
-    source_fixture(root, args.height, args.frames, args.photo, args.video)
+    source_fixture(root, args.height, args.frames, args.photo, args.video, args.scroll_dark)
     if args.source_only:
         return
     exe = root / "quality-encode"
