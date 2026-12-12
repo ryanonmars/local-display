@@ -168,11 +168,21 @@ class ReceiverTrials(unittest.TestCase):
                          (2, 3, [2], 2))
         self.assertEqual(a["peak_and_input"]["pull_trace"], (53.21, 2))
         self.assertEqual(a["peak_and_input"]["capture"], (65, 3))
+        # Even a replaced frame was available to decode. Counting to the
+        # next visible input would incorrectly attribute 71 ms to starvation.
+        self.assertEqual(a["next_decode_start_ms"], 6)
         self.assertEqual((b["drawable_ms"], b["sync"], b["between_complete"]), (17, [5], 0))
         self.assertNotIn("pull_trace", b["peak_and_input"])
         with self.assertRaisesRegex(ValueError, "coverage"):
             block_report(rows, pulled, written, {}, handoffs, timestamps[:-1])
         self.assertIsNone(block_report(rows, pulled, written, {}, {})["events"][0]["between_complete"])
+
+    def test_next_decode_can_already_be_in_progress_or_have_no_trace(self):
+        rows, pulled, written = fixture([0, 6, 100], [1])
+        events = block_report(rows, pulled, written, {}, {})["events"]
+        self.assertEqual([e["next_decode_start_ms"] for e in events], [-4, 84])
+        del rows[-1].times["decode_start_us"]
+        self.assertIsNone(block_report(rows, pulled, written, {}, {})["events"][-1]["next_decode_start_ms"])
 
     def test_trace_writer_requires_drain_no_loss_and_matching_intervention(self):
         log = "trial_trace writer=worker\ntrial_trace complete lost=0\n"

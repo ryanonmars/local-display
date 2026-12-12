@@ -6,7 +6,9 @@ Use the original constant-cadence movie, not exported slow motion or interpolate
 footage. Supply physical camera Hz and the left edge, centre Y and width (pixels)
 of each 40-cell stripe in the auto-rotated video. Exclude bezels and letterboxing.
 This is differential screen lag. It excludes input and the source display's
-own latency. No optical data is collected without a supplied recording.
+own latency. Gap and recovery metrics use visible stripe changes, not the
+camera's sample rate as a display rate. Unreadable boundaries are censored.
+No optical data is collected without a supplied recording.
 """
 import argparse
 from pathlib import Path
@@ -27,10 +29,57 @@ def tag(row):
     return seq
 
 
+def cadence(appearances, tick):
+    gaps = []
+    holds = []
+    previous = None
+    for n, (index, erased) in appearances.items():
+        if previous is not None:
+            prior, start, errors = previous
+            if start is not None and index is not None and errors == erased:
+                gap = (index - start) * tick
+                gaps.append(gap)
+                if gap >= 80:
+                    holds.append((prior, n))
+        previous = n, index, erased
+    return dict(intervals=len(gaps), excluded_intervals=len(appearances)-1-len(gaps),
+                gaps_ms=distribution(gaps), holds80=len(holds)), holds
+
+
+def recovery(receiver, holds, lag, tick):
+    # As in the software trace, measure from the last pre-hold appearance
+    # to the first of five consecutive fresh frames. Match the 60 Hz stimulus.
+    tags = list(receiver)
+    positions = {n: i for i, n in enumerate(tags)}
+    durations = []
+    for prior, next_tag in holds:
+        if prior not in lag:
+            continue
+        start, errors = receiver[prior]
+        consecutive = 0
+        for i in range(positions[next_tag], len(tags)):
+            n = tags[i]
+            index, erased = receiver[n]
+            if index is None or erased != errors or (index - start) * tick > 2000:
+                break
+            if n in lag and lag[n] <= lag[prior] + 1000 / 60:
+                consecutive += 1
+                if consecutive == 5:
+                    durations.append((receiver[tags[i-4]][0] - start) * tick)
+                    break
+            else:
+                consecutive = 0
+    return durations
+
+
 def compare(rows, hz):
+    if not 120 <= hz <= 1000:
+        raise ValueError("provide the original high-speed capture cadence (120–1000 Hz)")
+    tick = 1000 / hz
     first = [{}, {}]
     rejected = [0, 0]
     current = [0, 0]
+    readable = [False, False]
     count = 0
     for index, pair in enumerate(rows):
         count += 1
@@ -38,21 +87,27 @@ def compare(rows, hz):
             n = tag(pair[j])
             if n is None:
                 rejected[j] += 1
+                readable[j] = False
                 continue
             if n < current[j]:
                 raise ValueError("tag regression or multiple runs; use a single clean take")
-            first[j].setdefault(n, index)
+            # If the preceding sample is missing, the onset might be earlier.
+            first[j].setdefault(n, (index if readable[j] else None, rejected[j]))
+            readable[j] = True
             current[j] = n
     a, b = first
-    shared = sorted(a.keys() & b.keys())
-    # Boundary tags can already be present when recording starts.
-    shared = [n for n in shared if min(a[n], b[n]) > 0]
-    if len(shared) < 30:
+    lag = {n: (b[n][0] - a[n][0]) * tick for n in a.keys() & b.keys()
+           if a[n][0] is not None and b[n][0] is not None}
+    if len(lag) < 30:
         raise ValueError("too few matching tags; check alignment, exposure and input")
-    lag = [(b[n] - a[n]) * 1000 / hz for n in shared]
+    source, _ = cadence(a, tick)
+    receiver, holds = cadence(b, tick)
+    recovered = recovery(b, holds, lag, tick)
     return dict(camera_frames=count, unreadable=rejected, distinct=[len(a), len(b)],
-                matched=len(shared), tick_ms=round(1000/hz, 3),
-                screen_difference_ms=distribution(lag))
+                matched=len(lag), tick_ms=round(tick, 3),
+                screen_difference_ms=distribution(lag.values()),
+                source=source, receiver=receiver, recovery_ms=distribution(recovered),
+                unconfirmed_recovery=len(holds)-len(recovered))
 
 
 def samples(movie, regions):

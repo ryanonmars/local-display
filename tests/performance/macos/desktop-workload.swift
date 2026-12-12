@@ -8,13 +8,26 @@ let arguments = CommandLine.arguments
 let screenKey = NSDeviceDescriptionKey("NSScreenNumber")
 let workloads = ["static", "scroll", "movement", "video"]
 let selected = arguments.count == 5 ? [arguments[4]] : workloads
+// Manual cross-product comparisons only. Never select an arbitrary screen
+// when there are multiple candidates, a mirrored desktop, or a new primary.
+func comparisonScreen() -> CGDirectDisplayID? {
+    let screens = NSScreen.screens
+    let main = CGMainDisplayID()
+    guard screens.count == 2, CGDisplayIsBuiltin(main) != 0, CGDisplayIsInMirrorSet(main) == 0,
+          let other = screens.compactMap({ $0.deviceDescription[screenKey] as? UInt32 }).first(where: { $0 != main }),
+          CGDisplayIsActive(other) != 0, CGDisplayIsBuiltin(other) == 0, CGDisplayIsInMirrorSet(other) == 0 else {
+        return nil
+    }
+    return other
+}
+let comparison = arguments.count > 1 && arguments[1] == "--compare-extension"
 guard (4...5).contains(arguments.count), selected.allSatisfy({ workloads.contains($0) || $0 == "resize" }),
-      let target = UInt32(arguments[1]),
+      let target = comparison ? comparisonScreen() : UInt32(arguments[1]),
       let phaseSeconds = Double(arguments[2]), (10...600).contains(phaseSeconds),
       let screen = NSScreen.screens.first(where: { $0.deviceDescription[screenKey] as? UInt32 == target }),
-      screen.localizedName == "Local Display", target != CGMainDisplayID(),
+      comparison || screen.localizedName == "Local Display", target != CGMainDisplayID(),
       FileManager.default.isReadableFile(atPath: arguments[3]) else {
-    fputs("Supply a Local Display virtual display ID, phase duration from 10 to 600 seconds, a readable movie and optionally one workload (static, scroll, movement, resize, video).\n", stderr)
+    fputs("Supply a Local Display ID or --compare-extension (one extended screen with built-in primary), phase duration from 10 to 600 seconds, a readable movie and optionally one workload (static, scroll, movement, resize, video).\n", stderr)
     exit(1)
 }
 
@@ -82,14 +95,17 @@ func report(_ event: String) {
     print("\(formatter.string(from: Date())) \(event)")
     fflush(stdout)
 }
-report("workload window=\(window.windowNumber) target=\(target) screen=\(window.screen?.localizedName ?? "unknown")")
+report("workload window=\(window.windowNumber) target=\(target) screen=\(comparison ? "extension" : window.screen?.localizedName ?? "unknown")")
+if comparison {
+    report("desktop=\(Int(screen.frame.width))x\(Int(screen.frame.height)) scale=\(screen.backingScaleFactor) maximum_fps=\(screen.maximumFramesPerSecond)")
+}
 // Record application updates on the same Mac host clock as capture. These
 // timestamps prove when mutations ran, not when WindowServer composited them.
 // Defer all additional I/O until the measurement is over.
 let traceUpdates = taggedDocument || ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
 // Preserve the original reversal fixture. In the continuous control both
 // axes have one angular velocity, so they never stop together at a corner.
-let elliptical = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_ELLIPSE"] == "1"
+let elliptical = comparison || ProcessInfo.processInfo.environment["LOCAL_DISPLAY_ELLIPSE"] == "1"
 var updates: [Int64] = []
 var changedFrames: [Int64] = []
 var lastGeometry = window.frame
@@ -176,6 +192,10 @@ final class ScreenClock: NSObject {
 // Display-link callbacks can stop before the last tick. A separate watchdog
 // flushes the trace even when the target disappears without a notification.
 let watchdog = Timer(timeInterval: 0.25, repeats: true) { _ in
+    if comparison && (comparisonScreen() != target || window.screen?.deviceDescription[screenKey] as? UInt32 != target) {
+        fputs("Comparison stopped because the target changed. Discard this run.\n", stderr)
+        exit(1)
+    }
     var ids = [CGDirectDisplayID](repeating: 0, count: 64)
     var count: UInt32 = 0
     if ProcessInfo.processInfo.systemUptime - start >= phaseSeconds * Double(selected.count)
