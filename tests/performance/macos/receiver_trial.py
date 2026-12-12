@@ -140,8 +140,10 @@ def exercise(args, output, display, pid, schedule_file):
                     print(f"document_clock={args.document_clock}", file=source, flush=True)
                 elif args.geometry_clock:
                     env = dict(os.environ, LOCAL_DISPLAY_TRACE_UPDATES="1",
+                               LOCAL_DISPLAY_ELLIPSE=str(int(args.ellipse)),
                                LOCAL_DISPLAY_WORKLOAD_CLOCK=args.geometry_clock)
                     print(f"geometry_clock={args.geometry_clock}", file=source, flush=True)
+                    print("trajectory=" + ("ellipse" if args.ellipse else "original"), file=source, flush=True)
                 child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT, env=env)
                 try:
                     while time.monotonic() < deadline:
@@ -163,6 +165,13 @@ def exercise(args, output, display, pid, schedule_file):
                 finally:
                     stop(child)
         print("finished", time.monotonic(), file=schedule_file, flush=True)
+
+
+def check_trace_writer(log, writer, probe):
+    if (log.count(f"trial_trace writer={writer}\n") != 1
+            or log.count("trial_trace complete lost=0\n") != 1
+            or log.count("trial_trace injected_pull=240\n") != int(probe)):
+        raise ValueError("incomplete trace, unexpected writer or unverified logging delay")
 
 
 def validate(output, schedule_file):
@@ -242,6 +251,9 @@ def run(args, directory, cycle, height, label, console):
         env["LOCAL_DISPLAY_FILLER_ORDER"] = args.filler
     if args.tags:
         env["LOCAL_DISPLAY_CAPTURE_TAGS"] = "1"
+    if args.trace_writer:
+        env["LOCAL_DISPLAY_TRIAL_TRACE"] = args.trace_writer
+        env["LOCAL_DISPLAY_TRIAL_DELAY_LOG"] = str(int(args.probe_slow_trace))
     cmd = ["open", "-n", "-g", "-a", str(bundle), "--stderr", str(log)]
     for key, value in env.items():
         cmd += ["--env", f"{key}={value}"]
@@ -275,6 +287,8 @@ def run(args, directory, cycle, height, label, console):
         wait_for(lambda: online() == before, 8, "original display topology not restored")
     if "capture and display lease released" not in read(log):
         raise RuntimeError("host cleanup not confirmed")
+    if args.trace_writer:
+        check_trace_writer(read(log), args.trace_writer, args.probe_slow_trace)
     wait_for(lambda: read(console).count("FRAME_PACING_TRACE saved") > saves,
              15, "receiver did not save trace")
     device_cmd(args, ["copy", "from"], ["--domain-type", "appDataContainer",
@@ -331,8 +345,11 @@ def main():
     p.add_argument("--credit-kib", type=int, choices=[512, 1024], default=512,
                    help="Mobile per-stream receive credit within the stock connection budget")
     p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
+    p.add_argument("--trace-writer", choices=["inline", "worker"], help="Verify trace drain and loss counters")
+    p.add_argument("--probe-slow-trace", action="store_true", help="Stall host log output at encoded pull 240")
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
     p.add_argument("--geometry-clock", choices=["timer", "display"], help="Record window timer and AppKit geometry changes")
+    p.add_argument("--ellipse", action="store_true", help="Continuous window motion without the two-axis pause")
     p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
     p.add_argument("--probe-receiver-hold", action="store_true", help="Dedicated build only. Pause decoder worker once")
     p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
@@ -348,11 +365,17 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.probe_slow_trace and (not args.trace_writer or args.probe_reference_loss
+                                  or args.probe_receiver_hold or args.order or args.filler
+                                  or args.work not in ("scroll", "movement", "tags", "video")):
+        p.error("use --trace-writer and one motion workload without other interventions")
     if args.probe_receiver_hold and (args.probe_reference_loss or args.order or args.filler
                                      or args.work not in ("scroll", "movement", "tags", "video")):
         p.error("use one motion workload for the receiver hold")
     if args.geometry_clock and (args.work not in ("movement", "resize") or not args.tags):
         p.error("geometry timing requires --work movement or resize and --tags")
+    if args.ellipse and (not args.geometry_clock or args.work != "movement"):
+        p.error("continuous trajectory requires --work movement and --geometry-clock")
     if args.document_clock and (args.work != "scroll" or not args.tags):
         p.error("document timing requires --work scroll --tags")
     if args.demand and not (args.defaults and args.receipts):

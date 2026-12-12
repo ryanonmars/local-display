@@ -5,12 +5,40 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 import receiver_trial as runner
-from trial_summary import geometry_times, receiver_hold
+from trial_summary import block_report, geometry_times, receiver_hold
 from test_keyframe_stages import fixture
 from trial_summary import MotionPool, document_times, check_matched, probes, resources, settings, span_gaps
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_gap_peaks_join_by_input_even_across_replaced_sync(self):
+        rows, pulled, written = fixture([0, 16, 81, 98, 115], [1, 4])
+        rows[1].times["replaced_us"] = rows[1].times.pop("presented_us")
+        handoffs = {rows[1].capture: {"pull_trace": 53.21}}
+        timestamps = sorted([r.capture for r in rows] + [rows[1].capture + 10_000_000])
+        a, b = block_report(rows, pulled, written, {}, handoffs, timestamps)["events"]
+        self.assertEqual((a["first"], a["last"], a["sync"], a["between_complete"]),
+                         (2, 3, [2], 2))
+        self.assertEqual(a["peak_and_input"]["pull_trace"], (53.21, 2))
+        self.assertEqual(a["peak_and_input"]["capture"], (65, 3))
+        self.assertEqual((b["drawable_ms"], b["sync"], b["between_complete"]), (17, [5], 0))
+        self.assertNotIn("pull_trace", b["peak_and_input"])
+        with self.assertRaisesRegex(ValueError, "coverage"):
+            block_report(rows, pulled, written, {}, handoffs, timestamps[:-1])
+        self.assertIsNone(block_report(rows, pulled, written, {}, {})["events"][0]["between_complete"])
+
+    def test_trace_writer_requires_drain_no_loss_and_matching_intervention(self):
+        log = "trial_trace writer=worker\ntrial_trace complete lost=0\n"
+        delay = "trial_trace injected_pull=240\n"
+        runner.check_trace_writer(log, "worker", False)
+        runner.check_trace_writer(delay + log, "worker", True)
+        for bad in (log.replace("worker", "inline"), log.replace("lost=0", "lost=1"),
+                    log.split("complete")[0], delay + log, log + log):
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                runner.check_trace_writer(bad, "worker", False)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            runner.check_trace_writer(log, "worker", True)
+
     def test_receiver_stream_credit_checked_before_offer(self):
         for kib in [512, 1024]:
             args = runner.receiver_launch(kib, False)
