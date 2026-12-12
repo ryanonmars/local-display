@@ -217,7 +217,7 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
 
         // Higher advertised densities can make WindowServer prefer a
         // half-size desktop. At 4K, deliberately use a 2x-backed mode instead.
-        bool hi_dpi = width == 3840;
+        bool hi_dpi = width == 3840 || width == 2732;
         double pixels_per_inch = hi_dpi ? 166.0 : 96.0;
         id<ProbeDisplayDescriptor> descriptor = [[descriptor_class alloc] init];
         id<ProbeDisplayMode> mode = [[mode_class alloc] initWithWidth:hi_dpi ? width / 2 : width
@@ -232,7 +232,13 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
         [descriptor setProductID:1];
         // Give each process and mode a distinct identity. Reopening the same
         // mode in this process can then reuse WindowServer's saved placement.
-        unsigned int serial = (unsigned int)getpid() * 32 + (width / 640) * 2
+        // Preserve the original widescreen slots. Integer division alone
+        // would alias each tablet mode with an existing display identity.
+        unsigned slot = width / 640;
+        if (width == 1600) slot = 7;
+        if (width == 2048) slot = 8;
+        if (width == 2732) slot = 9;
+        unsigned int serial = (unsigned int)getpid() * 32 + slot * 2
                               + (refresh_hz == 60);
         if (has_serial_num) {
             [descriptor setSerialNum:serial];

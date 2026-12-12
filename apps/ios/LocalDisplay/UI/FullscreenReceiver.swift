@@ -17,6 +17,7 @@ struct FullscreenReceiver: View {
             } else if model.preview == nil {
                 MobileReceiverView(pipeline: model.video)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
             }
             if model.status != .connected {
                 phaseCard

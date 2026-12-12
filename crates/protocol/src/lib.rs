@@ -45,6 +45,18 @@ impl DisplayMode {
         ) && matches!(self.refresh_millihertz, 30_000 | 60_000)
     }
 
+    /// Additional landscape modes require an explicit iPad extension offer.
+    pub fn supported_mobile_offer(self, ipad: bool, kind: SessionKind) -> bool {
+        self.supported_by_mobile_receiver()
+            || (ipad
+                && kind == SessionKind::Extend
+                && matches!(self.refresh_millihertz, 30_000 | 60_000)
+                && matches!(
+                    (self.width, self.height),
+                    (1600, 1200) | (2048, 1536) | (2732, 2048)
+                ))
+    }
+
     /// Allocation limits for this protocol version, independent of hardware support.
     pub fn validate(self) -> Result<(), ProtocolError> {
         if !(320..=4096).contains(&self.width)

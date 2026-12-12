@@ -1,6 +1,28 @@
 use super::*;
 use std::io::Cursor;
 
+#[test]
+fn tablet_modes_are_restricted_to_ipad_extension_offers() {
+    for (width, height) in [(1600, 1200), (2048, 1536), (2732, 2048)] {
+        for refresh_millihertz in [30_000, 60_000] {
+            let mode = DisplayMode {
+                width,
+                height,
+                refresh_millihertz,
+            };
+            mode.validate().unwrap();
+            assert!(mode.supported_mobile_offer(true, SessionKind::Extend));
+            assert!(!mode.supported_mobile_offer(false, SessionKind::Extend));
+            assert!(!mode.supported_mobile_offer(true, SessionKind::Mirror));
+            let unsupported = DisplayMode {
+                refresh_millihertz: 50_000,
+                ..mode
+            };
+            assert!(!unsupported.supported_mobile_offer(true, SessionKind::Extend));
+        }
+    }
+}
+
 const VALID: &[u8] = br#"{"version":1,"message":{"type":"start","kind":"extend","mode":{"width":1920,"height":1080,"refresh_millihertz":60000},"codec":"h264"}}"#;
 
 fn framed(payload: &[u8]) -> Vec<u8> {

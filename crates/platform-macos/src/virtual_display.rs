@@ -68,7 +68,13 @@ impl DisplayMode {
     pub fn new(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VirtualDisplayError> {
         if !matches!(
             (width, height),
-            (1280, 720) | (1920, 1080) | (2560, 1440) | (3840, 2160)
+            (1280, 720)
+                | (1920, 1080)
+                | (2560, 1440)
+                | (3840, 2160)
+                | (1600, 1200)
+                | (2048, 1536)
+                | (2732, 2048)
         ) || !matches!(refresh_hz, 30 | 60)
         {
             return Err(VirtualDisplayError::UnsupportedMode);
