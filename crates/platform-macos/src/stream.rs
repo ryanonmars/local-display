@@ -113,7 +113,11 @@ unsafe extern "C" {
     fn ld_request_capture_access() -> bool;
     fn ld_main_display_id() -> u32;
     fn ld_media_monotonic_ns() -> u64;
-    fn ld_capture_start(config: *const CaptureConfig, output: *mut *mut c_void) -> c_int;
+    fn ld_capture_start(
+        config: *const CaptureConfig,
+        output: *mut *mut c_void,
+        settings: *mut NativeSettings,
+    ) -> c_int;
     fn ld_capture_stop(handle: *mut c_void);
     fn ld_capture_read(handle: *mut c_void, wait_ms: u32, output: *mut NativeFrame) -> c_int;
     fn ld_capture_write_completed(handle: *mut c_void, keyframe: bool);
@@ -176,7 +180,44 @@ pub fn process_usage() -> (Option<u64>, Option<u64>) {
     )
 }
 
-pub struct Capture(NonNull<c_void>);
+pub struct Capture(NonNull<c_void>, NativeSettings);
+
+#[repr(C)]
+#[derive(Default)]
+struct NativeSettings {
+    real_time: i64,
+    reordering: i64,
+    average_bps: i64,
+    sync_frames: i64,
+    sync_seconds: i64,
+}
+
+/// Prepared VideoToolbox property readbacks. Unsupported fields are absent.
+#[derive(Debug)]
+pub struct EncoderSettings {
+    pub real_time: Option<bool>,
+    pub reordering: Option<bool>,
+    pub average_bps: Option<u64>,
+    pub sync_frames: Option<u64>,
+    pub sync_seconds: Option<u64>,
+}
+
+impl NativeSettings {
+    fn settings(&self) -> EncoderSettings {
+        let boolean = |value| match value {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        EncoderSettings {
+            real_time: boolean(self.real_time),
+            reordering: boolean(self.reordering),
+            average_bps: self.average_bps.try_into().ok(),
+            sync_frames: self.sync_frames.try_into().ok(),
+            sync_seconds: self.sync_seconds.try_into().ok(),
+        }
+    }
+}
 
 // SAFETY: Live capture methods coordinate through the native condition lock. Drop
 // only starts teardown after callers stop holding references to this handle.
@@ -188,12 +229,13 @@ impl Capture {
     /// Start capture from an active graphical session on a worker thread.
     pub fn start(config: CaptureConfig) -> Result<Self, StreamError> {
         let mut handle = ptr::null_mut();
+        let mut settings = NativeSettings::default();
         // SAFETY: The native function copies config and initializes the out-pointer
         // to an owned retained capture object on success.
-        let status = unsafe { ld_capture_start(&config, &mut handle) };
+        let status = unsafe { ld_capture_start(&config, &mut handle, &mut settings) };
         if status == 0 {
             return NonNull::new(handle)
-                .map(Self)
+                .map(|ptr| Self(ptr, settings))
                 .ok_or(StreamError::CaptureSetupFailed);
         }
         Err(match status {
@@ -204,6 +246,10 @@ impl Capture {
             6 => StreamError::EncoderUnavailable,
             _ => StreamError::CaptureSetupFailed,
         })
+    }
+
+    pub fn initial_settings(&self) -> EncoderSettings {
+        self.1.settings()
     }
 
     /// Wait for the next encoded frame on a worker thread. One reader per capture.
@@ -321,7 +367,24 @@ impl Drop for Decoder {
 
 #[cfg(test)]
 mod capture_time_tests {
-    use super::CaptureMetrics;
+    use super::{CaptureMetrics, NativeSettings};
+
+    #[test]
+    fn unknown_driver_properties_are_not_reported_as_false_or_zero() {
+        let readback = NativeSettings {
+            real_time: -1,
+            reordering: 0,
+            average_bps: -1,
+            sync_frames: 60,
+            sync_seconds: 0,
+        }
+        .settings();
+        assert_eq!(readback.real_time, None);
+        assert_eq!(readback.reordering, Some(false));
+        assert_eq!(readback.average_bps, None);
+        assert_eq!(readback.sync_frames, Some(60));
+        assert_eq!(readback.sync_seconds, Some(0));
+    }
 
     unsafe extern "C" {
         fn ld_capture_record_display_time(
