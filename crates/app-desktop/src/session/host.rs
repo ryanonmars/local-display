@@ -471,7 +471,7 @@ fn shorter_capture_interval(kind: SessionKind, mode: DisplayMode, trial: Option<
                 mode.refresh_millihertz == 60_000
                     && matches!(
                         (mode.width, mode.height),
-                        (1280, 720) | (1920, 1080) | (2560, 1440)
+                        (1280, 720) | (1920, 1080) | (2560, 1440) | (2732, 2048)
                     )
             }
         }
@@ -548,6 +548,7 @@ impl CaptureWorker {
                     exclude_own_application: local && kind == SessionKind::Mirror,
                     shorter_capture_interval,
                     separate_cursor,
+                    extended_display: kind == SessionKind::Extend,
                 };
                 let capture = match Capture::start(config) {
                     Ok(capture) => Arc::new(capture),
@@ -778,7 +779,7 @@ mod tests {
             (1920, 1080, true),
             (2560, 1440, true),
             (2048, 1536, false),
-            (2732, 2048, false),
+            (2732, 2048, true),
             (3840, 2160, false),
         ] {
             let mode = DisplayMode {
