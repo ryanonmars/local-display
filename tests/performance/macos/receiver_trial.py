@@ -65,6 +65,23 @@ def host_pid(exe):
     return None
 
 
+def stop_trial(exe, pid):
+    # LaunchServices can start the ordinary GUI at the same path. Never
+    # signal an unrelated instance, even if the trial failed to launch.
+    if not pid or host_pid(exe) != pid:
+        return
+    command = sp.run(["ps", "-ww", "-p", str(pid), "-o", "command="],
+                     capture_output=True, text=True, timeout=2)
+    if command.returncode:
+        return
+    if not command.stdout.startswith(f"{exe} --trial-offer "):
+        raise RuntimeError("not the signed trial process, refusing to terminate it")
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+
+
 def verify_display(info, before, current, height, separate_cursor=True):
     display, w, h = map(int, info.groups()[:3])
     if (info.group(4) == "true") != separate_cursor:
@@ -154,7 +171,7 @@ def sample_environment(file):
 
 
 def exercise(args, output, display, pid, schedule_file):
-    executable = args.tools / "Trial.app/Contents/MacOS/display-desktop"
+    executable = args.bundle / "Contents/MacOS/display-desktop"
     server = sp.check_output(["pgrep", "-x", "WindowServer"], text=True).split()[0]
     deadline = time.monotonic()
     next_sample = deadline
@@ -354,7 +371,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     output.mkdir()
     log = output / "host.log"
     schedule_file = directory / (stem + ".log")
-    bundle = args.tools / "Trial.app"
+    bundle = args.bundle
     exe = bundle / "Contents/MacOS/display-desktop"
     if host_pid(exe):
         raise RuntimeError("trial app already running")
@@ -393,9 +410,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         with schedule_file.open("x") as f:
             exercise(args, output, display, pid, f)
     finally:
-        active = host_pid(exe)
-        if active and (pid is None or pid == active):
-            os.kill(active, signal.SIGTERM)
+        stop_trial(exe, pid)
         wait_for(lambda: not host_pid(exe), 12, "trial host still running")
         wait_for(lambda: online() == before, 8, "original display topology not restored")
     if "capture and display lease released" not in read(log):
@@ -475,6 +490,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("output", type=Path)
     p.add_argument("--tools", type=Path, required=True, help="Isolated Trial.app and workload binaries")
+    p.add_argument("--dev-bundle", action="store_true",
+                   help="Qualify the signed target/dev/Local Display.app in place. Quit the GUI first.")
     p.add_argument("--device", default=os.environ.get("LOCAL_DISPLAY_DEVICE"))
     p.add_argument("--embedded", action="store_true",
                    help="Trace the ordinary embedded cursor path without decoder feedback")
@@ -559,7 +576,11 @@ def main():
     output = args.output.resolve()
     if not output.is_relative_to(Path("target/dev/perf").resolve()):
         p.error("use a new output directory under target/dev/perf")
-    sp.run(["codesign", "--verify", "--strict", args.tools / "Trial.app"], check=True)
+    args.bundle = (Path("target/dev/Local Display.app").resolve() if args.dev_bundle
+                   else args.tools / "Trial.app")
+    sp.run(["codesign", "--verify", "--strict", args.bundle], check=True)
+    if host_pid(args.bundle / "Contents/MacOS/display-desktop"):
+        p.error("host application is already running")
     if not args.already_open and "passcodeRequired: false" not in device_cmd(args, ["info", "lockState"]):
         raise RuntimeError("device locked")
     # Serialise across bundles and receivers. A second process must never
