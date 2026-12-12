@@ -6,10 +6,11 @@ targets:
   PhoneNetworkBench:
     type: application
     platform: iOS
-    sources: [Phone.swift]
+    sources: [Phone.swift, PeerProbe.swift, GatewayObserver.swift]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.ryanpoelker.localdisplay.networkbench
+        INFOPLIST_FILE: ProbeInfo.plist
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: Measure frame delivery from your Mac over your local Wi-Fi network.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
