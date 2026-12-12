@@ -4,6 +4,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #ifdef LD_ENCODER_TRIAL
 #import "encoder_trial.h"
+#import "capture_tag.h"
 #endif
 #import <CoreGraphics/CoreGraphics.h>
 
@@ -221,6 +222,7 @@ API_AVAILABLE(macos(12.3))
 #ifdef LD_ENCODER_TRIAL
     LDEncoderTrial _trial;
     LDCaptureConfig _trialConfig;
+    bool _readTags;
 #endif
     LDCaptureMetrics _metrics;
     uint64_t _previousCompletePtsNs;
@@ -245,6 +247,9 @@ API_AVAILABLE(macos(12.3))
     uint64_t _lastReplayedCapture;
     bool _waitingForIDR;
 }
+#ifdef LD_ENCODER_TRIAL
+@property(nonatomic) BOOL probeExtraSurfaces;
+#endif
 - (int)start:(LDCaptureConfig)config;
 - (void)stop;
 - (int)read:(uint32_t)waitMs output:(LDNativeFrame *)output;
@@ -391,6 +396,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     }
 #ifdef LD_ENCODER_TRIAL
     _trialConfig = config;
+    _readTags = ld_read_tags_enabled() && config.display_id != CGMainDisplayID() &&
+                CGDisplayVendorNumber(config.display_id) == 0xF405 && CGDisplayModelNumber(config.display_id) == 1;
     _trial = ld_encoder_trial(config.fps, config.bitrate);
 #endif
     if (![self configureEncoder:config]) {
@@ -414,6 +421,11 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     SCStreamConfiguration *settings = ld_stream_settings(
         config.width, config.height, config.fps, config.shorter_capture_interval);
     settings.showsCursor = !config.separate_cursor;
+#ifdef LD_ENCODER_TRIAL
+    // Isolate SC surface starvation without changing the three-frame
+    // admission budget or adding a decoded or encoded frame queue.
+    if (self.probeExtraSurfaces) settings.queueDepth = 5;
+#endif
     _stream = [[SCStream alloc] initWithFilter:filter configuration:settings delegate:self];
     if (![_stream addStreamOutput:self type:SCStreamOutputTypeScreen
          sampleHandlerQueue:_sampleQueue error:nil]) {
@@ -594,6 +606,9 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 
 - (void)consumeScreenSample:(CMSampleBufferRef)sample {
     @autoreleasepool {
+#ifdef LD_ENCODER_TRIAL
+        uint64_t entry = _readTags ? ld_media_monotonic_ns() : 0;
+#endif
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSDictionary *metadata = attachments != NULL && CFArrayGetCount(attachments) > 0
             ? (__bridge NSDictionary *)CFArrayGetValueAtIndex(attachments, 0) : nil;
@@ -623,6 +638,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         uint64_t displayNs = displayTime == nil ? 0 : time_ns(
             CMClockMakeHostTimeFromSystemUnits(displayTime.unsignedLongLongValue));
         uint64_t ptsNs = time_ns(pts);
+#ifdef LD_ENCODER_TRIAL
+        if (_readTags) {
+            uint32_t tag = ld_read_tag(pixels);
+            fprintf(stderr, "tag %llu %u %llu %llu\n", (unsigned long long)captured, tag,
+                    (unsigned long long)(captured - entry), (unsigned long long)(ld_media_monotonic_ns() - captured));
+        }
+#endif
 
         [_lock lock];
         if (_stopping || _failed) {
@@ -747,8 +769,17 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     CFDictionaryRef options = forceIDR
         ? (__bridge CFDictionaryRef)@{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES}
         : NULL;
+#ifdef LD_ENCODER_TRIAL
+    uint64_t beforeSubmit = _readTags ? ld_media_monotonic_ns() : 0;
+#endif
     OSStatus failed = VTCompressionSessionEncodeFrame(_encoder, pixels, pts, duration,
                                                       options, (void *)token, NULL);
+#ifdef LD_ENCODER_TRIAL
+    if (_readTags) {
+        fprintf(stderr, "submit_vt %llu %llu %lu %llu\n", (unsigned long long)trialFrameID,
+                (unsigned long long)ld_media_monotonic_ns(), (unsigned long)occupied, (unsigned long long)beforeSubmit);
+    }
+#endif
     CVPixelBufferRelease(pixels);
     if (failed != noErr) {
         [self encoded:token status:failed flags:0 sample:NULL];
@@ -896,6 +927,51 @@ void ld_capture_metrics(void *handle, LDCaptureMetrics *output) {
         *output = [(__bridge LDDisplayCapture *)handle metrics];
     }
 }
+
+#ifdef LD_ENCODER_TRIAL
+// Exercise the actual capture, encode and admission path without even
+// opening a socket. Drain immediately instead of waiting for a QUIC write.
+API_AVAILABLE(macos(12.3))
+int ld_bench_encoder(uint32_t display, uint32_t width, uint32_t height, uint32_t seconds, NSString *variant) {
+    if (!CGPreflightScreenCaptureAccess()) return 2;
+    LDCaptureConfig config = {
+        .display_id = display, .width = width, .height = height, .fps = 60,
+        .bitrate = MIN(48000000, MAX(2000000, width * height * 6)),
+        .shorter_capture_interval = [variant hasPrefix:@"encode-short"], .separate_cursor = true,
+    };
+    LDDisplayCapture *capture = [LDDisplayCapture new];
+    capture.probeExtraSurfaces = [variant isEqualToString:@"encode-short-depth5"];
+    int status = [capture start:config];
+    if (status != 0) {
+        [capture stop];
+        return status;
+    }
+    uint64_t start = ld_media_monotonic_ns() + NSEC_PER_SEC;
+    uint64_t end = start + seconds * NSEC_PER_SEC;
+    uint32_t outputs = 0;
+    while (ld_media_monotonic_ns() < end + NSEC_PER_MSEC * 200) {
+        LDNativeFrame frame;
+        int got = [capture read:50 output:&frame];
+        if (got < 0) { status = 6; break; }
+        if (!got) continue;
+        [capture writeCompleted:frame.keyframe];
+        if (frame.captured_ns >= start && frame.captured_ns < end) {
+            printf("encoded %llu %llu %llu %ld %d\n", (unsigned long long)frame.captured_ns,
+                   (unsigned long long)frame.source_pts_ns, (unsigned long long)frame.encode_ns,
+                   (long)CFDataGetLength(frame.data), frame.keyframe);
+            outputs++;
+        }
+        CFRelease(frame.data);
+    }
+    LDCaptureMetrics metrics = [capture metrics];
+    [capture stop];
+    printf("encode_span %s %llu %llu %u whole_arm_raw_replaced=%llu whole_arm_encoder_dropped=%llu whole_arm_queue_full=%llu\n",
+           variant.UTF8String, (unsigned long long)start, (unsigned long long)end, outputs,
+           (unsigned long long)metrics.raw_replaced, (unsigned long long)metrics.encoder_dropped,
+           (unsigned long long)metrics.output_queue_full_events);
+    return status || !outputs ? 6 : 0;
+}
+#endif
 
 typedef struct {
     VTDecompressionSessionRef session;

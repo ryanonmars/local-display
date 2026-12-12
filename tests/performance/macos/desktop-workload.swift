@@ -70,18 +70,19 @@ report("workload window=\(window.windowNumber) target=\(target) screen=\(window.
 let traceUpdates = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
 var updates: [Int64] = []
 if traceUpdates { updates.reserveCapacity(Int(phaseSeconds * Double(selected.count) * 60) + 1) }
-let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
+let finish: () -> Never = {
+    player.pause()
+    window.close()
+    report("complete")
+    if traceUpdates {
+        print("updates_ns=" + updates.map(String.init).joined(separator: ","))
+    }
+    exit(0)
+}
+let tick: () -> Void = {
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     let next = Int(elapsed / phaseSeconds)
-    guard next < selected.count else {
-        player.pause()
-        window.close()
-        report("complete")
-        if traceUpdates {
-            print("updates_ns=" + updates.map(String.init).joined(separator: ","))
-        }
-        exit(0)
-    }
+    guard next < selected.count else { finish() }
     let localTime = elapsed - Double(next) * phaseSeconds
     if phase != selected[next] {
         phase = selected[next]
@@ -108,5 +109,38 @@ let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in
         updates.append(CMTimeConvertScale(time, timescale: 1_000_000_000, method: .default).value)
     }
 }
-RunLoop.main.add(timer, forMode: .common)
-withExtendedLifetime(loop) { app.run() }
+
+// Compare a free-running app timer with work synchronized to the leased
+// display. Neither update count is evidence of distinct composed frames.
+@available(macOS 14, *)
+final class ScreenClock: NSObject {
+    @objc func fire(_ link: CADisplayLink) { tick() }
+}
+
+// Display-link callbacks can stop before the last tick. A separate watchdog
+// flushes the trace even when the target disappears without a notification.
+let watchdog = Timer(timeInterval: 0.25, repeats: true) { _ in
+    var ids = [CGDirectDisplayID](repeating: 0, count: 64)
+    var count: UInt32 = 0
+    if ProcessInfo.processInfo.systemUptime - start >= phaseSeconds * Double(selected.count)
+        || CGGetActiveDisplayList(64, &ids, &count) != .success
+        || !ids.prefix(Int(count)).contains(target) {
+        finish()
+    }
+}
+RunLoop.main.add(watchdog, forMode: .common)
+if ProcessInfo.processInfo.environment["LOCAL_DISPLAY_WORKLOAD_CLOCK"] == "display" {
+    guard #available(macOS 14, *) else {
+        fputs("The display-link workload requires macOS 14 or later.\n", stderr)
+        exit(1)
+    }
+    let clock = ScreenClock()
+    let link = screen.displayLink(target: clock, selector: #selector(ScreenClock.fire(_:)))
+    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 60, preferred: 60)
+    link.add(to: .main, forMode: .common)
+    withExtendedLifetime((loop, link, clock)) { app.run() }
+} else {
+    let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { _ in tick() }
+    RunLoop.main.add(timer, forMode: .common)
+    withExtendedLifetime(loop) { app.run() }
+}

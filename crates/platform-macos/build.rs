@@ -16,6 +16,7 @@ fn main() {
         "native/receiver_view.m",
     ];
     println!("cargo:rerun-if-changed=native/capture_settings.h");
+    println!("cargo:rerun-if-changed=native/capture_tag.h");
     let mut build = cc::Build::new();
     println!("cargo:rerun-if-env-changed=LOCAL_DISPLAY_BUILD_ENCODER_TRIAL");
     if std::env::var("PROFILE").as_deref() == Ok("debug")
@@ -41,6 +42,7 @@ fn main() {
         "CoreMedia",
         "CoreVideo",
         "Foundation",
+        "IOSurface",
         "Metal",
         "QuartzCore",
         "ScreenCaptureKit",
