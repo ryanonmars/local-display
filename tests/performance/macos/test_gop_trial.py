@@ -8,6 +8,20 @@ import gop_trial as trial
 
 
 class GOPTrialTests(unittest.TestCase):
+    def test_drawable_recovery_uses_elapsed_times_and_requires_five_fresh_frames(self):
+        def rows(times):
+            return [trial.Frame(i, 8_000_000_000 + host * 1_000_000, False, 1, 0,
+                                {"presented_us": 2_000_000_000 + device * 1000})
+                    for i, (host, device) in enumerate(times, 1)]
+
+        # The first catch-up attempt only stays within budget for one draw.
+        samples = [(0, 0), (16, 100), (100, 116), (117, 147)]
+        samples += [(160 + i * 16, 165 + i * 16) for i in range(5)]
+        self.assertEqual(list(trial.drawable_recovery(rows(samples))), [(100, 84, 165)])
+        self.assertEqual(list(trial.drawable_recovery(rows(samples[:-1]))), [(100, 84, None)])
+        self.assertEqual(list(trial.drawable_recovery(rows([(0, 0), (0, 100)]))), [(100, None, None)])
+        self.assertEqual(list(trial.drawable_recovery(rows([(0, 0), (2050, 2050)]))), [(2050, None, None)])
+
     def test_device_presentation_preserves_stalls_across_replaced_keyframe(self):
         rows = [trial.Frame(i, i * 1_000_000, i in (2, 5), 10, 0, t)
                 for i, t in enumerate([{"presented_us": 10_000}, {}, {"presented_us": 100_000},

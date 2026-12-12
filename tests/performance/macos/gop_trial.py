@@ -176,6 +176,40 @@ def midpoint_presentations(frames):
     return gaps
 
 
+def drawable_recovery(frames):
+    """Return hold, added age, and relative recovery time in ms for 60 Hz motion.
+
+    Subtract elapsed intervals on two monotonic clocks, never their epochs.
+    Assume negligible relative clock drift over at most two seconds. This is
+    relative to the last pre-hold drawable, which may itself have been stale.
+    """
+    shown = sorted((f.times["presented_us"], f.capture) for f in frames if "presented_us" in f.times)
+    for i, ((t0, c0), (t1, c1)) in enumerate(zip(shown, shown[1:])):
+        if t1 - t0 < 80_000:
+            continue
+        gap = (t1 - t0) / 1000
+        if not c0 or c1 <= c0 or gap > 2000:
+            yield gap, None, None
+            continue
+        added = gap - (c1 - c0) / 1e6
+        # Require five fresh, distinct consecutive drawable reports. Do not
+        # treat a replayed capture ID, a trace ending or a timeout as recovery.
+        count = 0
+        previous = c0
+        recovered = None
+        for j in range(i + 1, len(shown)):
+            stamp, capture = shown[j]
+            elapsed = (stamp - t0) / 1000
+            if elapsed > 2000 or capture <= previous:
+                break
+            previous = capture
+            count = count + 1 if elapsed - (capture - c0) / 1e6 <= 1000 / 60 else 0
+            if count == 5:
+                recovered = (shown[j - 4][0] - t0) / 1000
+                break
+        yield gap, added, recovered
+
+
 def summarize(phase, frames, pulled, written, trim):
     start, end = phase.start + round(trim * 1e9), phase.end - round(trim * 1e9)
     rows = [f for f in frames if start <= f.capture < end]
@@ -236,6 +270,13 @@ def summarize(phase, frames, pulled, written, trim):
             stalls.sort()
             print("    Time between >=50ms drawable gaps ms: " +
                   distribution([(b - a) / 1000 for a, b in zip(stalls, stalls[1:])]))
+            holds = list(drawable_recovery(rows))
+            if holds:
+                ages = [a for _, a, _ in holds if a is not None]
+                recovered = [r for _, _, r in holds if r is not None]
+                print(f"    >=80ms holds: relative age change ms {distribution(ages)} (n={len(ages)}), "
+                      f"time from pre-hold to within +16.67 ms for five draws {distribution(recovered)} ms "
+                      f"({len(recovered)}/{len(holds)} confirmed within 2s)")
 
 
 def pooled(phases, rows, names, trim):
