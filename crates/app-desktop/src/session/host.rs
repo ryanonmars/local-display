@@ -242,6 +242,8 @@ async fn serve_session(
         let reports = &capture.reports;
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
+                let credit = (frame.keyframe && tracing::enabled!(tracing::Level::TRACE))
+                    .then(|| connection.flow_control_counts());
                 let ticks = monotonic_ns();
                 let capture_age_ns = (frame.captured_ns != 0)
                     .then(|| ticks.checked_sub(frame.captured_ns))
@@ -249,6 +251,16 @@ async fn serve_session(
                 let start = Instant::now();
                 timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
                 let elapsed = start.elapsed();
+                if let Some((stream, connection_blocked, grants)) = credit {
+                    let after = connection.flow_control_counts();
+                    tracing::trace!(
+                        frame_id = frame.captured_ns,
+                        stream_blocked = after.0.saturating_sub(stream),
+                        connection_blocked = after.1.saturating_sub(connection_blocked),
+                        stream_grants = after.2.saturating_sub(grants),
+                        "keyframe write credit"
+                    );
+                }
                 if let Some(capture) = native_capture.upgrade() {
                     capture.write_completed(frame.keyframe);
                 }
@@ -272,6 +284,11 @@ async fn serve_session(
             let mut previous_path = connection.path_metrics();
             let mut process = ProcessUsage::begin();
             let mut last_receiver_elapsed = None;
+            // The diagnostic low-latency encoder requires hardware at
+            // creation but can lack the activation readback. A report
+            // window can straddle both policies in the same session.
+            let trial = cfg!(debug_assertions)
+                && std::env::var("LOCAL_DISPLAY_GOP_SESSION_RATE").as_deref() == Ok("lowlat");
             let mut tick = tokio::time::interval_at(
                 tokio::time::Instant::now() + REPORT_INTERVAL,
                 REPORT_INTERVAL,
@@ -292,7 +309,7 @@ async fn serve_session(
                 host.send_write_us = average_us(sent.write_ns, sent.frames);
                 host.video_bps = (sent.bytes as f64 * 8.0 / elapsed) as u64;
                 host.path = path;
-                host.hardware_encoder = Some(true);
+                host.hardware_encoder = (!trial).then_some(true);
                 (host.cpu_one_core_millipercent, host.resident_bytes) = process.sample(elapsed);
                 tracing::info!(
                     transmitted_fps = f64::from(host.transmitted_millifps) / 1e3,

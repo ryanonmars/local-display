@@ -11,6 +11,9 @@ typedef struct {
     uint32_t fps, bitrate, windowMs, peakPercent;
     int phase, fixedGOPSeconds;
     bool capAtCreation;
+    const char *order;
+    uint32_t blockSeconds;
+    bool compareLowLatency, lowLatency;
 } LDEncoderTrial;
 
 // Decimal-only parameters, bounded before multiplying by a bitrate or duration.
@@ -31,26 +34,54 @@ static LDEncoderTrial ld_encoder_trial(uint32_t fps, uint32_t bitrate) {
     }
     const char *cap = getenv("LOCAL_DISPLAY_GOP_SESSION_RATE");
     bool capAtCreation = cap && !strcmp(cap, "capped");
+    bool low = cap && !strcmp(cap, "lowlat");
     uint32_t window = ld_trial_uint("LOCAL_DISPLAY_TRIAL_WINDOW_MS", 100, 20, 1000);
     uint32_t peak = ld_trial_uint("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT", 150, 100, 400);
     uint32_t target = ld_trial_uint("LOCAL_DISPLAY_TRIAL_TARGET_BPS", bitrate, 1000000, 150000000);
-    if (!window || !peak || !target || (cap && (!capAtCreation || seconds <= 0)) ||
+    const char *order = getenv("LOCAL_DISPLAY_TRIAL_ORDER");
+    uint32_t duration = ld_trial_uint("LOCAL_DISPLAY_TRIAL_SECONDS", 20, 12, 60);
+    if (order && (!path || path[0] != '/' || !duration || (!capAtCreation && !low) || seconds != 1 ||
+                  (strcmp(order, "ABBA") && strcmp(order, "BAAB")))) seconds = -1;
+    if (!window || !peak || !target || (cap && !capAtCreation && !low) ||
+        (cap && seconds <= 0) || (low && !order) ||
         (!capAtCreation && (getenv("LOCAL_DISPLAY_TRIAL_WINDOW_MS") || getenv("LOCAL_DISPLAY_TRIAL_PEAK_PERCENT"))) ||
         (getenv("LOCAL_DISPLAY_TRIAL_TARGET_BPS") && seconds <= 0)) seconds = -1;
     return (LDEncoderTrial){.startFile = path && path[0] == '/' ? path : NULL,
                             .fps = fps, .bitrate = target, .windowMs = window, .peakPercent = peak, .phase = -1, .fixedGOPSeconds = seconds,
-                            .capAtCreation = capAtCreation};
+                            .order = order, .blockSeconds = duration,
+                            .compareLowLatency = low,
+                            .capAtCreation = capAtCreation && !order};
+}
+
+static bool ld_trial_ready(LDEncoderTrial *trial, uint64_t frameID) {
+    if (!trial->startFile) return false;
+    if (!trial->start) {
+        if (frameID < trial->nextCheck) return false;
+        trial->nextCheck = frameID + NSEC_PER_SEC / 2;
+        if (access(trial->startFile, F_OK) != 0) return false;
+        trial->start = frameID;
+    }
+    return frameID >= trial->start;
+}
+
+static bool ld_trial_next_encoder(LDEncoderTrial *trial, uint64_t frameID) {
+    if (!ld_trial_ready(trial, frameID)) return false;
+    uint64_t phase = (frameID - trial->start) / (trial->blockSeconds * (uint64_t)NSEC_PER_SEC);
+    if (phase >= 4) {
+        fprintf(stderr, "gop_trial end_frame_id=%llu\n", (unsigned long long)frameID);
+        trial->startFile = NULL;
+        return false;
+    }
+    if (trial->phase == (int)phase) return false;
+    trial->phase = (int)phase;
+    bool candidate = trial->order[phase] == 'B';
+    trial->capAtCreation = candidate && !trial->compareLowLatency;
+    trial->lowLatency = candidate && trial->compareLowLatency;
+    return true;
 }
 
 static void ld_encoder_trial_step(LDEncoderTrial *trial, VTCompressionSessionRef encoder, uint64_t frameID) {
-    if (!trial->startFile) return;
-    if (!trial->start) {
-        if (frameID < trial->nextCheck) return;
-        trial->nextCheck = frameID + NSEC_PER_SEC / 2;
-        if (access(trial->startFile, F_OK) != 0) return;
-        trial->start = frameID;
-    }
-    if (frameID < trial->start) return;
+    if (!ld_trial_ready(trial, frameID)) return;
     uint64_t phase = (frameID - trial->start) / (24ull * NSEC_PER_SEC);
     if (phase >= (trial->fixedGOPSeconds ? 1u : 8u)) {
         fprintf(stderr, "gop_trial end_frame_id=%llu\n", (unsigned long long)frameID);

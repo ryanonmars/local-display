@@ -2,6 +2,14 @@ import SwiftUI
 
 @main
 struct LocalDisplayApp: App {
+    init() {
+        if FramePacingTrace.enabled {
+            let fullCredit = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRIAL_FULL_CREDIT"] == "1"
+            let marker = "FRAME_PACING_TRACE ready schema=2 capacity=\(FramePacingTrace.maxFrames) credit_kib=\(fullCredit ? 1024 : 512)\n"
+            FileHandle.standardError.write(Data(marker.utf8))
+        }
+    }
+
     var body: some Scene {
         WindowGroup {
             #if DEBUG

@@ -220,6 +220,7 @@ API_AVAILABLE(macos(12.3))
     VTCompressionSessionRef _encoder;
 #ifdef LD_ENCODER_TRIAL
     LDEncoderTrial _trial;
+    LDCaptureConfig _trialConfig;
 #endif
     LDCaptureMetrics _metrics;
     uint64_t _previousCompletePtsNs;
@@ -280,20 +281,27 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 
 - (bool)configureEncoder:(LDCaptureConfig)config {
 #ifdef LD_ENCODER_TRIAL
-    _trial = ld_encoder_trial(config.fps, config.bitrate);
     if (_trial.fixedGOPSeconds < 0) {
         fprintf(stderr, "Invalid encoder trial. Use a 1s or 2s session GOP with an optional capped rate.\n");
         return false;
     }
     const uint32_t keyframeSeconds = _trial.fixedGOPSeconds ?: 1;
-    const uint32_t averageBitrate = _trial.bitrate;
+    const uint32_t averageBitrate = _trial.order && !_trial.capAtCreation && !_trial.lowLatency
+        ? config.bitrate : _trial.bitrate;
 #else
     const uint32_t keyframeSeconds = 1;
     const uint32_t averageBitrate = config.bitrate;
 #endif
     NSDictionary *encoderSpec = @{
-        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES
+        (__bridge NSString *)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: @YES,
     };
+#ifdef LD_ENCODER_TRIAL
+    if (_trial.lowLatency) {
+        NSMutableDictionary *spec = [encoderSpec mutableCopy];
+        spec[(__bridge NSString *)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
+        encoderSpec = spec;
+    }
+#endif
     NSDictionary *pixelAttributes = @{
         (__bridge NSString *)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
         (__bridge NSString *)kCVPixelBufferIOSurfacePropertiesKey: @{},
@@ -329,8 +337,21 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
                                  (__bridge CFArrayRef)limit) != noErr) return false;
     }
 #endif
-    return VTCompressionSessionPrepareToEncodeFrames(_encoder) == noErr &&
-           hardware_active(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder);
+    if (VTCompressionSessionPrepareToEncodeFrames(_encoder) != noErr) return false;
+#ifdef LD_ENCODER_TRIAL
+    if (_trial.lowLatency) {
+        // RTVC may omit this optional readback. The hardware requirement
+        // above stays mandatory. Reject any explicit negative indication.
+        CFTypeRef active = NULL;
+        OSStatus status = VTSessionCopyProperty(_encoder,
+            kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder, NULL, &active);
+        bool confirmed = status == noErr && active && CFEqual(active, kCFBooleanTrue);
+        if (active) CFRelease(active);
+        fprintf(stderr, "trial_low_latency hardware_required=1 activation_readback=%d\n", (int)status);
+        return confirmed || status == kVTPropertyNotSupportedErr;
+    }
+#endif
+    return hardware_active(_encoder, kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder);
 }
 
 - (int)start:(LDCaptureConfig)config {
@@ -368,6 +389,10 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     if (display == nil) {
         return 3;
     }
+#ifdef LD_ENCODER_TRIAL
+    _trialConfig = config;
+    _trial = ld_encoder_trial(config.fps, config.bitrate);
+#endif
     if (![self configureEncoder:config]) {
         return 6;
     }
@@ -607,6 +632,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         _metrics.captured++;
         uint64_t captureDelayNs = ld_capture_record_display_time(&_metrics, displayNs, captured);
         uint64_t frameGapNs = elapsed_ns(_previousCompletePtsNs, ptsNs);
+#ifdef LD_ENCODER_TRIAL
+        if (_trial.order && frameGapNs >= 40 * NSEC_PER_MSEC) {
+            fprintf(stderr, "capture_gap frame_id=%llu source_pts_ns=%llu source_gap_ns=%llu idle_total=%llu other_total=%llu\n",
+                    (unsigned long long)captured, (unsigned long long)ptsNs, (unsigned long long)frameGapNs,
+                    (unsigned long long)_metrics.idle_samples, (unsigned long long)_metrics.other_samples);
+        }
+#endif
         _previousCompletePtsNs = ptsNs;
         if (frameGapNs != 0) {
             _metrics.complete_gap_ns += frameGapNs;
@@ -683,7 +715,33 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 #endif
     [_lock unlock];
 #ifdef LD_ENCODER_TRIAL
-    ld_encoder_trial_step(&_trial, _encoder, trialFrameID);
+    if (!_trial.order) {
+        ld_encoder_trial_step(&_trial, _encoder, trialFrameID);
+    } else if (ld_trial_next_encoder(&_trial, trialFrameID)) {
+        // This serial queue owns submissions and teardown. Drain callbacks
+        // without holding _lock, preserving the previous GOP's write order.
+        uint64_t started = ld_media_monotonic_ns();
+        OSStatus result = VTCompressionSessionCompleteFrames(_encoder, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(_encoder);
+        CFRelease(_encoder);
+        _encoder = NULL;
+        if (result != noErr || ![self configureEncoder:_trialConfig]) {
+            CVPixelBufferRelease(pixels);
+            fprintf(stderr, "gop_trial invalid_phase=%d status=restart_failed\n", _trial.phase);
+            [_lock lock];
+            _failed = true;
+            [_lock broadcast];
+            [_lock unlock];
+            return;
+        }
+        forceIDR = true;
+        fprintf(stderr, "gop_trial phase=%d start_frame_id=%llu gop_seconds=1 rate=%s restart_us=%llu\n",
+                _trial.phase, (unsigned long long)trialFrameID,
+                _trial.lowLatency ? "lowlat" : (_trial.capAtCreation ? "capped" : "average"),
+                (unsigned long long)((ld_media_monotonic_ns() - started) / 1000));
+    }
+    // Measure actual autonomous sync cadence. A second timer forcing a
+    // one-second IDR can double up with the encoder's own duration limit.
 #endif
 
     CFDictionaryRef options = forceIDR
