@@ -245,12 +245,22 @@ fn loopback_worker_with_progress(
     }
 }
 
+// A tethered receiver may advertise a link-local address before its LAN
+// address. A private IPv4 hint alone doesn't prove Wi-Fi. The harness
+// independently checks the interface carrying the authenticated stream.
+#[cfg(all(target_os = "macos", debug_assertions))]
+fn trial_route(addr: SocketAddr, lan_only: bool) -> bool {
+    addr.port() != 0
+        && is_local_route(addr.ip())
+        && (!lan_only || matches!(addr, SocketAddr::V4(v4) if v4.ip().is_private()))
+}
+
 /// Drive the normal pinned offer/accept path from a signed diagnostic bundle.
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn trial_offer(args: &[OsString]) -> SessionResult {
     let trace = trial_trace::init();
     let [route, label, rest @ ..] = args else {
-        return Err("usage: --trial-offer auto|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
+        return Err("usage: --trial-offer auto|auto-lan:INTERFACE|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
     };
     let label = checked_text(label)?;
     let request = parse_request(rest)?;
@@ -259,8 +269,13 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
     let rt = runtime()?;
     // DNS-SD supplies hints only. open_paired_host reloads the pin and runs
     // the normal mutually authenticated offer and receiver approval flow.
-    let routes = if route == "auto" {
-        let mut browser = display_discovery::NearbyBrowser::presence()?;
+    let interface = route.to_str().and_then(|s| s.strip_prefix("auto-lan:"));
+    let lan_only = interface.is_some();
+    let routes = if route == "auto" || lan_only {
+        let mut browser = match interface {
+            Some(name) => display_discovery::NearbyBrowser::presence_on_interface(name)?,
+            None => display_discovery::NearbyBrowser::presence()?,
+        };
         rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 loop {
@@ -270,7 +285,7 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
                         .into_iter()
                         .filter(|peer| peer.fingerprint == Some(expected))
                         .flat_map(|peer| peer.addresses)
-                        .filter(|addr| addr.port() != 0 && is_local_route(addr.ip()))
+                        .filter(|addr| trial_route(*addr, lan_only))
                         .take(8)
                         .collect();
                     if !routes.is_empty() {
@@ -552,6 +567,20 @@ mod tests {
     use display_protocol::{Control, RejectReason, read_control, write_control};
     use std::{sync::Arc, time::Duration};
     use tokio::time::timeout;
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn lan_trial_excludes_usb_link_local_even_if_it_arrives_first() {
+        let usb = ([169, 254, 4, 5], 43).into();
+        assert!(trial_route(usb, false));
+        assert!(!trial_route(usb, true));
+        assert!(trial_route(([192, 168, 5, 9], 45).into(), true));
+        assert!(!trial_route(([127, 0, 0, 1], 45).into(), true));
+        for lan in [false, true] {
+            assert!(!trial_route(([8, 8, 8, 8], 45).into(), lan));
+            assert!(!trial_route(([10, 1, 2, 3], 0).into(), lan));
+        }
+    }
 
     fn endpoints() -> (PairedEndpoint, PairedEndpoint) {
         let host = Identity::generate().unwrap();

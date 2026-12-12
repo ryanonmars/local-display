@@ -12,6 +12,35 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_lan_probe_uses_the_actual_wifi_interface(self):
+        for output in ["", "Hardware Port: Ethernet\nDevice: en0",
+                       "Hardware Port: Wi-Fi\nDevice: en0\nHardware Port: Wi-Fi\nDevice: en1"]:
+            with patch.object(runner.sp, "check_output", return_value=output), self.assertRaises(RuntimeError):
+                runner.wifi_interface()
+        with patch.object(runner.sp, "check_output", return_value="Hardware Port: Wi-Fi\nDevice: en5\n"):
+            self.assertEqual(runner.wifi_interface(), "en5")
+
+    def test_lock_evidence_only_counts_an_explicit_console_flag(self):
+        def session(active, locked):
+            return {"kCGSSessionOnConsoleKey": active, "CGSSessionScreenIsLocked": locked}
+        for sessions, expected in [
+            ([], "unknown"), ([{}], "unknown"), ([session(False, True)], "unknown"),
+            ([session(True, True)], "yes"), ([session(True, False)], "no"),
+            ([session(True, False), session(True, True)], "unknown"),
+            ([session(True, False), session(False, True)], "no"),
+        ]:
+            self.assertEqual(runner.console_lock_flag(sessions), expected)
+
+    def test_wifi_requires_media_on_wifi_not_only_discovery(self):
+        rows = ("display-desktop.99,,5000,3000000,\n"
+                "udp4 *:5353<->*:*,en4,20,50,\n"
+                "udp4 *:45820<->*:*,en11,4980,2999950,\n")
+        for invalid in (rows, "", rows.replace("45820", "10000"),
+                        rows.replace("en11", "en4").replace("2999950", "0")):
+            with self.assertRaises(RuntimeError):
+                runner.wifi_media_bytes(invalid, "en4", 45820)
+        self.assertEqual(runner.wifi_media_bytes(rows, "en11", 45820), 2999950)
+
     def test_stop_only_signals_the_exact_trial_process(self):
         exe = Path("/dev/Local Display.app/Contents/MacOS/display-desktop")
         with patch.object(runner, "host_pid", return_value=12), \
@@ -225,18 +254,36 @@ class ReceiverTrials(unittest.TestCase):
                     line.replace("Some(0)", "None"), line.replace("false", "true")):
             self.assertFalse(runner.demand_prepared(bad))
 
+    def test_seam_checks_use_logical_desktop_points_and_partial_overlap(self):
+        host = (0, 0, 1512, 982)
+        # 2732 x 2048 backing pixels at 2x. Pair order is host, extension.
+        for rect, side, sample in [
+                ((-1366, -119, 1366, 1024), "left", ((0.5, 452.5), (-0.5, 452.5))),
+                ((1512, 105, 1366, 1024), "right", ((1511.5, 543.5), (1512.5, 543.5))),
+                ((170, -1024, 1366, 1024), "above", ((841., 0.5), (841., -0.5))),
+                ((-150, 982, 1366, 1024), "below", ((608., 981.5), (608., 982.5)))]:
+            edge, pairs = runner.seam_samples(host, rect)
+            self.assertEqual((edge, pairs[1]), (side, sample))
+            self.assertEqual(len(pairs), 3)
+        for x, y in [(1511, 0), (1513, 0), (1512, 982)]:
+            with self.assertRaises(ValueError):
+                runner.seam_samples(host, (x, y, 1366, 1024))
+
     def test_placement_requires_all_edges_restored_position_and_subsequent_output(self):
         receiver = "remote receiver statistics remote=ReceiverStatistics { presented_millifps: 59000 }"
         moved = "placement trial moved x=0 y=100\n" * 4
-        end = "placement trial complete x=1512 y=-91\n"
+        end = "placement trial complete x=1512 y=-91 notified=true\n"
         start = "placement trial restored x=1512 y=-91 changed=true\n"
         first = runner.verify_placement(moved + end + receiver)
         self.assertEqual(runner.verify_placement(start + receiver, first), ("1512", "-91"))
-        for log in (end+receiver, moved+end, moved+end+receiver+"placement trial failed"):
+        for log in (end+receiver, moved+end, moved+end+receiver+"placement trial failed",
+                    moved+end.replace("true", "false")+receiver):
             with self.assertRaises(ValueError):
                 runner.verify_placement(log)
         with self.assertRaises(ValueError):
             runner.verify_placement(start+receiver, ("1512", "0"))
+        with self.assertRaises(ValueError):
+            runner.verify_placement(start.replace("true", "false")+receiver+" changed=true", first)
 
     def test_lease_must_be_new_and_exact(self):
         match = runner.NEGOTIATION.search(
@@ -301,6 +348,9 @@ class ReceiverTrials(unittest.TestCase):
             summary = runner.untraced_summary(run, schedule)
             self.assertEqual(summary["resources"]["receiver_mib"]["n"], 4)
             self.assertEqual(summary["send_queue_capacity"], 2)
+            self.assertIsNone(summary["host_locked_samples"])
+            (run / "environment").write_text("console_lock=yes\nconsole_lock=unknown\n")
+            self.assertEqual(runner.untraced_summary(run, schedule)["host_locked_samples"], 1)
             for bad in (log.replace("Some(1048576)", "None"), log.replace("elapsed_secs: 20", "elapsed_secs: 5"),
                         log.replace("resident_bytes=4194304", ""), log.replace("59133", "0"),
                         log + "host wrote media frame frame_id=1\n", log + "trial_trace writer=worker\n"):
