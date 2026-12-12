@@ -10,6 +10,21 @@ def frame(i, time, size=20):
 
 
 class MatrixTests(unittest.TestCase):
+    def test_severe_hold_spans_an_unshown_sync_without_summing_short_source_intervals(self):
+        rows = [frame(i, i * 100) for i in range(5)]
+        rows[1].keyframe = True
+        for i in (0, 2, 3, 4):
+            rows[i].times["presented_us"] = {0: 0, 2: 80_000, 3: 161_000, 4: 210_000}[i]
+        result = rate_matrix.severe_holds(rows, [0, 30_000_000, 65_000_000, 150_000_000, None])
+        self.assertEqual(result["hold80_total"], 2)
+        self.assertEqual(result["hold80_sync"], 1)
+        self.assertEqual(result["hold80_source80"], 1)
+        self.assertEqual(result["hold80_sync_and_source50"], 0)
+        self.assertEqual(result["hold80_unknown_source"], 0)
+        result = rate_matrix.severe_holds(rows, [0, 60_000_000, 65_000_000, None, None])
+        self.assertEqual(result["hold80_unknown_source"], 1)
+        self.assertEqual(result["hold80_sync_and_source50"], 1)
+
     def test_fixture_ticks_join_to_source_clock_only(self):
         ticks = list(range(0, 201_000_000, 16_000_000))
         gaps = [(75_000_000, 70_000_000, 60_000_000), (100_000_000, 100_000_000, 40_000_000),
