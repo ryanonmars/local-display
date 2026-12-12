@@ -10,6 +10,8 @@ mod receive;
 #[cfg(target_os = "macos")]
 mod statistics;
 mod transport_probe;
+#[cfg(all(target_os = "macos", debug_assertions))]
+mod trial_trace;
 #[cfg(target_os = "macos")]
 mod window;
 #[cfg(target_os = "macos")]
@@ -243,6 +245,7 @@ fn loopback_worker_with_progress(
 /// Drive the normal pinned offer/accept path from a signed diagnostic bundle.
 #[cfg(all(target_os = "macos", debug_assertions))]
 fn trial_offer(args: &[OsString]) -> SessionResult {
+    let trace = trial_trace::init();
     let [route, label, rest @ ..] = args else {
         return Err("usage: --trial-offer auto|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
     };
@@ -296,6 +299,8 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
                     done.await?
                 }
                 .await;
+                // macOS may exit directly from cx.quit(), bypassing main’s destructors.
+                drop(trace);
                 let _ = result.send(run);
             })
         })?;

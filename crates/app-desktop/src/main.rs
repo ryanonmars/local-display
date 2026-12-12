@@ -21,7 +21,11 @@ fn main() -> std::process::ExitCode {
     #[cfg(all(windows, not(debug_assertions)))]
     let startup = windows_startup::Startup::init(&args);
     #[cfg(not(all(windows, not(debug_assertions))))]
-    desktop::init_tracing(args.is_empty());
+    if !cfg!(all(target_os = "macos", debug_assertions))
+        || args.first().is_none_or(|arg| arg != "--trial-offer")
+    {
+        desktop::init_tracing(args.is_empty());
+    }
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

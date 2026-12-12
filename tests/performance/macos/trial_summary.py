@@ -6,8 +6,10 @@ spanning the probe, and exclude nearby syncs by input sequence only.
 Use --pool for one endurance run, or two matching ABBA and BAAB trial
 directories. It concatenates samples, never timestamps or percentiles.
 The operator must keep the physical receiver, fixture and network fixed.
+Use --events to inspect syncs and severe holds in individual windows.
 """
 from argparse import ArgumentParser
+from bisect import bisect_left
 from collections import defaultdict
 import json
 from pathlib import Path
@@ -151,7 +153,40 @@ class MotionPool:
                     **{name: distribution(values) for name, values in self.samples.items()})
 
 
-def block_report(rows, pulled, written, interventions):
+def gap_events(rows, steps, handoffs, captures):
+    """All inputs since the previous draw, including replacements.
+
+    A maximum is a clue, not attribution. Different stages can overlap or
+    peak on different inputs. No interpolation across idle/block boundaries.
+    """
+    for first, last, gap in span_gaps(rows):
+        syncs = [r.sequence for r in rows[first:last+1] if r.keyframe]
+        if gap < 80 and not syncs:
+            continue
+        left, right = rows[first-1].capture, rows[last].capture
+        complete = None
+        if captures:
+            # Complete callbacks strictly between drawn frames, including
+            # pictures superseded upstream of the media stream.
+            lo, hi = bisect_left(captures, left), bisect_left(captures, right)
+            if (lo >= hi or hi >= len(captures)
+                    or captures[lo] != left or captures[hi] != right):
+                raise ValueError("incomplete capture coverage across drawable interval")
+            complete = hi - lo - 1
+        peaks = {}
+        for index in range(first, last+1):
+            frame = rows[index]
+            for name, value in {**steps[index], **handoffs.get(frame.capture, {})}.items():
+                if value is None or name == "drawable":
+                    continue
+                if name not in peaks or value > peaks[name][0]:
+                    peaks[name] = (value, frame.sequence)
+        yield dict(first=rows[first].sequence, last=rows[last].sequence, sync=syncs,
+                   drawable_ms=round(gap, 3), between_complete=complete,
+                   peak_and_input={k: (round(v, 3), seq) for k, (v, seq) in peaks.items()})
+
+
+def block_report(rows, pulled, written, interventions, handoffs=None, captures=None):
     steps = [None] + [timings(a, b, pulled, written) for a, b in zip(rows, rows[1:])]
     gaps = []
     sync_holds = 0
@@ -197,6 +232,8 @@ def block_report(rows, pulled, written, interventions):
     if arms:
         report["probes"] = {arm: describe(group) for arm, group in arms.items()}
         report["excluded"] = excluded
+    if handoffs is not None:
+        report["events"] = list(gap_events(rows, steps, handoffs, captures))
     return report
 
 
@@ -302,10 +339,12 @@ def receiver_hold(frames, ordinal=240):
 
 def geometry_times(source, start, end):
     trace = dict(l.split("=", 1) for l in source.splitlines()
-                 if l.startswith(("updates_ns=", "geometry_ns=", "geometry_clock=")))
+                 if l.startswith(("updates_ns=", "geometry_ns=", "geometry_clock=", "trajectory=")))
     if trace.get("geometry_clock") not in ("timer", "display"):
         raise ValueError("missing geometry clock")
     row = dict(clock=trace["geometry_clock"])
+    if "trajectory" in trace:
+        row["trajectory"] = trace["trajectory"]
     updates = set()
     for name in ("updates", "geometry"):
         events = list(map(int, trace.get(name+"_ns", "").split(",")))
@@ -374,7 +413,7 @@ def document_times(source, tags, rows, start, end, written, receipts):
                 **{k: distribution(v) for k,v in samples.items()})
 
 
-def summarize(run, trim=2, pools=None):
+def summarize(run, trim=2, pools=None, events=False):
     blocks = windows(run.with_suffix(".log").read_text(), trim)
     frames = read_phone(run / "phone.csv")
     if any(f.recording == 1 for f in frames):
@@ -385,13 +424,19 @@ def summarize(run, trim=2, pools=None):
         interventions = probes(log, frames)
         log.seek(0)
         receipts = {}
+        handoffs = {} if events else None
         for line in log:
+            if events and "host slow handoff " in line:
+                row = fields(line)
+                handoffs[int(row["frame_id"])] = {
+                    key: int(row[key+"_us"]) / 1000 for key in ("pull_trace", "send_wait")}
             if "host decoder receipt " in line:
                 row = fields(line)
                 fid = int(row["frame_id"])
                 receipts[fid] = None if fid in receipts else int(row["receipt_ns"])
         log.seek(0)
         tags = parse_tags(log)
+    captures = sorted(tags) if tags and events else None
     groups = [(i, item, None) for i, item in enumerate(blocks)]
     if (run / "start").exists():
         phases, _, _ = read_host(run / "host.log")
@@ -418,7 +463,7 @@ def summarize(run, trim=2, pools=None):
                                 inputs=sum(start <= f.capture < end for f in frames)))
             continue
         rows = checked_rows(frames, pulled, written, start, end)
-        report = block_report(rows, pulled, written, interventions)
+        report = block_report(rows, pulled, written, interventions, handoffs, captures)
         pool = pools[(name, policy)] if pools is not None else None
         if pool is not None:
             pool.add(rows, pulled, written, seconds, receipts)
@@ -477,7 +522,10 @@ if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("runs", nargs="+", type=Path)
     parser.add_argument("--trim", type=float, default=2)
-    parser.add_argument("--pool", action="store_true", help="pool one run or a matched pair of opposite orders")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--pool", action="store_true", help="pool one run or a matched pair of opposite orders")
+    options.add_argument("--events", action="store_true",
+                         help="per sync or >=80 ms gap, show peak [value, input ordinal] in ms or decimal kB")
     args = parser.parse_args()
     pools = defaultdict(MotionPool) if args.pool else None
     if args.pool and len(args.runs) > 1:
@@ -485,7 +533,7 @@ if __name__ == "__main__":
             parser.error("pool two runs only with the same mode, timing, send capacity and rate")
     summaries = []
     for path in args.runs:
-        blocks = summarize(path, args.trim, pools)
+        blocks = summarize(path, args.trim, pools, events=args.events)
         summaries.append(blocks)
         if not args.pool:
             print(json.dumps({"run": path.name, "resources": resources(path), "blocks": blocks}, allow_nan=False))

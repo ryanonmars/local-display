@@ -87,6 +87,9 @@ report("workload window=\(window.windowNumber) target=\(target) screen=\(window.
 // timestamps prove when mutations ran, not when WindowServer composited them.
 // Defer all additional I/O until the measurement is over.
 let traceUpdates = taggedDocument || ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
+// Preserve the original reversal fixture. In the continuous control both
+// axes have one angular velocity, so they never stop together at a corner.
+let elliptical = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_ELLIPSE"] == "1"
 var updates: [Int64] = []
 var changedFrames: [Int64] = []
 var lastGeometry = window.frame
@@ -145,7 +148,7 @@ let tick: () -> Void = {
         let extentX = area.width * 0.07
         let extentY = area.height * 0.07
         window.setFrameOrigin(NSPoint(x: origin.x + extentX * sin(localTime * 2.1),
-                                      y: origin.y + extentY * cos(localTime * 2.6)))
+                                      y: origin.y + extentY * cos(localTime * (elliptical ? 2.1 : 2.6))))
     }
     if traceUpdates {
         let time = CMClockGetTime(CMClockGetHostTimeClock())
