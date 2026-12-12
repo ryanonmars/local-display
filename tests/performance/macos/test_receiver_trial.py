@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import receiver_trial as runner
 from test_keyframe_stages import fixture
-from trial_summary import MotionPool, check_matched, probes, resources, settings, span_gaps
+from trial_summary import MotionPool, document_times, check_matched, probes, resources, settings, span_gaps
 
 
 class ReceiverTrials(unittest.TestCase):
@@ -38,6 +38,45 @@ class ReceiverTrials(unittest.TestCase):
         self.assertEqual(result["sync_holds80"], 1)
         self.assertEqual(result["sync_inputs"], 2)
         self.assertEqual(result["unconfirmed_recovery"], 1)
+
+    def test_receipt_bounds_do_not_assume_matching_clocks(self):
+        rows, pulled, written = fixture([0, 17, 35], [0])
+        receipts = {r.capture: r.capture + 14_000_000 for r in rows}
+        pool = MotionPool()
+        pool.add(rows, pulled, written, .05, receipts)
+        self.assertEqual(pool.report()["capture_to_drawable_ceiling"], "21.00/21.00/21.00/21.00")
+        receipts.pop(rows[1].capture)
+        with self.assertRaisesRegex(ValueError, "missing"):
+            MotionPool().add(rows, pulled, written, .05, receipts)
+        receipts[rows[1].capture] = rows[1].capture
+        with self.assertRaisesRegex(ValueError, "inconsistent"):
+            MotionPool().add(rows, pulled, written, .05, receipts)
+
+    def test_document_updates_only_count_new_valid_guarded_content(self):
+        rows, _, written = fixture([0, 17, 34], [0])
+        source = "document_clock=timer\nupdates_ns=4990000000,5020000000"
+        tags = {r.capture: (tag,0,0) for r,tag in zip(rows, [1,1,2])}
+        def measure():
+            return document_times(source, tags, rows, rows[0].capture, rows[-1].capture+1, written, {})
+        result = measure()
+        self.assertEqual((result["captured"], result["shown"]), (2,2))
+        self.assertEqual(result["gap"], "34.00/34.00/34.00/34.00")
+        for invalid in (0,2,3):
+            tags[rows[0].capture] = (invalid,0,0)
+            with self.assertRaisesRegex(ValueError, "marker"):
+                measure()
+
+    def test_repair_probe_requires_recovery_and_a_new_draw(self):
+        rows, _, _ = fixture(range(0, 170, 17), [0, 2])
+        rows[1].times = {}
+        events = [f"host decoder receipt frame_id={row.capture} sync={str(row.keyframe).lower()} outcome={state}"
+                  for row, state in zip(rows, ("Decoded", "RequestSync", "Decoded"))]
+        log = "\n".join(events)
+        self.assertEqual(runner.confirm_repair(rows, log, ordinal=2)["gap_ms"], 34)
+        with self.assertRaises(ValueError):
+            runner.confirm_repair(rows, log.replace("sync=true", "sync=false"), ordinal=2)
+        with self.assertRaises(ValueError):
+            runner.confirm_repair(rows, log + log, ordinal=2)
 
     def test_pool_rejects_different_workloads_and_duplicated_order(self):
         def order(policies):

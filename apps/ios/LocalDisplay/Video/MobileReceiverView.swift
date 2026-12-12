@@ -75,7 +75,7 @@ private final class PlaybackSurface: MTKView {
 
     private func drawIfMoving() -> Bool {
         guard let scene = window?.windowScene, scene.activationState == .foregroundActive,
-              traitCollection.userInterfaceIdiom == .phone, scene.screen.maximumFramesPerSecond >= 120,
+              scene.screen.maximumFramesPerSecond > 60,
               motion.offer(at: CACurrentMediaTime()) else { return false }
         if refresh == nil {
             guard !ProcessInfo.processInfo.isLowPowerModeEnabled,
@@ -84,9 +84,14 @@ private final class PlaybackSurface: MTKView {
             // The link never issues draws. The single-flight mailbox wakes
             // Metal once for each newest pending picture, including after idle.
             let link = CADisplayLink(target: self, selector: #selector(checkIdle(_:)))
-            link.preferredFrameRateRange = CAFrameRateRange(minimum: 120, maximum: 120, preferred: 120)
+            let peak = Float(scene.screen.maximumFramesPerSecond)
+            link.preferredFrameRateRange = CAFrameRateRange(minimum: peak, maximum: peak, preferred: peak)
             link.add(to: .main, forMode: .common)
             refresh = link
+            if FramePacingTrace.enabled {
+                let marker = "FRAME_PACING_TRACE motion requested_hz=\(Int(peak))\n"
+                FileHandle.standardError.write(Data(marker.utf8))
+            }
         }
         draw()
         return true

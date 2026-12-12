@@ -133,7 +133,12 @@ def exercise(args, output, display, pid, schedule_file):
             cmd = ([args.tools / "tagged-motion", display, str(length + 3)] if style == "tags"
                    else [args.tools / "desktop-workload", display, str(length + 3), args.movie, style])
             with (output / f"{i}-{style}.log").open("x") as source:
-                child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT)
+                env = None
+                if args.document_clock:
+                    env = dict(os.environ, LOCAL_DISPLAY_DOCUMENT_TAG="1",
+                               LOCAL_DISPLAY_WORKLOAD_CLOCK=args.document_clock)
+                    print(f"document_clock={args.document_clock}", file=source, flush=True)
+                child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT, env=env)
                 try:
                     while time.monotonic() < deadline:
                         if child.poll() is not None or host_pid(executable) != pid:
@@ -171,6 +176,30 @@ def validate(output, schedule_file):
     return len(frames)
 
 
+def confirm_repair(frames, host_log, ordinal=240):
+    # A repair can replay the same raw frame. Use decoder input order, not
+    # a dict keyed by capture timestamps. Withheld deltas never enter the sink.
+    events = re.findall(r"host decoder receipt frame_id=(\d+) sync=(true|false) outcome=(\w+)", host_log)
+    if [e[2] for e in events].count("RequestSync") != 1:
+        raise ValueError("expected one repair request")
+    fault = next(i for i, e in enumerate(events) if e[2] == "RequestSync")
+    if (fault != ordinal - 1 or len(frames) <= ordinal + 4 or len(events) <= ordinal
+            or events[fault][0] != str(frames[fault].capture)
+            or "decoded_us" in frames[fault].times):
+        raise ValueError("inconsistent simulated loss")
+    following = next((e for e in events[ordinal:] if e[2] != "WaitingForSync"), None)
+    repair = frames[ordinal]
+    if (following != (str(repair.capture), "true", "Decoded") or not repair.keyframe
+            or any("decoded_us" not in f.times for f in frames[ordinal:ordinal+5])):
+        raise ValueError("decoder did not resume from a confirmed sync frame")
+    before = next((f for f in reversed(frames[:fault]) if "presented_us" in f.times), None)
+    after = next((f for f in frames[ordinal:] if "presented_us" in f.times), None)
+    if not before or not after or after.times["presented_us"] <= before.times["presented_us"]:
+        raise ValueError("missing presentation around repair")
+    return dict(repair_bytes=repair.size, repair_presented=after == repair,
+                gap_ms=(after.times["presented_us"] - before.times["presented_us"])/1000)
+
+
 def run(args, directory, cycle, height, label, console):
     stem = f"run-{cycle}-{height}"
     output = directory / stem
@@ -192,6 +221,8 @@ def run(args, directory, cycle, height, label, console):
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
+    if args.receipts:
+        env["LOCAL_DISPLAY_TRIAL_RECEIPTS"] = "1"
     if args.sparse:
         env["LOCAL_DISPLAY_GOP_SESSION_RATE"] = "sparse"
     elif args.offline:
@@ -243,6 +274,10 @@ def run(args, directory, cycle, height, label, console):
     device_cmd(args, ["copy", "from"], ["--domain-type", "appDataContainer",
                "--domain-identifier", MOBILE, "--source", "Library/Caches/frame-pacing.csv",
                "--destination", str(output / "phone.csv")], timeout=60)
+    if args.probe_reference_loss:
+        print(confirm_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
+    if args.receipts and "host decoder receipt" not in read(log):
+        raise RuntimeError("missing negotiated decoder feedback")
     if (args.offline or args.sparse) and "vt_schedule realtime=0 verified=1" not in read(log):
         raise RuntimeError("requested VT hint not confirmed")
     if args.interval and f"interval_percent={args.interval} " not in read(log):
@@ -286,6 +321,9 @@ def main():
                    help="Mobile per-stream receive credit within the stock connection budget")
     p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
+    p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
+    p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
+    p.add_argument("--receipts", action="store_true", help="Hold capture admission until negotiated synchronous decoder receipt")
     p.add_argument("--sparse", action="store_true",
                    help="60 s sync ceiling, VT scheduling hint off in both arms if --order is supplied")
     p.add_argument("--interval", choices=["90", "100"], help="Capture gate as a percentage of one refresh")
@@ -296,6 +334,10 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.document_clock and (args.work != "scroll" or not args.tags):
+        p.error("document timing requires --work scroll --tags")
+    if args.probe_reference_loss and not (args.receipts and args.sparse and not args.order):
+        p.error("recovery probe requires standalone --sparse --receipts")
     if args.sparse and (args.defaults or args.offline or args.filler or args.gop != 1):
         p.error("use --sparse alone or with --order")
     if args.defaults and (args.gop != 1 or args.interval):
@@ -324,6 +366,8 @@ def main():
     console = output / "mobile.log"
     launch = ["process", "launch"]
     flags = receiver_launch(args.credit_kib, args.fresh_drawables)
+    if args.probe_reference_loss:
+        flags.append("--probe-reference-loss")
     with console.open("x") as log:
         receiver = device_cmd(args, launch, flags, log=log)
         try:

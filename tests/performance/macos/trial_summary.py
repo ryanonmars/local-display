@@ -72,7 +72,7 @@ class MotionPool:
         self.seconds = 0
         self.inputs = self.blocks = self.shown = self.size = self.unconfirmed = 0
 
-    def add(self, rows, pulled, written, seconds):
+    def add(self, rows, pulled, written, seconds, receipts=None):
         self.blocks += 1
         self.seconds += seconds
         self.inputs += len(rows)
@@ -103,7 +103,20 @@ class MotionPool:
                 before_send = elapsed(r.capture // 1000, end - cost)
                 # These two intervals cannot overlap. Do not add the QUIC
                 # write time, which can overlap actual network delivery.
-                values["capture_to_drawable_floor"].append(before_send + until_drawable)
+                lower = before_send + until_drawable
+                values["capture_to_drawable_floor"].append(lower)
+                if receipts:
+                    # By the time the host received the result, decode had
+                    # finished. Add the receiver's local post-decode duration
+                    # for a conservative software bound, including the reverse
+                    # path. Neither bound includes input, scan-out or optics.
+                    done = receipts.get(r.capture)
+                    if done is None or "decoded_us" not in t:
+                        raise ValueError("missing or ambiguous decode receipt")
+                    upper = (done - r.capture) / 1e6 + elapsed(t["decoded_us"], t["presented_us"])
+                    if upper + 0.005 < lower:
+                        raise ValueError("inconsistent causal bounds")
+                    values["capture_to_drawable_ceiling"].append(upper)
         for first, last, gap in span_gaps(rows):
             values["drawable"].append(gap)
             if any(f.keyframe for f in rows[first:last+1]):
@@ -238,6 +251,57 @@ def resources(run):
                     distribution=distribution(v)) for k, v in samples.items() if v}
 
 
+def document_times(source, tags, rows, start, end, written, receipts):
+    """Guarded AppKit update to capture. A tag identifies the transaction,
+    not what a viewer can read, and a superseded update is never a new draw.
+    """
+    trace = dict(l.split("=", 1) for l in source.splitlines()
+                 if l.startswith(("updates_ns=", "document_clock=")))
+    if trace.get("document_clock") not in ("timer", "display") or not trace.get("updates_ns"):
+        raise ValueError("document timing trace incomplete")
+    updates = list(map(int, trace["updates_ns"].split(",")))
+    if len(updates) > 65535 or any(a >= b for a,b in zip(updates, updates[1:])):
+        raise ValueError("invalid document clock")
+    samples = defaultdict(list)
+    seen, shown = set(), set()
+    prev = 0
+    selected = {}
+    for fid, (tag, _, _) in tags.items():
+        if start <= fid < end:
+            if not prev <= tag <= len(updates) or not tag or updates[tag - 1] > fid:
+                raise ValueError("invalid scroll marker")
+            prev = tag
+            selected[fid] = tag
+            if tag not in seen:
+                samples["update_to_capture"].append((fid - updates[tag - 1]) / 1e6)
+                seen.add(tag)
+    previous = None
+    for frame in rows:
+        t, fid = frame.times, frame.capture
+        if fid not in selected:
+            raise ValueError("missing scroll marker")
+        tag = selected[fid]
+        if tag in shown or "presented_us" not in t:
+            continue
+        shown.add(tag)
+        if previous is not None:
+            samples["gap"].append(elapsed(previous, t["presented_us"]))
+        previous = t["presented_us"]
+        write, cost = written[fid]
+        samples["update_floor"].append((write - cost - updates[tag - 1]/1000) / 1000
+                                       + elapsed(t["decode_start_us"], previous))
+        if receipts:
+            samples["update_ceiling"].append((receipts[fid] - updates[tag - 1]) / 1e6
+                                             + elapsed(t["decoded_us"], previous))
+    changes = [t for t in updates if start <= t < end]
+    samples["app_interval"] = [(b-a) / 1e6 for a, b in zip(changes, changes[1:])]
+    if not shown or not changes:
+        raise ValueError("no document updates")
+    return dict(clock=trace["document_clock"], mutations=len(changes), captured=len(seen),
+                shown=len(shown), unique_fps=round(len(shown)*1e9/(end-start), 2),
+                **{k: distribution(v) for k,v in samples.items()})
+
+
 def summarize(run, trim=2, pools=None):
     blocks = windows(run.with_suffix(".log").read_text(), trim)
     frames = read_phone(run / "phone.csv")
@@ -248,7 +312,14 @@ def summarize(run, trim=2, pools=None):
         log.seek(0)
         interventions = probes(log, frames)
         log.seek(0)
-        tags = parse_tags(log) if any(name == "tags" for name, *_ in blocks) else {}
+        receipts = {}
+        for line in log:
+            if "host decoder receipt " in line:
+                row = fields(line)
+                fid = int(row["frame_id"])
+                receipts[fid] = None if fid in receipts else int(row["receipt_ns"])
+        log.seek(0)
+        tags = parse_tags(log) if any(name in ("tags", "scroll") for name, *_ in blocks) else {}
     groups = [(i, item, None) for i, item in enumerate(blocks)]
     if (run / "start").exists():
         phases, _, _ = read_host(run / "host.log")
@@ -278,11 +349,16 @@ def summarize(run, trim=2, pools=None):
         report = block_report(rows, pulled, written, interventions)
         pool = pools[(name, policy)] if pools is not None else None
         if pool is not None:
-            pool.add(rows, pulled, written, seconds)
+            pool.add(rows, pulled, written, seconds, receipts)
         if policy:
             report["policy"] = policy
         report.update(work=name, seconds=round(seconds, 3), drawable_fps=round(report["presented"]/seconds, 2),
                       mbps=round(sum(f.size for f in rows)*8 / seconds / 1e6, 2))
+        if name == "scroll":
+            source_log = run / f"{i}-scroll.log"
+            if source_log.exists() and source_log.read_text().startswith("document_clock="):
+                report["document"] = document_times(source_log.read_text(), tags, rows, start, end,
+                                                    written, receipts)
         if name == "tags" and tags:
             with (run / f"{i}-tags.log").open() as file:
                 events = parse_producer(line for line in file if not line.startswith("source_mode="))
