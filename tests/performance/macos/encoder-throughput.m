@@ -1,6 +1,7 @@
 // Build with xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror \
 //   -framework Foundation -framework CoreMedia -framework CoreVideo \
 //   -framework VideoToolbox encoder-throughput.m -o encoder-throughput
+// For the fresh-session native iPad comparison, see native-capacity.py.
 #import <Foundation/Foundation.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -22,6 +23,7 @@ typedef struct {
     uint64_t output;
     size_t bytes;
     bool keyframe;
+    bool full;
     uint32_t in_flight;
 } FrameSample;
 
@@ -30,7 +32,17 @@ typedef struct {
     pthread_cond_t changed;
     uint32_t in_flight;
     bool callback_failed;
+    CMVideoCodecType codec;
+    int width, height;
+    bool format_verified;
 } OutputState;
+
+typedef struct {
+    int source_hz;
+    int expected_hz;
+    bool host_pts;
+    bool paced;
+} ClockPolicy;
 
 static uint64_t now_ns(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -49,6 +61,24 @@ static void encoded(void *context, void *source, OSStatus status,
         CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSDictionary *attachment = [(__bridge NSArray *)attachments firstObject];
         frame->keyframe = ![attachment[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
+        // Validate the actual output once. Padded coded widths alone do not
+        // establish the visible width of a 2732-pixel desktop.
+        if (!state->format_verified) {
+            CMFormatDescriptionRef format = CMSampleBufferGetFormatDescription(sample);
+            if (format && CMFormatDescriptionGetMediaSubType(format) == state->codec) {
+                CGSize size = CMVideoFormatDescriptionGetPresentationDimensions(format, false, true);
+                size_t sets = 0;
+                OSStatus result = state->codec == kCMVideoCodecType_HEVC
+                    ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(format, 0, NULL, NULL, &sets, NULL)
+                    : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, NULL, NULL, &sets, NULL);
+                state->format_verified = !result && sets && size.width == state->width && size.height == state->height;
+                if (!state->format_verified) {
+                    fprintf(stderr, "Unexpected encoder output %.0fx%.0f (%zu parameter sets).\n",
+                            size.width, size.height, sets);
+                }
+            }
+            state->callback_failed |= !state->format_verified;
+        }
     }
     state->callback_failed |= status != noErr;
     state->in_flight--;
@@ -114,12 +144,12 @@ static CVPixelBufferRef make_source(int width, int height, int step, bool textur
 }
 
 static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, FrameSample *samples,
-                   size_t count, uint32_t depth, bool paced, OutputState *state) {
+                   size_t count, uint32_t depth, ClockPolicy clock, OutputState *state) {
     uint64_t epoch = now_ns();
     for (size_t index = 0; index < count; index++) {
         FrameSample *frame = &samples[index];
-        if (paced) {
-            frame->deadline = epoch + index * NSEC_PER_SEC / FPS;
+        if (clock.paced) {
+            frame->deadline = epoch + index * NSEC_PER_SEC / clock.source_hz;
             uint64_t now;
             while ((now = now_ns()) < frame->deadline) {
                 uint64_t left = frame->deadline - now;
@@ -130,8 +160,9 @@ static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, F
         pthread_mutex_lock(&state->lock);
         // Missed raw source slots can be skipped before encoding. Never submit
         // stale fixture frames in a burst to manufacture an on-time average.
-        if (paced && !state->callback_failed &&
-            (state->in_flight >= depth || now_ns() - frame->deadline >= NSEC_PER_SEC / FPS)) {
+        if (clock.paced && !state->callback_failed &&
+            (state->in_flight >= depth || now_ns() - frame->deadline >= NSEC_PER_SEC / clock.source_hz)) {
+            frame->full = state->in_flight >= depth;
             pthread_mutex_unlock(&state->lock);
             continue;
         }
@@ -149,8 +180,12 @@ static bool submit(VTCompressionSessionRef session, CVPixelBufferRef *sources, F
         frame->in_flight = ++state->in_flight;
         frame->start = now_ns();
         pthread_mutex_unlock(&state->lock);
+        // Host PTS follows real admission jitter, matching the time scale
+        // of a live source without introducing capture or display work.
+        CMTime pts = clock.host_pts ? CMTimeMake((int64_t)frame->start, NSEC_PER_SEC)
+                                    : CMTimeMake((int64_t)index, clock.source_hz);
         OSStatus status = VTCompressionSessionEncodeFrame(session, sources[index % SourceCount],
-            CMTimeMake((int64_t)index, FPS), CMTimeMake(1, FPS), NULL, frame, NULL);
+            pts, CMTimeMake(1, clock.source_hz), NULL, frame, NULL);
         frame->call_ns = now_ns() - frame->start;
         if (status != noErr) {
             fprintf(stderr, "VideoToolbox submission failed at frame %zu (status %d).\n", index, (int)status);
@@ -195,7 +230,8 @@ static void print_percentiles(const char *field, uint64_t *values, size_t count)
            values[count - 1] / 1e6);
 }
 
-static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end) {
+static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end, bool hardware_confirmed,
+                   int source_hz) {
     uint64_t *timings = calloc(count * 4, sizeof(*timings));
     if (timings == NULL) {
         return false;
@@ -203,14 +239,14 @@ static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end
     uint64_t *call = timings, *latency = timings + count, *completed = timings + count * 2;
     uint64_t *age = timings + count * 3;
     bool paced = samples[0].deadline != 0;
-    size_t submitted = 0, output = 0;
+    size_t submitted = 0, output = 0, full = 0, sync = 0, largest = 0;
     uint64_t last_output = warmup_end;
     size_t bytes = 0;
     uint32_t peak = 0;
     uint64_t occupancy = 0;
     for (size_t i = 0; i < count; i++) {
         const FrameSample *frame = &samples[i];
-        if (frame->start == 0) { continue; }
+        if (frame->start == 0) { full += frame->full; continue; }
         call[submitted++] = frame->call_ns;
         occupancy += frame->in_flight;
         peak = MAX(peak, frame->in_flight);
@@ -219,19 +255,25 @@ static bool report(const FrameSample *samples, size_t count, uint64_t warmup_end
             continue;
         }
         bytes += frame->bytes;
+        sync += frame->keyframe;
+        largest = MAX(largest, frame->bytes);
         completed[output] = frame->output;
         if (paced) { age[output] = frame->output - frame->deadline; }
         latency[output++] = frame->output - frame->start;
     }
     double elapsed = paced
-        ? (MAX(last_output, samples[count - 1].deadline + NSEC_PER_SEC / FPS) - samples[0].deadline) / 1e9
+        ? (MAX(last_output, samples[count - 1].deadline + NSEC_PER_SEC / source_hz) - samples[0].deadline) / 1e9
         : (last_output - warmup_end) / 1e9;
     bool success = output != 0 && elapsed > 0;
     if (success) {
-        printf("hardware=true source=synthetic_nv12 mode=%s measured=%zu source_skipped=%zu completed=%zu encoder_dropped=%zu"
+        printf("hardware=%s source=synthetic_nv12 mode=%s measured=%zu source_skipped=%zu completed=%zu encoder_dropped=%zu"
                " output_fps=%.2f bitrate_at_60fps_mbps=%.2f in_flight_at_submit_mean=%.2f in_flight_peak=%u",
+               hardware_confirmed ? "true" : "required_readback_unavailable",
                paced ? "paced" : "unpaced", count, count - submitted, output, submitted - output, output / elapsed, (double)bytes * 8 * FPS / (count * 1e6),
                (double)occupancy / (double)submitted, peak);
+        printf(" skipped_full=%zu skipped_late_only=%zu sync_samples=%zu peak_bytes=%zu",
+               full, count - submitted - full, sync, largest);
+        printf(" bitrate_per_source_second_mbps=%.2f", (double)bytes * 8 * source_hz / (count * 1e6));
         print_percentiles("submit_call", call, submitted);
         if (paced) { print_percentiles("source_deadline_to_callback", age, output); }
         print_percentiles("submit_to_callback", latency, output);
@@ -264,10 +306,11 @@ static bool save_trace(const char *path, const FrameSample *samples, size_t coun
     return fclose(file) == 0 && ok;
 }
 
-static bool run(int width, int height, uint32_t depth, size_t count, bool paced,
-                int gop, bool limit_rate, const char *trace, bool textured) {
-    int bitrate = MIN(48000000, MAX(2000000, width * height * FPS / 10));
-    OutputState state = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER};
+static bool run(int width, int height, uint32_t depth, size_t count, ClockPolicy clock,
+                int gop, const char *rate, BenchmarkRateControl policy, const char *trace, bool textured,
+                CMVideoCodecType codec, int bitrate) {
+    OutputState state = {.lock = PTHREAD_MUTEX_INITIALIZER, .changed = PTHREAD_COND_INITIALIZER,
+                         .codec = codec, .width = width, .height = height};
     CVPixelBufferRef sources[SourceCount] = {0};
     VTCompressionSessionRef session = NULL;
     FrameSample *samples = calloc(count + WarmupFrames, sizeof(*samples));
@@ -282,16 +325,21 @@ static bool run(int width, int height, uint32_t depth, size_t count, bool paced,
             goto cleanup;
         }
     }
-    OSStatus status = make_encoder(width, height, bitrate, gop, limit_rate ? 0.1 : 0, 1.5, BenchmarkAverage, encoded, &state, &session);
+    bool hardware_confirmed = false;
+    OSStatus status = make_test_encoder(codec, width, height, bitrate, gop, clock.expected_hz,
+        !strcmp(rate, "cap100ms") ? 0.1 : 0, 1.5, policy, encoded, &state, &session, &hardware_confirmed);
     if (status != noErr) {
         fprintf(stderr, "VideoToolbox setup failed (status %d).\n", (int)status);
         goto cleanup;
     }
-    if (submit(session, sources, samples, count + WarmupFrames, depth, paced, &state)) {
-        printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u gop_frames=%d rate=%s texture=%s ",
-               width, height, FPS, bitrate, depth, gop, limit_rate ? "cap100ms" : "average",
-               textured ? "detailed" : "original");
-        success = report(samples + WarmupFrames, count, samples[WarmupFrames - 1].output);
+    if (submit(session, sources, samples, count + WarmupFrames, depth, clock, &state) && state.format_verified) {
+        printf("width=%d height=%d target_fps=%d target_bitrate=%d max_in_flight=%u gop_frames=%d rate=%s texture=%s codec=%s ",
+               width, height, FPS, bitrate, depth, gop, rate,
+               textured ? "detailed" : "original", codec == kCMVideoCodecType_HEVC ? "hevc" : "h264");
+        printf("source_hz=%d expected_hz=%d pts=%s ", clock.source_hz, clock.expected_hz,
+               clock.host_pts ? "host" : "fixed");
+        success = report(samples + WarmupFrames, count, samples[WarmupFrames - 1].output,
+                         hardware_confirmed, clock.source_hz);
         if (success && trace != NULL) {
             success = save_trace(trace, samples, count + WarmupFrames);
         }
@@ -319,24 +367,75 @@ static long option(const char *input, long min, long max) {
     return errno == 0 && input != end && *end == '\0' && value >= min && value <= max ? value : 0;
 }
 
+static int usage(void) {
+    fprintf(stderr, "Usage: encoder-throughput [--codec h264|hevc] [--bitrate BPS] [--width EVEN_PIXELS] "
+            "[--source-hz 30|60] [--expected-hz 30|60|omit] [--pts fixed|host] "
+            "720|1080|1200|1440|1536|2048 DEPTH [MEASURED_FRAMES [paced|unpaced|paced-texture|unpaced-texture "
+            "[GOP_FRAMES [average|cap100ms|lowlat|speed|max60|offline|delay2|power-off [TRACE.csv]]]]]\n");
+    return 2;
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        int height = argc > 1 ? (int)option(argv[1], 720, 1440) : 0;
+        int width = 0, bitrate = 0;
+        ClockPolicy clock = {.source_hz = FPS, .expected_hz = FPS};
+        CMVideoCodecType codec = kCMVideoCodecType_H264;
+        while (argc > 2 && !strncmp(argv[1], "--", 2)) {
+            if (!strcmp(argv[1], "--codec")) {
+                if (!strcmp(argv[2], "hevc")) codec = kCMVideoCodecType_HEVC;
+                else if (!strcmp(argv[2], "h264")) codec = kCMVideoCodecType_H264;
+                else return usage();
+            } else if (!strcmp(argv[1], "--bitrate")) {
+                bitrate = (int)option(argv[2], 1000000, 100000000);
+                if (!bitrate) return usage();
+            } else if (!strcmp(argv[1], "--width")) {
+                width = (int)option(argv[2], 1280, 3840);
+                if (!width || width % 2) return usage();
+            } else if (!strcmp(argv[1], "--source-hz")) {
+                clock.source_hz = (int)option(argv[2], 30, 60);
+                if (clock.source_hz != 30 && clock.source_hz != 60) return usage();
+            } else if (!strcmp(argv[1], "--expected-hz")) {
+                clock.expected_hz = (int)option(argv[2], 30, 60);
+                if (clock.expected_hz != 30 && clock.expected_hz != 60 && strcmp(argv[2], "omit")) return usage();
+            } else if (!strcmp(argv[1], "--pts")) {
+                clock.host_pts = !strcmp(argv[2], "host");
+                if (!clock.host_pts && strcmp(argv[2], "fixed")) return usage();
+            } else return usage();
+            argc -= 2;
+            argv += 2;
+        }
+        int height = argc > 1 ? (int)option(argv[1], 720, 2048) : 0;
+        if (!width) {
+            if (height == 2048) width = 2732;
+            else if (height == 1200 || height == 1536) width = height * 4 / 3;
+            else width = height * 16 / 9;
+        }
+        if (!bitrate) bitrate = MIN(48000000, MAX(2000000, width * height * FPS / 10));
         uint32_t depth = argc > 2 ? (uint32_t)option(argv[2], 1, 8) : 0;
         size_t count = argc > 3 ? (size_t)option(argv[3], 120, 3600) : 240;
         int gop = argc > 5 ? (int)option(argv[5], 1, 600) : FPS;
         const char *rate = argc > 6 ? argv[6] : "average";
-        bool limit_rate = strcmp(rate, "cap100ms") == 0;
-        bool textured = argc > 4 && strcmp(argv[4], "paced-texture") == 0;
-        if (argc < 3 || argc > 8 || (argc > 4 && !textured && strcmp(argv[4], "paced") != 0) ||
-            gop == 0 || (!limit_rate && strcmp(rate, "average") != 0) ||
-            (height != 720 && height != 1080 && height != 1440) ||
+        BenchmarkRateControl policy = BenchmarkAverage;
+        if (!strcmp(rate, "lowlat")) policy = BenchmarkLowLatency;
+        else if (!strcmp(rate, "speed")) policy = BenchmarkSpeed;
+        else if (!strcmp(rate, "max60")) policy = BenchmarkMax60;
+        else if (!strcmp(rate, "offline")) policy = BenchmarkOffline;
+        else if (!strcmp(rate, "delay2")) policy = BenchmarkDelay2;
+        else if (!strcmp(rate, "power-off")) policy = BenchmarkPowerOff;
+        else if (strcmp(rate, "average") && strcmp(rate, "cap100ms")) return usage();
+        const char *mode = argc > 4 ? argv[4] : "unpaced";
+        clock.paced = !strcmp(mode, "paced") || !strcmp(mode, "paced-texture");
+        bool textured = !strcmp(mode, "paced-texture") || !strcmp(mode, "unpaced-texture");
+        if (argc < 3 || argc > 8 || (!clock.paced && !textured && strcmp(mode, "unpaced")) ||
+            (clock.host_pts && !clock.paced) ||
+            gop == 0 ||
+            (height != 720 && height != 1080 && height != 1200 &&
+             height != 1440 && height != 1536 && height != 2048) ||
             depth == 0 || count == 0) {
-            fprintf(stderr, "Usage: encoder-throughput 720|1080|1440 DEPTH [MEASURED_FRAMES [paced|paced-texture [GOP_FRAMES [average|cap100ms [TRACE.csv]]]]]\n");
-            return 2;
+            return usage();
         }
         const char *trace = argc > 7 ? argv[7] : NULL;
-        bool success = run(height * 16 / 9, height, depth, count, argc > 4, gop, limit_rate, trace, textured);
+        bool success = run(width, height, depth, count, clock, gop, rate, policy, trace, textured, codec, bitrate);
         return success ? 0 : 1;
     }
 }
