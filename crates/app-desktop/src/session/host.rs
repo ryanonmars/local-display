@@ -202,7 +202,7 @@ async fn serve_session(
                 return Ok(false);
             }
         };
-        tracing::info!(display_id, ?kind, ?mode, separate_cursor, "capturing desktop display");
+        tracing::info!(display_id, ?kind, ?mode, separate_cursor, decoder_feedback = feedback, "capturing desktop display");
         let started = if separate_cursor {
             Control::StartedWithCursor { mode }
         } else {
@@ -307,7 +307,7 @@ async fn serve_session(
                 }
                 sent.set(
                     sent.get()
-                        .record(frame.bytes.len(), elapsed, capture_age_ns),
+                        .record(frame.bytes.len(), frame.keyframe, elapsed, capture_age_ns),
                 );
                 tracing::trace!(
                     frame_id = frame.captured_ns,
@@ -355,6 +355,9 @@ async fn serve_session(
                 tracing::info!(
                     transmitted_fps = f64::from(host.transmitted_millifps) / 1e3,
                     quic_write_us = host.send_write_us,
+                    sync_writes = sent.sync_writes,
+                    max_sync_bytes = (sent.sync_writes > 0).then_some(sent.max_sync_bytes),
+                    max_sync_write_us = (sent.sync_writes > 0).then_some(sent.max_sync_write_ns / 1000),
                     capture_to_write_start_us =
                         average_us(sent.capture_age_at_start_ns, sent.capture_age_samples),
                     capture_to_write_finish_us =
@@ -427,6 +430,9 @@ async fn serve_session(
 
 #[derive(Clone, Copy, Default)]
 struct CompletedWrites {
+    sync_writes: u64,
+    max_sync_bytes: usize,
+    max_sync_write_ns: u64,
     frames: u64,
     bytes: u64,
     write_ns: u64,
@@ -438,11 +444,22 @@ struct CompletedWrites {
 }
 
 impl CompletedWrites {
-    fn record(mut self, bytes: usize, elapsed: Duration, capture_age_ns: Option<u64>) -> Self {
+    fn record(
+        mut self,
+        bytes: usize,
+        sync: bool,
+        elapsed: Duration,
+        capture_age_ns: Option<u64>,
+    ) -> Self {
         self.frames += 1;
         self.bytes += bytes as u64;
         let elapsed_ns = elapsed.as_nanos() as u64;
         self.write_ns += elapsed_ns;
+        if sync {
+            self.sync_writes += 1;
+            self.max_sync_bytes = self.max_sync_bytes.max(bytes);
+            self.max_sync_write_ns = self.max_sync_write_ns.max(elapsed_ns);
+        }
         if let Some(age) = capture_age_ns {
             let finish_age = age + elapsed_ns;
             self.capture_age_samples += 1;
@@ -604,6 +621,8 @@ impl CaptureWorker {
                     tracing::info!(
                         interval_percent = if shorter_capture_interval { 90 } else { 100 },
                         send_queue_capacity = queue_capacity,
+                        requested_bps = config.bitrate,
+                        initial_encoder = ?capture.initial_settings(),
                         "macOS sender settings"
                     );
                     send_frames(
@@ -901,10 +920,13 @@ mod tests {
     #[test]
     fn write_age_uses_only_available_capture_times_and_includes_write_wait() {
         let writes = CompletedWrites::default()
-            .record(8, Duration::from_millis(2), Some(20_000_000))
-            .record(16, Duration::from_millis(90), None)
-            .record(32, Duration::from_millis(25), Some(30_000_000));
+            .record(8, true, Duration::from_millis(2), Some(20_000_000))
+            .record(16, false, Duration::from_millis(90), None)
+            .record(32, true, Duration::from_millis(25), Some(30_000_000));
         assert_eq!((writes.frames, writes.bytes), (3, 56));
+        assert_eq!(writes.sync_writes, 2);
+        assert_eq!(writes.max_sync_bytes, 32);
+        assert_eq!(writes.max_sync_write_ns, 25_000_000);
         assert_eq!(writes.capture_age_samples, 2);
         assert_eq!(writes.capture_age_at_start_ns, 50_000_000);
         assert_eq!(writes.capture_age_at_finish_ns, 77_000_000);

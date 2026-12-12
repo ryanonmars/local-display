@@ -32,6 +32,35 @@ typedef struct {
     bool demand_refresh;
 } LDCaptureConfig;
 
+// Once per successful startup, snapshot prepared session properties before
+// capture begins. -1 means the driver supplied no usable readback. These
+// settings do not establish the cadence or size of emitted sync pictures.
+typedef struct {
+    int64_t real_time;
+    int64_t reordering;
+    int64_t average_bps;
+    int64_t sync_frames;
+    int64_t sync_seconds;
+} LDEncoderSettings;
+
+static int64_t read_setting(VTCompressionSessionRef encoder, CFStringRef key, bool boolean) {
+    CFTypeRef value = NULL;
+    OSStatus status = VTSessionCopyProperty(encoder, key, NULL, &value);
+    int64_t result = -1;
+    if (status == noErr && value) {
+        if (boolean && CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            result = CFBooleanGetValue((CFBooleanRef)value) ? 1 : 0;
+        } else if (!boolean && CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int64_t number;
+            if (CFNumberGetValue((CFNumberRef)value, kCFNumberSInt64Type, &number) && number >= 0) {
+                result = number;
+            }
+        }
+    }
+    if (value) CFRelease(value);
+    return result;
+}
+
 // A writable RealTime hint alone cannot establish low latency. On the measured
 // AVE path, disabling the hint avoids a slowdown after ~3 * ExpectedFrameRate
 // inputs. Other encoders may buffer. Extend these H.264 profiles only after
@@ -284,6 +313,7 @@ API_AVAILABLE(macos(12.3))
     bool _readTags;
 #endif
     LDCaptureMetrics _metrics;
+    LDEncoderSettings _initialSettings;
     uint64_t _previousCompletePtsNs;
     LDPendingFrame _pending[MaxEncoderFrames];
     uintptr_t _nextToken;
@@ -318,6 +348,7 @@ API_AVAILABLE(macos(12.3))
 - (void)drainLatest;
 - (void)scheduleDrainLocked;
 - (LDCaptureMetrics)metrics;
+- (LDEncoderSettings)initialSettings;
 - (void)encoded:(uintptr_t)token status:(OSStatus)status flags:(VTEncodeInfoFlags)flags sample:(CMSampleBufferRef)sample;
 @end
 
@@ -526,6 +557,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     if (![self configureEncoder:config]) {
         return 6;
     }
+    _initialSettings = (LDEncoderSettings){
+        .real_time = read_setting(_encoder, kVTCompressionPropertyKey_RealTime, true),
+        .reordering = read_setting(_encoder, kVTCompressionPropertyKey_AllowFrameReordering, true),
+        .average_bps = read_setting(_encoder, kVTCompressionPropertyKey_AverageBitRate, false),
+        .sync_frames = read_setting(_encoder, kVTCompressionPropertyKey_MaxKeyFrameInterval, false),
+        .sync_seconds = read_setting(_encoder, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, false),
+    };
     SCContentFilter *filter = nil;
     if (config.exclude_own_application) {
         NSMutableArray<SCRunningApplication *> *excluded = [NSMutableArray arrayWithCapacity:1];
@@ -675,6 +713,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         });
     }
 }
+
+- (LDEncoderSettings)initialSettings { return _initialSettings; }
 
 - (LDCaptureMetrics)metrics {
     [_lock lock];
@@ -988,7 +1028,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
 
 @end
 
-int ld_capture_start(const LDCaptureConfig *config, void **output) {
+int ld_capture_start(const LDCaptureConfig *config, void **output, LDEncoderSettings *settings) {
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
             if (!CGPreflightScreenCaptureAccess()) {
@@ -1006,6 +1046,7 @@ int ld_capture_start(const LDCaptureConfig *config, void **output) {
                 [capture stop];
                 return status;
             }
+            *settings = [capture initialSettings];
             *output = (__bridge_retained void *)capture;
             return 0;
         }
