@@ -78,15 +78,20 @@ static CVPixelBufferRef read_source(FILE *file, int width, int height) {
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 9) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|lowlat|vbv INPUT.nv12 OUTPUT.h264\n");
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|lowlat|vbv|speed|double-clock INPUT.nv12 OUTPUT.h264\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
     double window = atof(argv[4]) / 1000, peak = atof(argv[5]);
     BenchmarkRateControl policy = BenchmarkAverage;
+    // Change only the encoder-local clock and matching rate budget. The
+    // quality harness still measures one picture per 1/60 s of real content.
+    bool fastClock = !strcmp(argv[6], "double-clock");
+    int timeScale = fastClock ? FPS * 2 : FPS;
     if (!strcmp(argv[6], "lowlat")) policy = BenchmarkLowLatency;
     else if (!strcmp(argv[6], "vbv")) policy = BenchmarkVBV;
-    else if (strcmp(argv[6], "stock")) return 2;
+    else if (!strcmp(argv[6], "speed")) policy = BenchmarkSpeed;
+    else if (!fastClock && strcmp(argv[6], "stock")) return 2;
     if ((h != 1080 && h != 1440) || count < 60 || count > 900 || bps < 1000000 ||
         bps > 100000000 || !isfinite(window) || window < 0 || window > 2 ||
         !isfinite(peak) || peak < 1 || peak > 5) return 2;
@@ -110,7 +115,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if (!buffer) { ok = false; break; }
         NSDictionary *options = policy == BenchmarkLowLatency && i % FPS == 0 ?
             @{(__bridge NSString *)kVTEncodeFrameOptionKey_ForceKeyFrame: @YES} : nil;
-        status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(i, FPS), CMTimeMake(1, FPS),
+        status = VTCompressionSessionEncodeFrame(session, buffer, CMTimeMake(i, timeScale), CMTimeMake(1, timeScale),
             (__bridge CFDictionaryRef)options, frames + i, NULL);
         CVPixelBufferRelease(buffer);
         ok = status == noErr;
@@ -126,7 +131,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     for (int i = 0; frames && i < count; i++) { @autoreleasepool {
         CMSampleBufferRef sample = frames[i].sample;
         if (!sample) { ok = false; continue; }
-        if (CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(i, FPS)) != 0) ok = false;
+        if (CMTimeCompare(CMSampleBufferGetPresentationTimeStamp(sample), CMTimeMake(i, timeScale)) != 0) ok = false;
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         bool sync = ![attachments.firstObject[(__bridge NSString *)kCMSampleAttachmentKey_NotSync] boolValue];
         if (ok) ok = save_h264(output, sample, sync);
