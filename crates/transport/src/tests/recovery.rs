@@ -5,6 +5,7 @@
 //! cargo test --locked -p display-transport wireless_cursor_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport bounded_cursor_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport asymmetric_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport receipt_age_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -12,17 +13,20 @@
 //! Timing is from scheduled capture to read completion on a single clock.
 //! Stock uses the normal 1 MiB sender budget. Tight limits it to 128 KiB.
 //! Relief temporarily restores 1 MiB for a large sync write. This global
-//! budget also affects control streams, which this experiment doesn't time.
+//! budget also affects control streams, timed only by receipt_age_recovery.
 //! AckGate keeps stock QUIC settings and delays releasing a writer slot
 //! during sustained ACK silence, allowing late raw captures to supersede.
 //! Receipts and ReadGate return one sequence number per complete frame on
 //! a test-only reverse QUIC stream. Gated arms budget unread frames.
 
+mod feedback;
+
 use super::*;
+use feedback::ReadBudget;
 use std::{cell::Cell, collections::VecDeque};
 use tokio::{
     net::UdpSocket,
-    sync::{Semaphore, mpsc},
+    sync::{Notify, mpsc},
     time::{Instant, sleep_until},
 };
 
@@ -42,6 +46,7 @@ enum Window {
     Cursor512,
     Cursor1024,
     Cursor1024Bounded,
+    Cursor1024Age,
 }
 
 const READ_BUDGET: usize = 4;
@@ -52,11 +57,17 @@ impl Window {
     }
 
     fn gated(self) -> bool {
-        matches!(self, Self::ReadGate | Self::Cursor1024Bounded)
+        matches!(
+            self,
+            Self::ReadGate | Self::Cursor1024Bounded | Self::Cursor1024Age
+        )
     }
 
     fn full_credit(self) -> bool {
-        matches!(self, Self::Cursor1024 | Self::Cursor1024Bounded)
+        matches!(
+            self,
+            Self::Cursor1024 | Self::Cursor1024Bounded | Self::Cursor1024Age
+        )
     }
 
     fn motion(self) -> bool {
@@ -73,6 +84,7 @@ enum Fault {
     ForwardBlackout(u32),
     ReverseBlackout(u32),
     BurstBlackout(u32),
+    StaticBlackout(u32),
     ReaderPause(u32),
 }
 
@@ -83,6 +95,7 @@ impl Fault {
             | Self::ForwardBlackout(ms)
             | Self::ReverseBlackout(ms)
             | Self::BurstBlackout(ms)
+            | Self::StaticBlackout(ms)
             | Self::ReaderPause(ms) => MS * ms,
             _ => Duration::ZERO,
         }
@@ -90,11 +103,20 @@ impl Fault {
 
     fn blocks(self, forward: bool) -> bool {
         match self {
-            Self::Blackout(_) | Self::BurstBlackout(_) => true,
+            Self::Blackout(_) | Self::BurstBlackout(_) | Self::StaticBlackout(_) => true,
             Self::ForwardBlackout(_) => forward,
             Self::ReverseBlackout(_) => !forward,
             _ => false,
         }
+    }
+
+    fn last_capture(self) -> u64 {
+        let span = if matches!(self, Self::StaticBlackout(_)) {
+            self.duration() / 2
+        } else {
+            self.duration() + 1500 * MS
+        };
+        latest(WARMUP + span, u64::MAX)
     }
 
     // One sync burst and 59 smaller deltas in place of 60 ordinary
@@ -190,6 +212,7 @@ fn interruption_direction_does_not_affect_the_opposite_path() {
         (Fault::ReverseBlackout(300), [false, true]),
         (Fault::Blackout(300), [true, true]),
         (Fault::BurstBlackout(300), [true, true]),
+        (Fault::StaticBlackout(300), [true, true]),
     ] {
         assert_eq!(fault.duration(), 300 * MS);
         assert_eq!([fault.blocks(true), fault.blocks(false)], expected);
@@ -209,7 +232,7 @@ async fn admit(
     start: Instant,
     last: u64,
     tx: mpsc::Sender<u64>,
-    credit: Option<&Semaphore>,
+    credit: Option<&ReadBudget>,
 ) -> Vec<(u64, Instant)> {
     let mut admitted = Vec::new();
     let mut next = 0;
@@ -218,12 +241,15 @@ async fn admit(
         // Reserve *before* choosing the source image. The codec never
         // sees the obsolete captures, and no encoded picture is abandoned.
         if let Some(s) = credit {
-            s.acquire().await.unwrap().forget();
+            s.acquire().await;
         }
         let permit = tx.reserve().await.unwrap();
         let now = Instant::now();
         let raw = latest(now - start, last);
         assert!(raw >= next);
+        if let Some(s) = credit {
+            s.record(start + due(raw));
+        }
         admitted.push((raw, now));
         permit.send(raw);
         next = raw + 1;
@@ -366,25 +392,25 @@ async fn write(
 
 // This stream is local to the fixture and has one writer. Validate the
 // complete sequence before returning each credit, including the last one.
-async fn receipts(host: &PeerConnection, window: Window, credit: &Semaphore) -> usize {
+async fn receipts(host: &PeerConnection, window: Window, credit: &ReadBudget) -> Vec<Instant> {
     if !window.receipts() {
-        return 0;
+        return Vec::new();
     }
     let mut input = host.0.accept_uni().await.unwrap();
-    let mut count = 0;
+    let mut returned = Vec::new();
     let mut buf = [0; 8];
     loop {
         let Some(n) = input.read(&mut buf).await.unwrap() else {
-            return count;
+            return returned;
         };
         if n < buf.len() {
             input.read_exact(&mut buf[n..]).await.unwrap();
         }
-        assert_eq!(u64::from_be_bytes(buf), count as u64);
-        count += 1;
+        assert_eq!(u64::from_be_bytes(buf), returned.len() as u64);
+        let now = Instant::now();
+        returned.push(now);
         if window.gated() {
-            assert!(credit.available_permits() < READ_BUDGET);
-            credit.add_permits(1);
+            credit.release(now);
         }
     }
 }
@@ -467,7 +493,10 @@ fn report(
             assert!(admitted.iter().any(|a| a.0 == HZ), "missed the sync burst");
         }
         Fault::LoseOne => assert_eq!(dropped, 1),
-        Fault::Blackout(_) | Fault::ForwardBlackout(_) | Fault::ReverseBlackout(_) => {
+        Fault::Blackout(_)
+        | Fault::ForwardBlackout(_)
+        | Fault::ReverseBlackout(_)
+        | Fault::StaticBlackout(_) => {
             assert!(dropped > 0);
         }
     }
@@ -478,6 +507,20 @@ fn report(
     let end = onset + fault.duration();
     let before = read.partition_point(|v| v.1 < onset);
     let after = read.partition_point(|v| v.1 < end);
+    if matches!(fault, Fault::StaticBlackout(_)) {
+        assert_eq!(last, fault.last_capture());
+        let (capture, received) = *read.last().unwrap();
+        assert!(capture > WARMUP && capture < WARMUP + fault.duration());
+        assert!(received >= end);
+        println!(
+            "static {fault:?} {window:?} received={} raw_superseded={} peak_unread={backlog} final_age_ms={:.2} after_restore_ms={:.2}",
+            read.len(),
+            last + 1 - read.len() as u64,
+            ms(received - (start + capture)),
+            ms(received - end),
+        );
+        return;
+    }
     assert!(
         before >= 40 && after + 5 <= read.len(),
         "insufficient baseline or tail"
@@ -548,6 +591,8 @@ async fn with_motion(
     let mut first = Some(sender);
     let step = 8 * MS;
     let resume = start + WARMUP + fault.duration();
+    let hide_at = resume + 1100 * MS;
+    let hidden = Notify::new();
     let mut recovered = None;
     let listener = cursor::receive(receiver, |event| match event {
         Event::Shape(s) => {
@@ -559,12 +604,15 @@ async fn with_motion(
         }
         Event::Position(p) => {
             visible = p.visible;
+            let scheduled = start + step * (p.sequence - 1) as u32;
+            if !visible && scheduled >= hide_at {
+                hidden.notify_one();
+            }
             if visible {
                 assert_eq!(p.revision, revision);
                 assert!(p.sequence > newest);
                 newest = p.sequence;
                 let now = Instant::now();
-                let scheduled = start + step * (p.sequence - 1) as u32;
                 assert!(now >= scheduled);
                 age.push(now - scheduled);
                 arrivals.push(now);
@@ -588,7 +636,7 @@ async fn with_motion(
                 cursor::write_shape(&mut stream, &shape).await.unwrap();
                 changed = true;
             }
-            let show = start + delay < resume + 1100 * MS;
+            let show = start + delay < hide_at;
             if !show {
                 hides += 1;
             }
@@ -604,6 +652,11 @@ async fn with_motion(
             )
             .unwrap();
             next = tick + 1;
+        }
+        // The final static picture may finish long before position traffic.
+        // Observe an actual hide rather than relying on an earlier lease expiry.
+        if matches!(fault, Fault::StaticBlackout(_)) {
+            hidden.notified().await;
         }
     };
     tokio::select! {
@@ -658,7 +711,7 @@ fn peers(a: &Identity, b: &Identity, window: Window) -> (PairedEndpoint, PairedE
     (host, endpoint(b, a))
 }
 
-async fn trial(fault: Fault, window: Window) {
+async fn trial(fault: Fault, window: Window, probes: bool) {
     let (host, receiver) = peers(
         &Identity::generate().unwrap(),
         &Identity::generate().unwrap(),
@@ -681,18 +734,29 @@ async fn trial(fault: Fault, window: Window) {
         let start = Instant::now() + if window.motion() { 100 * MS } else { 20 * MS };
         onset.set(Some(start + WARMUP));
         let transfer = async {
-            let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
+            let last = fault.last_capture();
             let (tx, rx) = mpsc::channel(2);
-            let credit = Semaphore::new(READ_BUDGET);
+            let credit = ReadBudget::new(matches!(window, Window::Cursor1024Age));
             let gate = window.gated().then_some(&credit);
-            let (admitted, writer, samples, received) = tokio::join!(
+            let (admitted, writer, samples, received, _) = tokio::join!(
                 admit(start, last, tx, gate),
                 write(&h, fault, window, rx),
                 read(&r, fault, last, start, window),
                 receipts(&h, window, &credit),
+                async {
+                    if probes {
+                        feedback::control(&h, &r, start, fault, window).await;
+                    }
+                },
             );
-            assert_eq!(received, if window.receipts() { samples.len() } else { 0 });
-            assert_eq!(credit.available_permits(), READ_BUDGET);
+            assert_eq!(
+                received.len(),
+                if window.receipts() { samples.len() } else { 0 }
+            );
+            credit.verify_drained();
+            if probes && window.receipts() {
+                credit.report(fault, window, start, &samples, &received);
+            }
             report(
                 start,
                 fault,
@@ -779,10 +843,14 @@ async fn compare(policies: &[Window]) {
     .await;
 }
 
-async fn compare_faults(policies: &[Window], faults: impl IntoIterator<Item = Fault>) {
+fn report_header() {
     println!(
         "fault,window,proxy_drops,received,raw_superseded,peak_unread,base_age_ms,gap_ms,age_p95_ms,age_p99_ms,peak_excess_ms,stale_reads,fresh_ms,peak_write_ms,waits,held_ms,timeouts"
     );
+}
+
+async fn compare_faults(policies: &[Window], faults: impl IntoIterator<Item = Fault>) {
+    report_header();
     for fault in faults {
         if matches!(fault, Fault::BurstBlackout(_)) && !policies.iter().any(|w| w.motion()) {
             continue;
@@ -797,7 +865,7 @@ async fn compare_faults(policies: &[Window], faults: impl IntoIterator<Item = Fa
             if matches!(window, Window::Relief) && !matches!(fault, Fault::Burst) {
                 continue;
             }
-            timeout(Duration::from_secs(8), trial(fault, window))
+            timeout(Duration::from_secs(8), trial(fault, window, false))
                 .await
                 .unwrap();
         }
