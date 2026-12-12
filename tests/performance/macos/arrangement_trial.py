@@ -49,7 +49,10 @@ def cycle(args, name, prior):
                 if len(matches) > len(events):
                     event, x, y = matches[len(events)]
                     snapshot = sp.check_output(["target/debug/macos-probe", "inspect-display", display], text=True)
-                    if f"({x}, {y})" not in snapshot or "mirror=no" not in snapshot:
+                    width, height = MODES[args.height], args.height
+                    scale = 2 if height == 2048 else 1
+                    if (f"({x}, {y}), {width}x{height} at 60 Hz, mirror=no" not in snapshot
+                            or f"Desktop bounds {width//scale}x{height//scale} pt" not in snapshot):
                         raise RuntimeError("independent observer disagrees with the host")
                     events.append((event, x, y))
                 if producer.poll() is not None:
@@ -76,7 +79,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--app", type=Path, default=Path("target/dev/Local Display.app"))
     parser.add_argument("--tools", type=Path, required=True)
-    parser.add_argument("--height", type=int, choices=[720, 1080, 1440], default=1440)
+    parser.add_argument("--height", type=int, choices=[720, 1080, 1440, 2048], default=1440)
     args = parser.parse_args()
     os.umask(0o077)
     root = Path("target/dev/perf").resolve()
