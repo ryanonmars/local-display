@@ -88,6 +88,8 @@ report("workload window=\(window.windowNumber) target=\(target) screen=\(window.
 // Defer all additional I/O until the measurement is over.
 let traceUpdates = taggedDocument || ProcessInfo.processInfo.environment["LOCAL_DISPLAY_TRACE_UPDATES"] == "1"
 var updates: [Int64] = []
+var changedFrames: [Int64] = []
+var lastGeometry = window.frame
 if traceUpdates { updates.reserveCapacity(Int(phaseSeconds * Double(selected.count) * 60) + 1) }
 let finish: () -> Never = {
     player.pause()
@@ -95,6 +97,9 @@ let finish: () -> Never = {
     report("complete")
     if traceUpdates {
         print("updates_ns=" + updates.map(String.init).joined(separator: ","))
+        if !changedFrames.isEmpty {
+            print("geometry_ns=" + changedFrames.map(String.init).joined(separator: ","))
+        }
     }
     exit(0)
 }
@@ -144,7 +149,17 @@ let tick: () -> Void = {
     }
     if traceUpdates {
         let time = CMClockGetTime(CMClockGetHostTimeClock())
-        updates.append(CMTimeConvertScale(time, timescale: 1_000_000_000, method: .default).value)
+        let now = CMTimeConvertScale(time, timescale: 1_000_000_000, method: .default).value
+        updates.append(now)
+        if phase == "movement" || phase == "resize" {
+            // Count geometry changes returned by AppKit separately from
+            // timer ticks. No user-window names, coordinates or pixels.
+            let geometry = window.frame
+            if geometry != lastGeometry {
+                changedFrames.append(now)
+                lastGeometry = geometry
+            }
+        }
     }
 }
 

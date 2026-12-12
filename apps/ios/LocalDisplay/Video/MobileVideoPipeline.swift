@@ -92,6 +92,13 @@ final class MobileVideoPipeline: @unchecked Sendable {
                                                          keyframe: !sps.isEmpty, bytes: video.count,
                                                          decodeStart: CACurrentMediaTime()))
                     #if LOCAL_DISPLAY_RECOVERY_BENCH
+                    // Reproducible downstream stall on the media worker. The
+                    // injected interval is included in input 240's trace and
+                    // must be excluded from decoder service-time statistics.
+                    if frameTrace != nil, frameID == 240,
+                       CommandLine.arguments.contains("--probe-receiver-hold") {
+                        Thread.sleep(forTimeInterval: 0.300)
+                    }
                     // Dedicated signed test binary only. Withhold exactly one
                     // input, exercising the real return path for a missing
                     // synchronous output. No transport fault or bit corruption.

@@ -138,6 +138,10 @@ def exercise(args, output, display, pid, schedule_file):
                     env = dict(os.environ, LOCAL_DISPLAY_DOCUMENT_TAG="1",
                                LOCAL_DISPLAY_WORKLOAD_CLOCK=args.document_clock)
                     print(f"document_clock={args.document_clock}", file=source, flush=True)
+                elif args.geometry_clock:
+                    env = dict(os.environ, LOCAL_DISPLAY_TRACE_UPDATES="1",
+                               LOCAL_DISPLAY_WORKLOAD_CLOCK=args.geometry_clock)
+                    print(f"geometry_clock={args.geometry_clock}", file=source, flush=True)
                 child = sp.Popen(cmd, stdout=source, stderr=sp.STDOUT, env=env)
                 try:
                     while time.monotonic() < deadline:
@@ -276,6 +280,9 @@ def run(args, directory, cycle, height, label, console):
     device_cmd(args, ["copy", "from"], ["--domain-type", "appDataContainer",
                "--domain-identifier", MOBILE, "--source", "Library/Caches/frame-pacing.csv",
                "--destination", str(output / "phone.csv")], timeout=60)
+    if args.probe_receiver_hold:
+        from trial_summary import receiver_hold
+        print(receiver_hold(read_phone(output / "phone.csv")), flush=True)
     if args.probe_reference_loss:
         print(confirm_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
     if args.demand and "verified=1 automatic=1 demand=1" not in read(log):
@@ -325,7 +332,9 @@ def main():
                    help="Mobile per-stream receive credit within the stock connection budget")
     p.add_argument("--tags", action="store_true", help="Read back guarded IDs (changes capture cost)")
     p.add_argument("--gop", type=int, choices=[1, 2], default=1)
+    p.add_argument("--geometry-clock", choices=["timer", "display"], help="Record window timer and AppKit geometry changes")
     p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
+    p.add_argument("--probe-receiver-hold", action="store_true", help="Dedicated build only. Pause decoder worker once")
     p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
     p.add_argument("--demand", action="store_true", help="Probe negotiated reference repair on measured encoders")
     p.add_argument("--receipts", action="store_true", help="Hold capture admission until negotiated synchronous decoder receipt")
@@ -339,6 +348,11 @@ def main():
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.probe_receiver_hold and (args.probe_reference_loss or args.order or args.filler
+                                     or args.work not in ("scroll", "movement", "tags", "video")):
+        p.error("use one motion workload for the receiver hold")
+    if args.geometry_clock and (args.work not in ("movement", "resize") or not args.tags):
+        p.error("geometry timing requires --work movement or resize and --tags")
     if args.document_clock and (args.work != "scroll" or not args.tags):
         p.error("document timing requires --work scroll --tags")
     if args.demand and not (args.defaults and args.receipts):
@@ -373,6 +387,8 @@ def main():
     console = output / "mobile.log"
     launch = ["process", "launch"]
     flags = receiver_launch(args.credit_kib, args.fresh_drawables)
+    if args.probe_receiver_hold:
+        flags.append("--probe-receiver-hold")
     if args.probe_reference_loss:
         flags.append("--probe-reference-loss")
     with console.open("x") as log:

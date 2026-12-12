@@ -251,6 +251,78 @@ def resources(run):
                     distribution=distribution(v)) for k, v in samples.items() if v}
 
 
+def receiver_hold(frames, ordinal=240):
+    """A test-only receiver worker pause. Match by input ordinal, not by
+    largest hold. Age growth uses elapsed intervals on the two clocks over
+    at most two seconds, without subtracting their epochs.
+    """
+    if len(frames) < ordinal + 5:
+        raise ValueError("incomplete receiver pause")
+    fault = frames[ordinal - 1]
+    start = fault.times.get("decode_start_us")
+    resume = fault.times.get("decoded_us")
+    if start is None or resume is None or not 295_000 <= resume-start <= 600_000:
+        raise ValueError("missing or unexpected receiver pause")
+    before = next((f for f in reversed(frames[:ordinal-1]) if "presented_us" in f.times), None)
+    if not before:
+        raise ValueError("no reference presentation")
+    t0 = before.times["presented_us"]
+    if not 0 < resume-t0 < 1_000_000:
+        raise ValueError("unrelated stall before intervention")
+    recovery = gap = None
+    streak = stale = prior_inputs = 0
+    previous = before.capture
+    for f in frames[ordinal-1:]:
+        if f.capture <= previous:
+            raise ValueError("ambiguous replay during pause")
+        previous = f.capture
+        if f.capture - fault.capture < 300_000_000:
+            prior_inputs += 1
+        if "presented_us" not in f.times:
+            continue
+        t = f.times["presented_us"]
+        if t-t0 > 2_000_000:
+            break
+        if gap is None:
+            gap = (t-t0)/1000
+        if (t-t0) - (f.capture-before.capture)/1000 <= 1_000_000/60:
+            if not streak:
+                first = t
+            streak += 1
+            if streak == 5:
+                recovery = (first-resume)/1000
+                break
+        else:
+            stale += 1
+            streak = 0
+    return dict(held_input_ms=(resume-start)/1000, gap_ms=gap,
+                inputs_in_300ms_source_window=prior_inputs,
+                stale_presentations=stale, after_held_decode_ms=recovery)
+
+
+def geometry_times(source, start, end):
+    trace = dict(l.split("=", 1) for l in source.splitlines()
+                 if l.startswith(("updates_ns=", "geometry_ns=", "geometry_clock=")))
+    if trace.get("geometry_clock") not in ("timer", "display"):
+        raise ValueError("missing geometry clock")
+    row = dict(clock=trace["geometry_clock"])
+    updates = set()
+    for name in ("updates", "geometry"):
+        events = list(map(int, trace.get(name+"_ns", "").split(",")))
+        if any(a >= b for a, b in zip(events, events[1:])):
+            raise ValueError("unordered application updates")
+        if name == "updates":
+            updates = set(events)
+        elif not set(events) <= updates:
+            raise ValueError("unknown geometry change")
+        scored = [t for t in events if start <= t < end]
+        if len(scored) < 2:
+            raise ValueError("insufficient observations")
+        row[name] = len(scored)
+        row[name+"_gap"] = distribution([(b-a)/1e6 for a,b in zip(scored,scored[1:])])
+    return row
+
+
 def document_times(source, tags, rows, start, end, written, receipts):
     """Guarded AppKit update to capture. A tag identifies the transaction,
     not what a viewer can read, and a superseded update is never a new draw.
@@ -319,7 +391,7 @@ def summarize(run, trim=2, pools=None):
                 fid = int(row["frame_id"])
                 receipts[fid] = None if fid in receipts else int(row["receipt_ns"])
         log.seek(0)
-        tags = parse_tags(log) if any(name in ("tags", "scroll") for name, *_ in blocks) else {}
+        tags = parse_tags(log)
     groups = [(i, item, None) for i, item in enumerate(blocks)]
     if (run / "start").exists():
         phases, _, _ = read_host(run / "host.log")
@@ -354,6 +426,16 @@ def summarize(run, trim=2, pools=None):
             report["policy"] = policy
         report.update(work=name, seconds=round(seconds, 3), drawable_fps=round(report["presented"]/seconds, 2),
                       mbps=round(sum(f.size for f in rows)*8 / seconds / 1e6, 2))
+        if tags:
+            complete = [fid for fid in tags if start <= fid < end]
+            if not complete or any(f.capture not in tags for f in rows):
+                raise ValueError("partial capture callback coverage")
+            report["complete_callbacks"] = len(complete)
+            report["complete_gap_ms"] = distribution([(b-a)/1e6 for a, b in zip(complete, complete[1:])])
+        if name in ("movement", "resize"):
+            source_log = run / f"{i}-{name}.log"
+            if source_log.exists() and source_log.read_text().startswith("geometry_clock="):
+                report["geometry"] = geometry_times(source_log.read_text(), start, end)
         if name == "scroll":
             source_log = run / f"{i}-scroll.log"
             if source_log.exists() and source_log.read_text().startswith("document_clock="):
@@ -363,7 +445,7 @@ def summarize(run, trim=2, pools=None):
             with (run / f"{i}-tags.log").open() as file:
                 events = parse_producer(line for line in file if not line.startswith("source_mode="))
             report["tagged"] = live_summary(events, tags, frames, pulled, written, start, end,
-                                            samples=pool.tagged if pool is not None else None)
+                                            samples=pool.tagged if pool is not None else None, receipts=receipts)
             if pool is not None:
                 pool.unique += report["tagged"]["unique_presented"]
         results.append(report)
