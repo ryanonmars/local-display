@@ -81,7 +81,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|lowlat|vbv|speed|double-clock INPUT.nv12 OUTPUT.h264\n");
         return 2;
     }
-    int h = atoi(argv[1]), w = h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
+    int h = atoi(argv[1]), w = h == 2048 ? 2732 : h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
     double window = atof(argv[4]) / 1000, peak = atof(argv[5]);
     BenchmarkRateControl policy = BenchmarkAverage;
     // Change only the encoder-local clock and matching rate budget. The
@@ -93,7 +93,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     else if (!strcmp(argv[6], "offline")) policy = BenchmarkOffline;
     else if (!strcmp(argv[6], "speed")) policy = BenchmarkSpeed;
     else if (!fastClock && strcmp(argv[6], "stock")) return 2;
-    if ((h != 1080 && h != 1440) || count < 60 || count > 900 || bps < 1000000 ||
+    if ((h != 720 && h != 1080 && h != 1440 && h != 2048) || count < 60 || count > 900 || bps < 1000000 ||
         bps > 100000000 || !isfinite(window) || window < 0 || window > 2 ||
         !isfinite(peak) || peak < 1 || peak > 5) return 2;
     FILE *file = fopen(argv[7], "rb");

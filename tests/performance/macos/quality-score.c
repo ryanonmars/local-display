@@ -66,8 +66,8 @@ static void measure(const uint8_t *src, const uint8_t *dst, size_t w, size_t h,
 int main(int argc, char **argv) {
     if (argc != 4) return 2;
     size_t h = (size_t)atoi(argv[1]), frames = (size_t)atoi(argv[2]);
-    if ((h != 1080 && h != 1440) || !frames || frames > 900) return 2;
-    size_t w = h*16/9, bytes = w*h*3/2;
+    if ((h != 720 && h != 1080 && h != 1440 && h != 2048) || !frames || frames > 900) return 2;
+    size_t w = h == 2048 ? 2732 : h*16/9, bytes = w*h*3/2;
     FILE *source = fopen(argv[3], "rb");
     uint8_t *a = malloc(bytes), *b = malloc(bytes);
     int16_t *previous_error = malloc(w*h*sizeof(*previous_error));

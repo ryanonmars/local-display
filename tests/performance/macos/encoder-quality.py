@@ -19,6 +19,7 @@ REGIONS = ("light", "dark", "photo", "motion")
 # Name, time window (ms), peak/target ratio, target multiplier, encoder policy.
 PROFILES = {
     "average": (0, 1, 1, "stock"),
+    "offline": (0, 1, 1, "offline"),
     "cap100": (100, 1.5, 1, "stock"),
     "cap100x2": (100, 2, 1, "stock"),
     "cap150": (150, 1.5, 1, "stock"),
@@ -58,8 +59,12 @@ def digest(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
+def width_for(h):
+    return 2732 if h == 2048 else h * 16 // 9
+
+
 def source_fixture(root, h, frames, photo, video, scroll_dark=False):
-    w = h * 16 // 9
+    w = width_for(h)
     tw, th = w // 2, h // 2
     ref = root / "reference.nv12"
     manifest = root / "reference.json"
@@ -144,7 +149,7 @@ def measure(root, arm, height, frames):
 
 def crops(root, height, arms, frame):
     """Save exact-pixel row crops (scrolling text, code, photo, motion)."""
-    w, h = height * 16 // 9, height
+    w, h = width_for(height), height
     output = root / "crops"
     output.mkdir(exist_ok=True)
     panels = []
@@ -176,7 +181,7 @@ def crops(root, height, arms, frame):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--height", type=int, choices=[1080, 1440], required=True)
+    parser.add_argument("--height", type=int, choices=[720, 1080, 1440, 2048], required=True)
     parser.add_argument("--frames", type=int, default=241)
     parser.add_argument("--profiles", nargs="+", choices=PROFILES, default=list(PROFILES))
     stages = parser.add_mutually_exclusive_group()
@@ -212,7 +217,7 @@ def main():
                     HERE / "quality-encode.m", "-o", exe], check=True)
     subprocess.run(["xcrun", "clang", "-O3", "-Wall", "-Wextra", "-Werror",
                     HERE / "quality-score.c", "-o", root / "quality-score"], check=True)
-    base = (args.height * 16 // 9) * args.height * FPS // 10
+    base = width_for(args.height) * args.height * FPS // 10
     for name in args.profiles:
         ms, peak, scale, encoder = PROFILES[name]
         arm = root / name
