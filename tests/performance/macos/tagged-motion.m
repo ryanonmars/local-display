@@ -28,7 +28,7 @@ API_AVAILABLE(macos(14.0))
     id<MTLCommandQueue> queue;
     id<MTLRenderPipelineState> pipeline;
     unsigned number;
-    bool lateOnce, drainOnce;
+    bool lateOnce, drainOnce, phaseTest, holdPresentation, releaseBacklog;
 }
 - (void)tick:(CADisplayLink *)link;
 @end
@@ -41,7 +41,9 @@ API_AVAILABLE(macos(14.0))
         unsigned seq = ++number;
         // Deliberate, recorded source intervention. No duplicated frame
         // and no change to the capture tool, refresh rate or receiver.
-        if (drainOnce && seq == 480) {
+        if ((drainOnce && seq == 480) ||
+            (phaseTest && (seq == 280 || seq == 281)) ||
+            (releaseBacklog && seq == 670)) {
             printf("miss %u %.9f\n", seq, entry);
             return;
         }
@@ -68,14 +70,26 @@ API_AVAILABLE(macos(14.0))
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
             printf("gpu %u %.9f %.9f %ld\n", seq, done.GPUStartTime, done.GPUEndTime, (long)done.status);
         }];
-        if (lateOnce && seq == 240) {
+        if (phaseTest && seq == 440) {
+            // Same manual presentation path in all three arms. Commit GPU
+            // work early. Only the challenged arms defer the present call.
+            // This blocks the synthetic producer once, never the host.
+            [cb commit];
+            [cb waitUntilScheduled];
+            if (holdPresentation) {
+                double remaining = link.targetTimestamp - CACurrentMediaTime();
+                if (remaining > 0) [NSThread sleepForTimeInterval:remaining];
+            }
+            [drawable present];
+        } else if (lateOnce && seq == 240) {
             // Ask for exactly one later refresh. A target is a request,
             // so analysis verifies whether the handler really moved.
             [cb presentDrawable:drawable atTime:link.targetTimestamp + 0.5 * (link.targetTimestamp - link.timestamp)];
+            [cb commit];
         } else {
             [cb presentDrawable:drawable];
+            [cb commit];
         }
-        [cb commit];
         printf("submit %u %.9f %.9f %.9f %.9f %.9f\n", seq, entry, acquired, CACurrentMediaTime(),
                link.timestamp, link.targetTimestamp);
     }
@@ -130,6 +144,11 @@ int main(int argc, char **argv) {
             else if ([mode isEqualToString:@"late"] || [mode isEqualToString:@"late-drain"]) {
                 source->lateOnce = true;
                 source->drainOnce = [mode isEqualToString:@"late-drain"];
+            } else if ([mode isEqualToString:@"phase-control"] || [mode isEqualToString:@"phase-delayed"] ||
+                       [mode isEqualToString:@"phase-recover"]) {
+                source->phaseTest = true;
+                source->holdPresentation = ![mode isEqualToString:@"phase-control"];
+                source->releaseBacklog = [mode isEqualToString:@"phase-recover"];
             } else if (![mode isEqualToString:@"default"]) return 1;
             fprintf(stderr, "source_mode=%s sync=%d drawable_count=%lu\n", mode.UTF8String,
                     source->layer.displaySyncEnabled, (unsigned long)source->layer.maximumDrawableCount);
