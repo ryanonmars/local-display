@@ -185,7 +185,7 @@ static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned he
     return false;
 }
 
-int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
+int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz, unsigned serial,
                            DisplayVirtualInfo *info, void **owner_out) {
     *owner_out = NULL;
     CGDirectDisplayID display_id = kCGNullDirectDisplay;
@@ -230,16 +230,19 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
         [descriptor setName:@"Local Display"];
         [descriptor setVendorID:0xF405];
         [descriptor setProductID:1];
-        // Give each process and mode a distinct identity. Reopening the same
-        // mode in this process can then reuse WindowServer's saved placement.
-        // Preserve the original widescreen slots. Integer division alone
-        // would alias each tablet mode with an existing display identity.
-        unsigned slot = width / 640;
-        if (width == 1600) slot = 7;
-        if (width == 2048) slot = 8;
-        if (width == 2732) slot = 9;
-        unsigned int serial = (unsigned int)getpid() * 32 + slot * 2
-                              + (refresh_hz == 60);
+        // Do not bind a second lease to a display still registered with
+        // WindowServer (including an unconfirmed teardown in another process).
+        CGDirectDisplayID ids[64];
+        uint32_t count = 0;
+        if (CGGetOnlineDisplayList(64, ids, &count) != kCGErrorSuccess || count == 64) {
+            return display_virtual_topology_invalid;
+        }
+        for (uint32_t i = 0; i < count; ++i) {
+            if (CGDisplayVendorNumber(ids[i]) == 0xF405 && CGDisplayModelNumber(ids[i]) == 1 &&
+                CGDisplaySerialNumber(ids[i]) == serial) {
+                return display_virtual_topology_invalid;
+            }
+        }
         if (has_serial_num) {
             [descriptor setSerialNum:serial];
         }

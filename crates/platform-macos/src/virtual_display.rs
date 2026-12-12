@@ -4,6 +4,8 @@ use std::{
     error::Error,
     ffi::{c_int, c_void},
     fmt,
+    fs::{File, OpenOptions},
+    os::unix::fs::OpenOptionsExt,
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -27,6 +29,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         refresh_hz: u32,
+        serial: u32,
         info: *mut DisplayObservation,
         owner_out: *mut *mut c_void,
     ) -> c_int;
@@ -65,6 +68,12 @@ pub struct DisplayMode {
 }
 
 impl DisplayMode {
+    // macOS persists an ICC profile per identity. Reserve 12 bits for each
+    // dimension and one for the rate, well outside the old PID-based range.
+    fn serial(self) -> u32 {
+        0x4c00_0000 | self.width << 13 | self.height << 1 | u32::from(self.refresh_hz == 60)
+    }
+
     pub fn new(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VirtualDisplayError> {
         if !matches!(
             (width, height),
@@ -102,7 +111,7 @@ impl fmt::Display for VirtualDisplayError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedMode => "unsupported virtual display mode",
-            Self::LeaseActive => "this process already owns a display lease",
+            Self::LeaseActive => "a Local Display session is already using a display lease",
             Self::Unavailable => "CoreGraphics virtual-display API is unavailable",
             Self::CreationFailed => "CoreGraphics could not create the virtual display",
             Self::ActivationTimeout => "CoreGraphics did not report an active virtual display",
@@ -123,6 +132,8 @@ impl Error for VirtualDisplayError {}
 /// Stop capture before explicitly closing or dropping the lease.
 #[derive(Debug)]
 pub struct VirtualDisplay {
+    // Keep the cross-process lease until after verified native removal.
+    _lease: File,
     owner: Option<NonNull<c_void>>,
     info: DisplayObservation,
 }
@@ -131,6 +142,7 @@ impl VirtualDisplay {
     /// Create a fresh, single-mode virtual display.
     pub fn create(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VirtualDisplayError> {
         let mode = DisplayMode::new(width, height, refresh_hz)?;
+        let lease = lock_display()?;
         if LEASE_ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(VirtualDisplayError::LeaseActive);
         }
@@ -144,6 +156,7 @@ impl VirtualDisplay {
                     mode.width,
                     mode.height,
                     mode.refresh_hz,
+                    mode.serial(),
                     &mut info,
                     &mut owner,
                 )
@@ -158,6 +171,7 @@ impl VirtualDisplay {
         }
         if let (0, Some(owner)) = (status, NonNull::new(owner)) {
             return Ok(Self {
+                _lease: lease,
                 owner: Some(owner),
                 info,
             });
@@ -215,6 +229,51 @@ impl Drop for VirtualDisplay {
     fn drop(&mut self) {
         if let Err(error) = self.release() {
             eprintln!("Display {}: {error}", self.info.display_id);
+        }
+    }
+}
+
+// Per-user advisory lock across the app and native probes. Never truncate
+// or unlink it. The kernel releases the lock even on abnormal exit.
+fn lock_display() -> Result<File, VirtualDisplayError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(std::env::temp_dir().join("local-display-virtual.lock"))
+        .map_err(|_| VirtualDisplayError::Unavailable)?;
+    file.try_lock().map_err(|e| match e {
+        std::fs::TryLockError::WouldBlock => VirtualDisplayError::LeaseActive,
+        std::fs::TryLockError::Error(_) => VirtualDisplayError::Unavailable,
+    })?;
+    Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_distinct_mode_identities() {
+        let mut seen = std::collections::HashSet::new();
+        for (w, h) in [
+            (1280, 720),
+            (1920, 1080),
+            (2560, 1440),
+            (3840, 2160),
+            (1600, 1200),
+            (2048, 1536),
+            (2732, 2048),
+        ] {
+            for hz in [30, 60] {
+                let mode = DisplayMode::new(w, h, hz).unwrap();
+                assert!(seen.insert(mode.serial()));
+                assert_eq!(mode.serial() >> 13 & 4095, w);
+                assert_eq!(mode.serial() >> 1 & 4095, h);
+                assert_eq!(mode.serial() & 1, u32::from(hz == 60));
+            }
         }
     }
 }
