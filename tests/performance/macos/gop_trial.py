@@ -47,12 +47,40 @@ def distribution(values):
     return "/".join(f"{ordered[math.ceil(len(ordered) * q) - 1]:.2f}" for q in (.5, .95, .99, 1))
 
 
-def read_host(path):
+def windows(log, trim):
+    """Validate an external workload schedule and return trimmed host time ranges in ns."""
+    if not math.isfinite(trim) or trim < 0:
+        raise ValueError("invalid trim")
+    blocks = []
+    end = 0
+    finished = False
+    for line in log.splitlines():
+        if line.startswith("block "):
+            _, index, task, start, stop, actual = line.split()
+            a, b, actual = float(start), float(stop), float(actual)
+            left = max(a + trim, actual)
+            if (finished or int(index) != len(blocks) or not end <= a < b < math.inf
+                    or not a <= actual < b or left >= b - trim):
+                raise ValueError("invalid or incomplete workload block")
+            blocks.append((task, round(left * 1e9), round((b - trim) * 1e9)))
+            end = b
+        elif line.startswith("finished "):
+            _, stamp, *_ = line.split()
+            if finished or not end <= float(stamp) < math.inf:
+                raise ValueError("invalid workload finish time")
+            finished = True
+    if not blocks or not finished:
+        raise ValueError("missing completed workload log")
+    return blocks
+
+
+def read_events(lines):
+    """Parse timing records, including sessions with an external workload schedule."""
     starts = []
     end = None
     pulled = {}
     written = {}
-    for line in path.read_text().splitlines():
+    for line in lines:
         if "gop_trial " in line:
             values = dict(re.findall(r"(\w+)=([^\s,]+)", line.split("gop_trial ", 1)[1]))
             if "invalid_phase" in values:
@@ -78,6 +106,12 @@ def read_host(path):
                 age = v.get("capture_to_write_start_us")
                 write = int(v["quic_write_us"])
                 written[fid] = None if fid in written or age is None else (fid // 1000 + int(age) + write, write)
+    return starts, end, pulled, written
+
+
+def read_host(path):
+    with path.open() as lines:
+        starts, end, pulled, written = read_events(lines)
     if not starts or end is None:
         raise ValueError("host trace missing phase or end marker")
     ends = [s[1] for s in starts[1:]] + [end]
