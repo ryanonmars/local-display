@@ -3,6 +3,7 @@
 //! cargo test --locked -p display-transport wireless_ack_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_read_recovery -- --ignored --nocapture
 //! cargo test --locked -p display-transport wireless_cursor_recovery -- --ignored --nocapture
+//! cargo test --locked -p display-transport bounded_cursor_recovery -- --ignored --nocapture
 //!
 //! Exercise real pinned QUIC peers and reliable video framing, with synthetic
 //! markers instead of H.264. No capture, codec or display is timed.
@@ -39,17 +40,26 @@ enum Window {
     ReadGate,
     Cursor512,
     Cursor1024,
+    Cursor1024Bounded,
 }
 
 const READ_BUDGET: usize = 4;
 
 impl Window {
     fn receipts(self) -> bool {
-        matches!(self, Self::Receipts | Self::ReadGate)
+        matches!(self, Self::Receipts) || self.gated()
+    }
+
+    fn gated(self) -> bool {
+        matches!(self, Self::ReadGate | Self::Cursor1024Bounded)
+    }
+
+    fn full_credit(self) -> bool {
+        matches!(self, Self::Cursor1024 | Self::Cursor1024Bounded)
     }
 
     fn motion(self) -> bool {
-        matches!(self, Self::Cursor512 | Self::Cursor1024)
+        matches!(self, Self::Cursor512) || self.full_credit()
     }
 }
 
@@ -343,7 +353,7 @@ async fn receipts(host: &PeerConnection, window: Window, credit: &Semaphore) -> 
         }
         assert_eq!(u64::from_be_bytes(buf), count as u64);
         count += 1;
-        if matches!(window, Window::ReadGate) {
+        if window.gated() {
             assert!(credit.available_permits() < READ_BUDGET);
             credit.add_permits(1);
         }
@@ -430,7 +440,7 @@ fn report(
         Fault::LoseOne => assert_eq!(dropped, 1),
         Fault::Blackout(_) => assert!(dropped > 0),
     }
-    if matches!(window, Window::ReadGate) {
+    if window.gated() {
         assert!(backlog <= READ_BUDGET);
     }
     let onset = start + WARMUP;
@@ -596,7 +606,7 @@ fn peers(a: &Identity, b: &Identity, window: Window) -> (PairedEndpoint, PairedE
             "127.0.0.1:0".parse().unwrap(),
             b,
             &TrustedPeer::verify(cert, fingerprint(cert)).unwrap(),
-            matches!(window, Window::Cursor1024),
+            window.full_credit(),
         )
         .unwrap();
         return (with_cursor(a, b), receiver);
@@ -643,7 +653,7 @@ async fn trial(fault: Fault, window: Window) {
             let last = latest(WARMUP + fault.duration() + 1500 * MS, u64::MAX);
             let (tx, rx) = mpsc::channel(2);
             let credit = Semaphore::new(READ_BUDGET);
-            let gate = matches!(window, Window::ReadGate).then_some(&credit);
+            let gate = window.gated().then_some(&credit);
             let (admitted, writer, samples, received) = tokio::join!(
                 admit(start, last, tx, gate),
                 write(&h, fault, window, rx),
@@ -697,6 +707,14 @@ async fn wireless_read_recovery() {
 #[ignore = "local-only media burst and independent cursor experiment"]
 async fn wireless_cursor_recovery() {
     compare(&[Window::Cursor512, Window::Cursor1024]).await;
+}
+
+// Can byte credit accommodate a whole sync without also admitting a
+// half-second of small pictures? Hold the byte budget and cursor fixed.
+#[tokio::test]
+#[ignore = "local-only combined complete-read and independent cursor experiment"]
+async fn bounded_cursor_recovery() {
+    compare(&[Window::Cursor1024, Window::Cursor1024Bounded]).await;
 }
 
 async fn compare(policies: &[Window]) {
