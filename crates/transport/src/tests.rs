@@ -316,6 +316,40 @@ async fn cursor_filters_reordered_positions_and_expires_a_lost_hide() {
 }
 
 #[tokio::test]
+async fn receipt_endpoint_falls_back_to_stats_only_or_base_in_either_role() {
+    let newer = Identity::generate().unwrap();
+    let older = Identity::generate().unwrap();
+    let pin = |peer: &Identity| {
+        let cert = peer.certificate_der();
+        TrustedPeer::verify(cert, fingerprint(cert)).unwrap()
+    };
+    let bind = SocketAddr::from(([127, 0, 0, 1], 0));
+    for statistics in [true, false] {
+        for newer_hosts in [true, false] {
+            let current =
+                PairedEndpoint::bind_with_receipts(bind, &newer, &pin(&older), false).unwrap();
+            let legacy = if statistics {
+                endpoint(&older, &newer)
+            } else {
+                PairedEndpoint::bind_protocol(bind, &older, &pin(&newer), ALPN).unwrap()
+            };
+            let (host, receiver) = if newer_hosts {
+                (current, legacy)
+            } else {
+                (legacy, current)
+            };
+            let (server, client) =
+                tokio::join!(host.accept(), receiver.connect(host.local_addr().unwrap()));
+            for peer in [server.unwrap(), client.unwrap()] {
+                assert!(!peer.supports_receipts());
+                assert!(!peer.supports_cursor());
+                assert_eq!(peer.supports_session_statistics(), statistics);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn receipts_require_both_peers_and_preserve_older_media_sessions() {
     use feedback::{Outcome, Sequence};
     let host = Identity::generate().unwrap();
