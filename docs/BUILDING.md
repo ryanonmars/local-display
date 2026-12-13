@@ -26,7 +26,17 @@ Build the pinned Rust engine as a two-slice static XCFramework and generate the 
 
 ## Windows x86-64
 
-Follow the [Windows 11 x64 setup and native build commands](../README.md#windows-11-x64) from an x64 MSVC developer prompt. Use the [Windows receiver guide](testing/windows-receiver.md) for pairing and testing on two computers. Consult [compatibility](COMPATIBILITY.md) for the available build and runtime evidence. Future driver work also requires the WDK and its signing and validation toolchain.
+Install Rustup and Visual Studio Build Tools with the **Desktop development with C++** workload, MSVC x64 tools, C++ CMake tools, and a Windows 11 SDK. The build uses `rc.exe` for the executable manifest and the release build uses `fxc.exe` to generate GPUI shaders. In an **x64 Native Tools Command Prompt**, run these commands from the checkout. [Microsoft Rust development setup](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
+
+```bat
+rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component clippy --component rustfmt
+cargo +1.100.1-x86_64-pc-windows-msvc build --workspace --locked --target x86_64-pc-windows-msvc
+.\target\x86_64-pc-windows-msvc\debug\windows-probe.exe
+.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe --smoke-test
+.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe
+```
+
+Use the [Windows receiver guide](testing/windows-receiver.md) for pairing and testing on two computers. Consult [compatibility](COMPATIBILITY.md) for the available build and runtime evidence. Future driver work also requires the WDK and its signing and validation toolchain.
 
 ## Checks
 
