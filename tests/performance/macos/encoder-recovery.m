@@ -98,6 +98,8 @@ static bool sameImage(CVPixelBufferRef a, CVPixelBufferRef b) {
     return equal;
 }
 
+// A null images array validates the input prefix before simulated feedback.
+// The warm decoder replays it independently. The cold decoder starts at repair.
 static OSStatus decodeRange(Packet *packets, int first, int compareAt, bool gap, CVPixelBufferRef *images) {
     if (!packets[first].sample) return kVTVideoDecoderBadDataErr;
     VTDecompressionSessionRef decoder = NULL;
@@ -106,7 +108,9 @@ static OSStatus decodeRange(Packet *packets, int first, int compareAt, bool gap,
     OSStatus status = VTDecompressionSessionCreate(NULL, CMSampleBufferGetFormatDescription(packets[first].sample),
         (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, NULL, &decoder);
     if (status) return status;
-    for (int i = first; !status && i < compareAt + RecoveryPictures; i++) {
+    __block int next = first;
+    int end = images ? compareAt + RecoveryPictures : compareAt;
+    for (int i = first; !status && i < end; i++) {
         if (gap && i >= GapStart && i < compareAt) continue;
         if (!packets[i].sample) { status = kVTVideoDecoderBadDataErr; break; }
         status = VTDecompressionSessionDecodeFrameWithOutputHandler(decoder, packets[i].sample, 0, NULL,
@@ -114,12 +118,15 @@ static OSStatus decodeRange(Packet *packets, int first, int compareAt, bool gap,
                 (void)duration;
                 if (err || !image || (flags & kVTDecodeInfo_FrameDropped)) return;
                 int64_t index = CMTimeConvertScale(pts, 60, kCMTimeRoundingMethod_Default).value - compareAt;
-                if (index >= 0 && index < RecoveryPictures && !images[index])
+                if (!images) {
+                    if (index + compareAt == next) next++;
+                } else if (index >= 0 && index < RecoveryPictures && !images[index])
                     images[index] = CVPixelBufferRetain(image);
             });
     }
     if (!status) status = VTDecompressionSessionFinishDelayedFrames(decoder);
     if (!status) status = VTDecompressionSessionWaitForAsynchronousFrames(decoder);
+    if (!images && !status && next != end) status = kVTVideoDecoderBadDataErr;
     VTDecompressionSessionInvalidate(decoder);
     CFRelease(decoder);
     return status;
@@ -153,13 +160,20 @@ static NSNumber *ltrToken(CMSampleBufferRef sample) {
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if ((argc != 3 && argc != 4) || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440") && strcmp(argv[1], "2048")) ||
+    // Optional lifecycle arm changes only the creation-time rate-control
+    // requirement relative to demand-ltr. No production capability implied.
+    NSString *scenario = argc == 5 ? [NSString stringWithUTF8String:argv[4]] : nil;
+    bool lifecycle = scenario && !strcmp(argv[2], "demand-ltr") &&
+        [@[@"ack", @"control", @"late", @"lost", @"auto-fallback", @"stale",
+           @"decoder-reset", @"encoder-reset", @"full"] containsObject:scenario];
+    if ((argc != 3 && argc != 4 && !lifecycle) ||
+        (strcmp(argv[1], "1080") && strcmp(argv[1], "1440") && strcmp(argv[1], "2048")) ||
         (strcmp(argv[2], "ordinary") && strcmp(argv[2], "sparse") && strcmp(argv[2], "auto") && strcmp(argv[2], "demand") && strcmp(argv[2], "cap100") && strcmp(argv[2], "cap100x2") &&
          strcmp(argv[2], "slice16k") &&
          strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr") &&
          strcmp(argv[2], "ltr-control") && strcmp(argv[2], "ltr-ack") &&
          strcmp(argv[2], "ltr-full") && strcmp(argv[2], "demand-ltr"))) {
-        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|auto|demand|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr|ltr-control|ltr-ack|ltr-full|demand-ltr [INPUT.nv12]\n");
+        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|auto|demand|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr|ltr-control|ltr-ack|ltr-full|demand-ltr [INPUT.nv12]\nOptional demand-ltr INPUT.nv12 ack|control|late|lost|auto-fallback|stale|decoder-reset|encoder-reset|full selects low-latency rate control.\n");
         return 2;
     }
     int height = atoi(argv[1]), width = height == 2048 ? 2732 : height * 16 / 9;
@@ -167,11 +181,18 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     bool demandLTR = !strcmp(argv[2], "demand-ltr");
     bool demand = demandLTR || !strcmp(argv[2], "demand");
     bool sparse = automatic || demand || !strcmp(argv[2], "sparse");
-    bool control = !strcmp(argv[2], "ltr-control");
+    bool control = !strcmp(argv[2], "ltr-control") || [scenario isEqual:@"control"];
+    bool autoFallback = [scenario isEqual:@"auto-fallback"];
+    bool lost = autoFallback || [scenario isEqual:@"lost"];
+    bool stale = [scenario isEqual:@"stale"];
+    bool restart = [scenario isEqual:@"encoder-reset"];
+    int feedbackAt = [scenario isEqual:@"late"] ? Repair - 1 : AckAt;
+    bool trustedReference = false;
+    int epoch = 0;
     bool full = !strcmp(argv[2], "ltr-full");
     bool acknowledge = full || control || demandLTR || !strcmp(argv[2], "ltr-ack");
     bool ltr = acknowledge || !strcmp(argv[2], "lowlat-ltr");
-    bool low = (ltr && !demandLTR) || !strncmp(argv[2], "lowlat", 6);
+    bool low = scenario || (ltr && !demandLTR) || !strncmp(argv[2], "lowlat", 6);
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     VTCompressionSessionRef encoder = NULL;
@@ -208,40 +229,76 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     if (!status) status = VTCompressionSessionPrepareToEncodeFrames(encoder);
     if (!status && (automatic || demand)) {
-        for (NSString *key in @[(__bridge id)kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        for (NSString *key in @[(__bridge id)kVTCompressionPropertyKey_EncoderID,
+                                (__bridge id)kVTCompressionPropertyKey_EnableLTR,
+                                (__bridge id)kVTCompressionPropertyKey_RealTime,
+                                (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameInterval,
                                 (__bridge id)kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration]) {
             CFTypeRef value = NULL;
             OSStatus read = VTSessionCopyProperty(encoder, (__bridge CFStringRef)key, NULL, &value);
             printf("readback %s status=%d value=%s\n", key.UTF8String, read,
                    value ? [(__bridge NSObject *)value description].UTF8String : "absent");
+            if (scenario && settings[key] &&
+                (read || !value || ![settings[key] isEqual:(__bridge id)value])) status = -1;
             if (value) CFRelease(value);
         }
     }
     CVPixelBufferRef pictures[4] = {};
     Packet packets[FrameCount] = {};
-    FILE *file = argc == 4 ? fopen(argv[3], "rb") : NULL;
-    if (argc == 4 && !file) status = -1;
+    FILE *file = argc >= 4 ? fopen(argv[3], "rb") : NULL;
+    if (argc >= 4 && !file) status = -1;
     for (int i = 0; !file && i < 4 && !status; i++)
         if (!(pictures[i] = picture(width, height, i, NULL))) status = -1;
     for (int i = 0; i < FrameCount && !status; i++) {
         NSDictionary *request = nil;
         if (i == ForceIDR) request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES};
-        // Both warm arms drain at the same point. Model receipt only of
-        // post-IDR tokens strictly before the five omitted samples.
-        if (acknowledge && i == AckAt) {
+        // Model receipt only of post-IDR tokens before the omitted samples.
+        if (stale && i == AckAt - 1) {
+            // Invalidate the old token epoch before its delayed feedback arrives.
+            epoch++;
+            request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES};
+        }
+        if (acknowledge && i == feedbackAt) {
             status = VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
             if (status) break;
+            int cutoff = stale ? AckAt - 1 : AckAt;
+            if (scenario) {
+                status = decodeRange(packets, ForceIDR, cutoff, false, NULL);
+                if (status) break;
+            }
             NSMutableArray *tokens = [NSMutableArray array];
-            for (int j = ForceIDR; j < AckAt; j++) {
+            for (int j = ForceIDR; j < cutoff; j++) {
                 NSNumber *token = ltrToken(packets[j].sample);
                 if (token) [tokens addObject:token];
             }
-            printf("ack_tokens=%lu at=%d withheld=[%d,%d) force=%d\n",
-                   (unsigned long)tokens.count, i, GapStart, Repair, !control);
+            trustedReference = !lost && epoch == 0;
+            printf("ack_tokens=%lu at=%d withheld=[%d,%d) force=%d eligible_tokens=%lu\n",
+                   trustedReference ? (unsigned long)tokens.count : 0UL, i,
+                   GapStart, Repair, !control, (unsigned long)tokens.count);
             if (!tokens.count) { status = -1; break; }
-            request = @{(__bridge id)kVTEncodeFrameOptionKey_AcknowledgedLTRTokens:tokens};
+            if (trustedReference)
+                request = @{(__bridge id)kVTEncodeFrameOptionKey_AcknowledgedLTRTokens:tokens};
         }
-        if (full && i == Repair)
+        if (scenario && i == Repair) {
+            if (restart) {
+                status = VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
+                if (status) break;
+                VTCompressionSessionInvalidate(encoder);
+                CFRelease(encoder);
+                encoder = NULL;
+                status = VTCompressionSessionCreate(NULL, width, height, kCMVideoCodecType_H264,
+                    (__bridge CFDictionaryRef)spec, NULL, NULL, encoded, NULL, &encoder);
+                if (!status) status = VTSessionSetProperties(encoder, (__bridge CFDictionaryRef)settings);
+                if (!status) status = VTCompressionSessionPrepareToEncodeFrames(encoder);
+                if (status) break;
+            }
+            if (restart || [scenario isEqual:@"decoder-reset"]) trustedReference = false;
+            full = !trustedReference || [scenario isEqual:@"full"];
+            printf("scenario=%s trusted_reference=%d full=%d\n", argv[4], trustedReference, full);
+        }
+        // In auto-fallback only, ask VideoToolbox for an LTR repair without
+        // any acknowledgments. Require its documented IDR fallback on output.
+        if (full && !autoFallback && i == Repair)
             request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES};
         else if (ltr && !control && i == Repair)
             request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceLTRRefresh:@YES};
@@ -253,9 +310,11 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     if (file) fclose(file);
     if (!status) status = VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
-    VTCompressionSessionInvalidate(encoder);
-    CFRelease(encoder);
-    bool forcedIDR = false;
+    if (encoder) {
+        VTCompressionSessionInvalidate(encoder);
+        CFRelease(encoder);
+    }
+    bool forcedIDR = false, repairIDR = false;
     unsigned outputs = 0, tokens = 0;
     for (int i = 0; i < FrameCount; i++) {
         if (!packets[i].sample) continue;
@@ -263,7 +322,9 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         size_t slices = 0, maxSliceBytes = 0;
         if (!inspect(packets[i].sample, &idr, &slices, &maxSliceBytes) || packets[i].status) status = -1;
         if (i == ForceIDR) forcedIDR = idr;
-        if (full && i == Repair && !idr) status = -1;
+        if (i == Repair) repairIDR = idr;
+        if (stale && i == AckAt - 1 && !idr) status = -1;
+        if (scenario && !full && i == Repair && idr) status = -1;
         if (acknowledge && i >= GapStart && i < Repair && idr) status = -1;
         if (idr || (ltr && i == Repair))
             printf("frame=%d idr=%d slices=%zu max_slice_bytes=%zu bytes=%zu\n", i, idr, slices, maxSliceBytes, CMSampleBufferGetTotalSampleSize(packets[i].sample));
@@ -273,11 +334,15 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     bool recovered = !status && forcedIDR && compareDecoder(packets, ForceIDR, false, false);
     if (ltr && !status) {
         bool cold = compareDecoder(packets, Repair, false, false);
-        if (full && !cold) recovered = false;
+        if (full && (!repairIDR || !cold)) {
+            fprintf(stderr, "unsafe_full_repair idr=%d cold_start=%d\n", repairIDR, cold);
+            recovered = false;
+        }
     }
     if (acknowledge && !status) {
         if (!compareDecoder(packets, Repair, true, control)) recovered = false;
     }
+    if (!recovered && !status) status = -1;
     printf("outputs=%u ltr_token_frames=%u force_idr=%d status=%d\n",outputs,tokens,forcedIDR,status);
     for (int i = 0; i < FrameCount; i++) if (packets[i].sample) CFRelease(packets[i].sample);
     for (int i = 0; i < 4; i++) if (pictures[i]) CFRelease(pictures[i]);
