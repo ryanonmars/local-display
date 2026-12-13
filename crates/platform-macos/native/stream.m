@@ -150,6 +150,8 @@ typedef struct {
     uint64_t output_dependency_skips;
     uint64_t raw_replaced;
     uint64_t recovery_replays;
+    uint32_t encoded_width;
+    uint32_t encoded_height;
 } LDCaptureMetrics;
 
 unsigned ld_process_usage(uint64_t *cpu_ns, uint64_t *resident_bytes) {
@@ -1030,6 +1032,13 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         }
         [_lock unlock];
         return;
+    }
+    // Read the actual compressed sample, not the VT session request or
+    // the display's logical dimensions. avcc_access_unit validated its format.
+    if (keyframe) {
+        CMVideoDimensions size = CMVideoFormatDescriptionGetDimensions(CMSampleBufferGetFormatDescription(sample));
+        _metrics.encoded_width = (uint32_t)size.width;
+        _metrics.encoded_height = (uint32_t)size.height;
     }
     _waitingForIDR = false;
     _recoveryToken = 0;
