@@ -147,8 +147,12 @@ pub(crate) fn open_paired_host(
     expected: [u8; 32],
     addresses: &[SocketAddr],
     request: Request,
+    scale: Option<u32>,
     progress: watch::Sender<HostProgress>,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
+    if scale.is_some() && (request.kind != SessionKind::Extend || !matches!(scale, Some(1 | 2))) {
+        return Err("Only extended displays support a desktop scale of 1× or 2×.".into());
+    }
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
@@ -203,7 +207,7 @@ pub(crate) fn open_paired_host(
                     match reply {
                         OfferReply::Accepted => {
                             progress.send_replace(HostProgress::Starting);
-                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, &progress).await
+                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, scale, &progress).await
                         }
                         OfferReply::Declined => Err("The other computer declined this display request.".into()),
                         OfferReply::Busy => Err("The other computer is busy. Finish its current activity and try again.".into()),
@@ -269,9 +273,13 @@ fn trial_route(addr: SocketAddr, lan_only: bool) -> bool {
 fn trial_offer(args: &[OsString]) -> SessionResult {
     let trace = trial_trace::init();
     let [route, label, rest @ ..] = args else {
-        return Err("usage: --trial-offer auto|auto-lan:INTERFACE|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ".into());
+        return Err("usage: --trial-offer auto|auto-lan:INTERFACE|PEER_IP:PRESENCE_PORT TRUSTED_LABEL extend|mirror WIDTH HEIGHT HZ [SCALE]".into());
     };
     let label = checked_text(label)?;
+    let (rest, scale) = match rest {
+        [mode @ .., scale] if mode.len() == 4 => (mode, Some(checked_text(scale)?.parse()?)),
+        _ => (rest, None),
+    };
     let request = parse_request(rest)?;
     let expected = display_pairing::load_trusted_peer(label)?.fingerprint();
     let (progress, status) = watch::channel(HostProgress::Waiting);
@@ -311,7 +319,7 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
     } else {
         vec![parse_address(route)?]
     };
-    let (mut done, stop) = open_paired_host(label, expected, &routes, request, progress)?;
+    let (mut done, stop) = open_paired_host(label, expected, &routes, request, scale, progress)?;
     if let Some(store) = std::env::var_os("LOCAL_DISPLAY_TRIAL_LAYOUT") {
         std::thread::Builder::new()
             .name("placement-trial".into())

@@ -2,7 +2,7 @@ use super::statistics::ProcessUsage;
 use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
     stream::{Capture, CaptureConfig, main_display_id, monotonic_ns},
-    virtual_display::{VirtualDisplay, VirtualDisplayError},
+    virtual_display::{DisplayObservation, VirtualDisplay, VirtualDisplayError},
 };
 use display_protocol::{
     Codec, Control, DisplayMode, HostStatistics, ReceiverStatistics, RejectReason, SessionKind,
@@ -59,14 +59,31 @@ pub async fn serve_with_progress(
     serve_allowed(endpoint, stop, allowed, local, progress, None).await
 }
 
+// Only encoded pixels and frame rate are negotiated on the wire. Desktop
+// points are a property of the host workspace, not a receiver video mode.
+#[derive(Clone, Copy)]
+struct OfferedMode {
+    video: DisplayMode,
+    scale: Option<u32>,
+}
+
 pub async fn serve_with_mode(
     endpoint: PairedEndpoint,
     stop: watch::Receiver<bool>,
     allowed: SessionKind,
     mode: DisplayMode,
+    scale: Option<u32>,
     progress: &watch::Sender<HostProgress>,
 ) -> SessionResult {
-    serve_allowed(endpoint, stop, allowed, false, Some(progress), Some(mode)).await
+    serve_allowed(
+        endpoint,
+        stop,
+        allowed,
+        false,
+        Some(progress),
+        Some(OfferedMode { video: mode, scale }),
+    )
+    .await
 }
 
 async fn serve_allowed(
@@ -75,7 +92,7 @@ async fn serve_allowed(
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
-    expected_mode: Option<DisplayMode>,
+    expected_mode: Option<OfferedMode>,
 ) -> SessionResult {
     tracing::info!(address = %endpoint.local_addr()?, "host is ready for its paired receiver");
     let mut deadline = tokio::time::Instant::now() + INVITATION_TIMEOUT;
@@ -111,6 +128,17 @@ async fn serve_allowed(
         {
             return Ok(());
         }
+        // Retrying a fixed offer cannot repair an external mode switch.
+        // The capture worker has already stopped and released its lease.
+        if let Err(error) = &result
+            && expected_mode.is_some()
+            && let Some(cause) = error.downcast_ref::<VirtualDisplayError>()
+        {
+            if *cause == VirtualDisplayError::InvalidTopology {
+                return Err("The display no longer matches the selected settings. Reconnect with your preferred resolution and scaling.".into());
+            }
+            return Err((*cause).into());
+        }
         if let Some(progress) = progress
             && !*stop.borrow()
             && matches!(
@@ -138,7 +166,7 @@ async fn serve_session(
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
-    expected_mode: Option<DisplayMode>,
+    expected_mode: Option<OfferedMode>,
 ) -> SessionResult<bool> {
     let (mut control_out, mut control_in) = tokio::select! {
         _ = wait_for_stop(stop) => return Ok(false),
@@ -163,7 +191,7 @@ async fn serve_session(
         .await?;
         return Ok(false);
     };
-    if let Err(reason) = check_start(kind, mode, allowed, local, expected_mode) {
+    if let Err(reason) = check_start(kind, mode, allowed, local, expected_mode.map(|m| m.video)) {
         finish_control(&mut control_out, &Control::Rejected { reason }).await?;
         return Ok(false);
     }
@@ -185,13 +213,15 @@ async fn serve_session(
         && (cursor_override.is_none()
             || (cfg!(debug_assertions)
                 && std::env::var("LOCAL_DISPLAY_TRIAL_DEMAND").as_deref() == Ok("1")));
+    let scale = expected_mode.and_then(|m| m.scale);
     let (mut capture, ready) =
-        CaptureWorker::new(kind, mode, local, separate_cursor, demand_refresh)?;
+        CaptureWorker::new(kind, mode, scale, local, separate_cursor, demand_refresh)?;
     // Keep the media stream open through native cleanup, so a graceful stop is
     // visible on the control stream before the receiver sees the media end.
     let mut media = None;
     let mut cursor_stream = None;
     let mut control_output = ControlOutput::default();
+    let mut mode_changed = false;
     let media_result = async {
         let result = tokio::select! {
             _ = wait_for_stop(stop) => return Ok(false),
@@ -446,6 +476,10 @@ async fn serve_session(
             biased;
             _ = wait_for_stop(stop) => true,
             result = controls => { result?; true },
+            _ = watch_mode(display_id, mode, scale), if scale.is_some() => {
+                mode_changed = true;
+                true
+            },
             _ = connection.closed() => false,
             result = acknowledgements, if feedback => { result?; false },
             result = transmission => { result?; false },
@@ -458,8 +492,15 @@ async fn serve_session(
     capture.shutdown().await?;
     let graceful = media_result?;
     if graceful {
-        control_output.flush(&mut control_out).await?;
-        finish_control(&mut control_out, &Control::Stopped {}).await?;
+        let stopped = async {
+            control_output.flush(&mut control_out).await?;
+            finish_control(&mut control_out, &Control::Stopped {}).await
+        }
+        .await;
+        if mode_changed {
+            return Err(VirtualDisplayError::InvalidTopology.into());
+        }
+        stopped?;
     }
     Ok(graceful)
 }
@@ -539,6 +580,67 @@ fn check_start(
     Ok(())
 }
 
+fn mode_matches(mode: DisplayMode, scale: u32, observed: &DisplayObservation) -> bool {
+    matches_geometry(
+        mode,
+        scale,
+        (observed.logical_width, observed.logical_height),
+        (observed.width, observed.height),
+        observed.refresh_hz(),
+    )
+}
+
+// The desktop origin may change independently of the capture format. Accept
+// nominal NTSC refresh rates, but never infer a missing field from the request.
+fn matches_geometry(
+    mode: DisplayMode,
+    scale: u32,
+    logical: (u32, u32),
+    backing: (u32, u32),
+    refresh_hz: Option<f64>,
+) -> bool {
+    backing == (u32::from(mode.width), u32::from(mode.height))
+        && logical.0.checked_mul(scale) == Some(backing.0)
+        && logical.1.checked_mul(scale) == Some(backing.1)
+        && refresh_hz
+            .is_some_and(|hz| (hz * 1000.0 - f64::from(mode.refresh_millihertz)).abs() < 100.0)
+}
+
+// The Quartz change hint is atomic. Read the live bounds off the media and
+// UI threads after a change or as a fallback when notifications are missing.
+// Ignore origin changes and give transient WindowServer states a second read.
+async fn watch_mode(id: u32, mode: DisplayMode, scale: Option<u32>) {
+    use display_platform_macos::display_topology::generation;
+    let Some(scale) = scale else { return };
+    let mut last = None;
+    let mut checked = Instant::now();
+    let mut suspect = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let hint = generation();
+        if !suspect && hint == last && checked.elapsed() < Duration::from_secs(2) {
+            continue;
+        }
+        last = hint;
+        checked = Instant::now();
+        let observed = tokio::task::spawn_blocking(move || DisplayObservation::read(id)).await;
+        if matches!(&observed, Ok(Ok(live)) if mode_matches(mode, scale, live)) {
+            suspect = false;
+        } else if suspect {
+            tracing::warn!(
+                display_id = id,
+                ?mode,
+                scale,
+                ?observed,
+                "extended display mode changed"
+            );
+            return;
+        } else {
+            suspect = true;
+        }
+    }
+}
+
 struct CaptureWorker {
     frames: mpsc::Receiver<VideoFrame>,
     reports: watch::Receiver<HostStatistics>,
@@ -587,6 +689,7 @@ impl CaptureWorker {
     fn new(
         kind: SessionKind,
         mode: DisplayMode,
+        scale: Option<u32>,
         local: bool,
         separate_cursor: bool,
         demand_refresh: bool,
@@ -607,22 +710,45 @@ impl CaptureWorker {
                 let height = u32::from(mode.height);
                 let fps = mode.refresh_millihertz / 1000;
                 let display = match kind {
-                    SessionKind::Extend => match VirtualDisplay::create(width, height, fps) {
-                        Ok(display) => Some(display),
-                        Err(error) => {
-                            let _ = ready_tx.send(Err(error.to_string()));
-                            return if error == VirtualDisplayError::CleanupTimeout {
-                                Err(error)
-                            } else {
-                                Ok(())
-                            };
+                    SessionKind::Extend => {
+                        let created = match scale {
+                            Some(scale) => VirtualDisplay::create_scaled(width, height, fps, scale),
+                            None => VirtualDisplay::create(width, height, fps),
+                        };
+                        match created {
+                            Ok(display) => Some(display),
+                            Err(error) => {
+                                let _ = ready_tx.send(Err(error.to_string()));
+                                return Err(error);
+                            }
                         }
-                    },
+                    }
                     SessionKind::Mirror => None,
                 };
                 let display_id = display
                     .as_ref()
                     .map_or_else(main_display_id, VirtualDisplay::id);
+                if let Some(scale) = scale {
+                    let live = DisplayObservation::read(display_id);
+                    if let Ok(live) = &live {
+                        tracing::info!(
+                            display_id,
+                            scale,
+                            logical_width = live.logical_width,
+                            logical_height = live.logical_height,
+                            backing_width = live.width,
+                            backing_height = live.height,
+                            refresh_hz = live.refresh_hz(),
+                            "macOS display mode"
+                        );
+                    }
+                    if !live.is_ok_and(|live| mode_matches(mode, scale, &live)) {
+                        let failure = VirtualDisplayError::InvalidTopology;
+                        let _ = ready_tx.send(Err(failure.to_string()));
+                        close_display(display)?;
+                        return Err(failure);
+                    }
+                }
                 let shorter_capture_interval = shorter_capture_interval(
                     kind,
                     mode,
@@ -650,6 +776,7 @@ impl CaptureWorker {
                         return close_display(display);
                     }
                 };
+                let mut result = Ok(());
                 if ready_tx
                     .send(Ok((display_id, Arc::downgrade(&capture))))
                     .is_ok()
@@ -661,18 +788,28 @@ impl CaptureWorker {
                         initial_encoder = ?capture.initial_settings(),
                         "macOS sender settings"
                     );
-                    send_frames(
+                    result = send_frames(
                         &capture,
+                        mode,
                         &frames_tx,
                         &reports_tx,
                         &task_stop,
                         &task_keyframe,
                     );
                 }
+                // A mode change can terminate ScreenCaptureKit before the
+                // topology notification arrives. Do not retry the old offer.
+                if !task_stop.load(Ordering::Acquire)
+                    && let Some(scale) = scale
+                    && !DisplayObservation::read(display_id)
+                        .is_ok_and(|live| mode_matches(mode, scale, &live))
+                {
+                    result = Err(VirtualDisplayError::InvalidTopology);
+                }
                 drop(capture);
                 close_display(display)?;
                 tracing::info!(display_id, "capture and display lease released");
-                Ok(())
+                result
             })?;
         Ok((
             Self {
@@ -721,11 +858,12 @@ fn close_display(display: Option<VirtualDisplay>) -> Result<(), VirtualDisplayEr
 
 fn send_frames(
     capture: &Capture,
+    mode: DisplayMode,
     output: &mpsc::Sender<VideoFrame>,
     reports: &watch::Sender<HostStatistics>,
     stop: &AtomicBool,
     keyframe: &AtomicBool,
-) {
+) -> Result<(), VirtualDisplayError> {
     let mut send_queue_waits = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
@@ -739,6 +877,21 @@ fn send_frames(
         }
         match capture.next_frame(CAPTURE_POLL) {
             Ok(Some(frame)) => {
+                if frame.keyframe {
+                    let sample = capture.metrics();
+                    let encoded_width = sample.encoded_width;
+                    let encoded_height = sample.encoded_height;
+                    if (encoded_width, encoded_height) != (mode.width.into(), mode.height.into()) {
+                        tracing::warn!(
+                            encoded_width,
+                            encoded_height,
+                            ?mode,
+                            "unexpected H.264 output"
+                        );
+                        return Err(VirtualDisplayError::InvalidTopology);
+                    }
+                    tracing::info!(encoded_width, encoded_height, "verified H.264 output");
+                }
                 if frame.capture_delay_ns != 0 {
                     delivery_ns += frame.capture_delay_ns;
                     delivery_samples += 1;
@@ -877,11 +1030,30 @@ fn send_frames(
             encode_samples = 0;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_workspace_backing_and_refresh_must_match_the_offer() {
+        let mode = DisplayMode {
+            width: 2560,
+            height: 1440,
+            refresh_millihertz: 60_000,
+        };
+        let points = (1280, 720);
+        let pixels = (2560, 1440);
+        assert!(matches_geometry(mode, 2, points, pixels, Some(59.94)));
+        assert!(matches_geometry(mode, 1, pixels, pixels, Some(60.0)));
+        assert!(!matches_geometry(mode, 2, pixels, pixels, Some(60.0)));
+        assert!(!matches_geometry(mode, 2, points, points, Some(60.0)));
+        assert!(!matches_geometry(mode, 2, points, (0, 0), Some(60.0)));
+        assert!(!matches_geometry(mode, 2, points, pixels, Some(30.0)));
+        assert!(!matches_geometry(mode, 2, points, pixels, None));
+    }
 
     #[test]
     fn capture_slack_is_scoped_to_measured_extended_modes() {

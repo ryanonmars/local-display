@@ -48,6 +48,9 @@ pub struct CaptureMetrics {
     pub output_dependency_skips: u64,
     pub raw_replaced: u64,
     pub recovery_replays: u64,
+    /// Last sync sample's format description, zero before the first sync.
+    pub encoded_width: u32,
+    pub encoded_height: u32,
 }
 
 #[derive(Debug)]
