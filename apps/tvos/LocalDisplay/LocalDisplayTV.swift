@@ -274,8 +274,11 @@ private struct TelevisionPlayback: View {
                 .padding(.top, 28)
                 .onAppear { selected = true }
             } else {
-                Button { controls = true } label: { Color.clear.ignoresSafeArea() }
-                    .buttonStyle(.plain)
+                Button { controls = true } label: {
+                    Color.clear.contentShape(Rectangle()).ignoresSafeArea()
+                }
+                    .buttonStyle(PlaybackControlsButtonStyle())
+                    .focusEffectDisabled()
                     .accessibilityLabel("Show session controls")
                     .focused($videoFocused)
                     .onAppear { videoFocused = true }
@@ -293,5 +296,13 @@ private struct TelevisionPlayback: View {
         .onPlayPauseCommand { controls.toggle() }
         .onExitCommand { controls.toggle() }
         .preferredColorScheme(.dark)
+    }
+}
+
+private struct PlaybackControlsButtonStyle: ButtonStyle {
+    // A focused system button can paint its background over the entire video.
+    // Keep the remote input target invisible and let the real controls highlight.
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
     }
 }
