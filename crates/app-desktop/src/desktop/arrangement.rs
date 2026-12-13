@@ -631,6 +631,14 @@ impl Desktop {
         cx.notify();
     }
 
+    pub(super) fn current_workspace(&self) -> Option<(u32, u32)> {
+        self.arrangement
+            .screens
+            .iter()
+            .find(|screen| screen.remote)
+            .map(|s| (s.width as u32, s.height as u32))
+    }
+
     pub(super) fn arrangement_page(
         &self,
         p: Palette,
@@ -667,7 +675,7 @@ impl Desktop {
         } else if layout.screens.iter().any(|screen| screen.mirrors.is_some()) {
             "Turn off mirroring to arrange displays."
         } else if layout.screens.iter().any(|screen| screen.remote) {
-            "This layout needs Display Settings."
+            "This arrangement cannot be moved safely."
         } else if cfg!(target_os = "macos") {
             "Extend your desktop to arrange a display."
         } else {
@@ -706,27 +714,30 @@ impl Desktop {
                     .items_center()
                     .gap_2()
                     .flex_shrink_0()
-                    .when(preview, |header| header.child(
-                        detail("Design preview", p)
-                            .px_2()
-                            .py_1()
-                            .rounded(px(design::RADIUS))
-                            .bg(p.elevated),
-                    ))
-                    .when(cfg!(target_os = "macos") && !preview, |header| {
+                    .when(preview, |header| {
+                        header.child(
+                            detail("Design preview", p)
+                                .px_2()
+                                .py_1()
+                                .rounded(px(design::RADIUS))
+                                .bg(p.elevated),
+                        )
+                    })
+                    .when(!preview && !layout.applying && !layout.pending, |header| {
                         #[cfg(target_os = "macos")]
-                        let header = header.child(design::button(
-                            "native-display-settings",
-                            "Display Settings…",
-                            p,
-                            Button::Quiet,
-                            cx,
-                            |view, _, cx| {
-                                view.notice = (!display_platform_macos::display_topology::open_display_settings())
-                                    .then(|| ("Display Settings could not be opened.".into(), true));
-                                cx.notify();
-                            },
-                        ));
+                        if let Some(host) = self.hosting()
+                            && host.read(cx).displayed().is_some()
+                            && (layout.live_mirror || selected.is_some_and(|screen| screen.remote))
+                        {
+                            return header.child(design::button(
+                                "display-settings",
+                                "Display settings…",
+                                p,
+                                Button::Quiet,
+                                cx,
+                                |view, _, cx| view.open_display_settings(cx),
+                            ));
+                        }
                         header
                     }),
             );

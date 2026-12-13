@@ -1,3 +1,4 @@
+mod display_settings;
 mod pair_view;
 mod preview;
 mod session_rows;
@@ -11,7 +12,7 @@ use super::{
     },
     design_preview, desktop_os, known_platform, motion, pairing, relevant,
 };
-use display_core::config::{Appearance, DISPLAY_REFRESH_RATES, DISPLAY_RESOLUTIONS};
+use display_core::config::Appearance;
 use display_discovery::OperatingSystem;
 use display_protocol::{DisplayMode, SessionKind};
 use gpui::{
@@ -349,7 +350,11 @@ impl Desktop {
             .track_focus(&self.modal_focus)
             .tab_group()
             .w_full()
-            .max_w(px(448.))
+            .max_w(px(if matches!(modal, Dialog::Connect(_)) {
+                492.
+            } else {
+                448.
+            }))
             .max_h_full()
             .overflow_y_scroll()
             .shadow_lg()
@@ -920,78 +925,6 @@ impl Desktop {
             )
     }
 
-    fn connection_dialog(&self, pin: Pin, p: Palette, cx: &Context<Self>) -> Div {
-        let cancel = button(
-            "cancel-connection",
-            "Cancel",
-            p,
-            Button::Quiet,
-            cx,
-            |view, window, cx| view.close_dialog(window, cx),
-        );
-        let Some(device) = self.trusted.get(&pin) else {
-            return panel(p)
-                .child(title("Connect to display"))
-                .child(detail("This device is no longer trusted.", p))
-                .child(div().flex().justify_end().child(cancel));
-        };
-        let available = self.available.get(&pin);
-        let mobile = available.is_some_and(|peer| peer.os.is_mobile());
-        let busy = self.session_busy(cx);
-        let copy = match self.kind {
-            SessionKind::Extend => "Move apps and windows onto the other computer’s display.",
-            SessionKind::Mirror => "Show a copy of your main display on the other computer.",
-        };
-        let availability = if available.is_none() {
-            Some("This device is offline.")
-        } else if !available.is_some_and(|peer| peer.can_receive) {
-            Some("This device can’t act as a display.")
-        } else if busy {
-            Some("Disconnect the current display before sharing again.")
-        } else {
-            None
-        };
-
-        panel(p)
-            .gap_2()
-            .child(title(host_action(self.kind)))
-            .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false, Some(true)))
-            .child(design::grouped_surface(
-                [
-                    design::settings_row("Mode", None, p)
-                        .child(self.mode_control(p, cx, self.kind, false)),
-                    design::settings_row("Resolution", None, p)
-                        .child(self.resolution_control(p, cx, self.mode, false, mobile)),
-                    design::settings_row("Refresh rate", None, p)
-                        .child(self.refresh_control(p, cx, self.mode, false)),
-                ],
-                p,
-            ))
-            .child(detail(copy, p))
-            .when_some(availability, |form, message| {
-                form.child(detail(message, p).text_color(p.warning))
-            })
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .items_center()
-                    .pt_2()
-                    .child(cancel)
-                    .when(availability.is_none(), |row| {
-                        row.child(button(
-                            "start-connection",
-                            host_action(self.kind),
-                            p,
-                            Button::Primary,
-                            cx,
-                            move |view, _, cx| view.connect(pin, cx),
-                        ))
-                    }),
-            )
-    }
-
     fn incoming_display_dialog(&self, p: Palette, cx: &Context<Self>) -> Div {
         let Some((offer, _)) = &self.incoming else {
             return div();
@@ -1050,144 +983,5 @@ impl Desktop {
                         |view, _, cx| view.answer_offer(true, cx),
                     )),
             )
-    }
-
-    fn mode_control(
-        &self,
-        p: Palette,
-        cx: &Context<Self>,
-        selected: SessionKind,
-        persist: bool,
-    ) -> Div {
-        design::segments(p).children(
-            [SessionKind::Extend, SessionKind::Mirror]
-                .into_iter()
-                .enumerate()
-                .map(|(i, kind)| {
-                    let control = design::segment(("kind", i), p, kind == selected)
-                        .when(!persist, |control| {
-                            control.child(icon(
-                                if kind == SessionKind::Extend {
-                                    "extend"
-                                } else {
-                                    "mirror"
-                                },
-                                if kind == selected { p.accent } else { p.muted },
-                                15.,
-                            ))
-                        })
-                        .child(mode_label(kind));
-                    let control = design::tooltip(
-                        control,
-                        if kind == SessionKind::Extend {
-                            "Use the receiver as additional desktop space"
-                        } else {
-                            "Show a copy of the host’s main display"
-                        },
-                        p,
-                    );
-                    on_activate(control, cx, move |view, _, cx| {
-                        if persist {
-                            let mut candidate = view.config.clone();
-                            candidate.default_kind = kind;
-                            view.apply_config(candidate, cx);
-                        } else {
-                            view.kind = kind;
-                            cx.notify();
-                        }
-                    })
-                }),
-        )
-    }
-
-    fn resolution_control(
-        &self,
-        p: Palette,
-        cx: &Context<Self>,
-        mode: DisplayMode,
-        persist: bool,
-        mobile: bool,
-    ) -> Div {
-        let names = [
-            ("720p", "1280 × 720"),
-            ("1080p", "1920 × 1080"),
-            ("1440p", "2560 × 1440"),
-            ("4K", "3840 × 2160"),
-        ];
-        let choices = DISPLAY_RESOLUTIONS
-            .into_iter()
-            .zip(names)
-            .enumerate()
-            .filter(|(_, ((width, height), _))| {
-                !mobile
-                    || display_receiver::supports_standard_mobile_mode(DisplayMode {
-                        width: *width,
-                        height: *height,
-                        refresh_millihertz: mode.refresh_millihertz,
-                    })
-            });
-        design::segments(p).children(choices.map(|(i, ((width, height), (label, description)))| {
-            let control = design::segment(
-                ("resolution", i),
-                p,
-                (mode.width, mode.height) == (width, height),
-            )
-            .child(label);
-            on_activate(
-                design::tooltip(control, description, p),
-                cx,
-                move |view, _, cx| {
-                    view.change_display_mode(persist, cx, |mode| DisplayMode {
-                        width,
-                        height,
-                        ..mode
-                    });
-                },
-            )
-        }))
-    }
-
-    fn refresh_control(
-        &self,
-        p: Palette,
-        cx: &Context<Self>,
-        mode: DisplayMode,
-        persist: bool,
-    ) -> Div {
-        design::segments(p).children(DISPLAY_REFRESH_RATES.into_iter().enumerate().map(
-            |(i, refresh_millihertz)| {
-                let control = design::segment(
-                    ("refresh", i),
-                    p,
-                    mode.refresh_millihertz == refresh_millihertz,
-                )
-                .child(refresh(DisplayMode {
-                    refresh_millihertz,
-                    ..mode
-                }));
-                on_activate(control, cx, move |view, _, cx| {
-                    view.change_display_mode(persist, cx, |mode| DisplayMode {
-                        refresh_millihertz,
-                        ..mode
-                    });
-                })
-            },
-        ))
-    }
-
-    fn change_display_mode(
-        &mut self,
-        persist: bool,
-        cx: &mut Context<Self>,
-        change: impl FnOnce(DisplayMode) -> DisplayMode,
-    ) {
-        if persist {
-            let mut candidate = self.config.clone();
-            candidate.default_mode = change(candidate.default_mode);
-            self.apply_config(candidate, cx);
-        } else {
-            self.mode = change(self.mode);
-            cx.notify();
-        }
     }
 }

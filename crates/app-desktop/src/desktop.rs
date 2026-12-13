@@ -7,6 +7,7 @@ mod design;
 mod design_preview;
 #[cfg(target_os = "macos")]
 mod hosting;
+mod modes;
 mod motion;
 mod pairing;
 #[cfg(any(target_os = "macos", test))]
@@ -83,6 +84,7 @@ struct Desktop {
     #[cfg(target_os = "macos")]
     display_watch: Option<arrangement_sync::Watch>,
     kind: SessionKind,
+    modes: modes::Editor,
     receive_session: bool,
     incoming: Option<(DisplayOffer, tokio::sync::oneshot::Sender<OfferReply>)>,
     incoming_generation: u64,
@@ -173,6 +175,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             display_watch: None,
             kind: config.default_kind,
+            modes: modes::Editor::new(&config, use_services),
             receive_session: cfg!(windows),
             incoming: None,
             incoming_generation: 0,
@@ -213,6 +216,15 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             if let Some(hosting) = this.hosting() {
                 cx.observe(&hosting, |view, _, cx| {
+                    if view.page == Page::Arrangement
+                        && let Some(pin) = view.destination
+                        && matches!(
+                            view.peer_session(pin, cx),
+                            Some(receiver::PeerSession::Failed(_))
+                        )
+                    {
+                        view.page = Page::Displays;
+                    }
                     view.sync_displays(cx);
                     view.record_latest_report(cx);
                     cx.notify();
@@ -331,6 +343,14 @@ impl Desktop {
                                         available = available.len(),
                                         "authenticated discovery changed"
                                     );
+                                }
+                                if let Some(Dialog::Connect(pin)) = view.dialog
+                                    && view.modes.active.is_none()
+                                    && let Some(peer) = available.get(&pin)
+                                {
+                                    view.modes.receiver = modes::profile(peer);
+                                    view.modes.draft =
+                                        view.modes.draft.for_receiver(view.modes.receiver);
                                 }
                                 view.available = available;
                                 view.reload_trust(cx);
@@ -792,6 +812,13 @@ impl Desktop {
             let Some(hosting) = self.hosting().filter(|view| !view.read(cx).busy()) else {
                 return;
             };
+            let profile = modes::profile(available);
+            if self.modes.receiver != profile {
+                self.modes.receiver = profile;
+                self.modes.draft = self.modes.draft.for_receiver(profile);
+                cx.notify();
+                return;
+            }
             hosting.update(cx, |host, cx| {
                 host.set_receiver(
                     hosting::RemoteReceiver {
@@ -799,7 +826,9 @@ impl Desktop {
                         label: trusted.label.clone(),
                         name: trusted.name.clone(),
                         addresses: available.addresses.clone(),
-                        mode: self.mode,
+                        profile,
+                        choice: self.modes.draft,
+                        defaults: self.modes.defaults,
                     },
                     cx,
                 );
@@ -869,9 +898,12 @@ impl Desktop {
                 return;
             }
             #[cfg(target_os = "macos")]
-            if arrangement_sync::forget(pin).is_err() {
+            if arrangement_sync::forget(pin)
+                .and(modes::forget(pin))
+                .is_err()
+            {
                 self.notice = Some((
-                    "Device forgotten. Its display position could not be removed.".into(),
+                    "Device forgotten. Its display preferences could not be removed.".into(),
                     true,
                 ));
             }

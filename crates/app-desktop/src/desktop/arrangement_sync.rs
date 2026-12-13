@@ -145,7 +145,7 @@ impl Observer {
                 } else if self.attempted != Some(lease) {
                     // Replaying on every refresh would fight changes made by
                     // the user in System Settings. Never retry a rejected move.
-                    match self.store.with(|store| store.lookup(&key)) {
+                    match self.store.with(|store| store.restore(&key)) {
                         Ok(Some((x, y))) if origin != (x, y) => {
                             match topology::move_extension(&snapshot, id, x, y) {
                                 Ok(live) => snapshot = live,
