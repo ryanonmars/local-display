@@ -33,6 +33,11 @@ use tokio::{
 const CAPTURE_POLL: Duration = Duration::from_millis(100);
 const START_TIMEOUT: Duration = Duration::from_secs(20);
 const VIDEO_TIMEOUT: Duration = Duration::from_secs(2);
+// A paused receiver can outlast a QUIC keepalive period. On the receipt
+// path the three native reservations stay occupied, so the sender retains
+// only the newest unencoded update while waiting. Never extend this budget
+// after writing, while waiting for previous tickets, or for legacy peers.
+const FEEDBACK_TIMEOUT: Duration = Duration::from_secs(5);
 const INVITATION_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub async fn serve(
@@ -279,7 +284,10 @@ async fn serve_session(
                         None => input.insert(connection.accept_video().await?),
                     };
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(sequence.read(stream).await?)
-                }).await??;
+                }).await.map_err(|_| {
+                    tracing::warn!(frame_id, sync, path = ?connection.path_metrics(), "decoder feedback deadline expired");
+                    "decoder feedback deadline expired"
+                })??;
                 tracing::trace!(frame_id, sync, ?outcome, receipt_ns = monotonic_ns(), "host decoder receipt");
                 guard.observe(sync, outcome)?;
                 if !guard.awaiting_sync() {
@@ -308,7 +316,10 @@ async fn serve_session(
                     .then(|| ticks.checked_sub(frame.captured_ns))
                     .flatten();
                 let start = Instant::now();
-                timeout(VIDEO_TIMEOUT, write_frame(video, &frame)).await??;
+                let budget = if feedback { FEEDBACK_TIMEOUT } else { VIDEO_TIMEOUT };
+                let deadline = tokio::time::Instant::from_std(start + budget);
+                tokio::time::timeout_at(deadline, write_frame(video, &frame)).await
+                    .map_err(|_| "media write deadline expired")??;
                 let elapsed = start.elapsed();
                 if let Some((stream, connection_blocked, grants)) = credit {
                     let after = connection.flow_control_counts();
@@ -321,7 +332,7 @@ async fn serve_session(
                     );
                 }
                 if feedback {
-                    tickets.try_send((frame.captured_ns, frame.keyframe, tokio::time::Instant::now() + VIDEO_TIMEOUT))?;
+                    tickets.try_send((frame.captured_ns, frame.keyframe, deadline))?;
                 } else if let Some(capture) = native_capture.upgrade() {
                     capture.write_completed(frame.keyframe, false);
                 }
