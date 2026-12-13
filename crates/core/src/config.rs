@@ -12,9 +12,9 @@ const CONFIG_VERSION: u16 = 1;
 const MAX_CONFIG_BYTES: u64 = 4096;
 const MAX_DEVICE_NAME_BYTES: usize = 63;
 
-pub const DISPLAY_RESOLUTIONS: [(u16, u16); 4] =
-    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
-pub const DISPLAY_REFRESH_RATES: [u32; 2] = [30_000, 60_000];
+pub use display_protocol::{
+    REFRESH_RATES as DISPLAY_REFRESH_RATES, STANDARD_RESOLUTIONS as DISPLAY_RESOLUTIONS,
+};
 
 pub fn supports_desktop_mode(mode: DisplayMode) -> bool {
     mode.matches_presets(&DISPLAY_RESOLUTIONS, &DISPLAY_REFRESH_RATES)

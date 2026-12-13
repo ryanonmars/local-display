@@ -36,6 +36,14 @@ pub struct DisplayMode {
     pub refresh_millihertz: u32,
 }
 
+/// Common offers. Desktop receivers support the full standard list; mobile
+/// receivers support its first three entries. These are encoded pixels, never
+/// the logical size of the desktop or a request to change a physical monitor.
+pub const STANDARD_RESOLUTIONS: [(u16, u16); 4] =
+    [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
+pub const TABLET_EXTENSIONS: [(u16, u16); 3] = [(1600, 1200), (2048, 1536), (2732, 2048)];
+pub const REFRESH_RATES: [u32; 2] = [30_000, 60_000];
+
 impl DisplayMode {
     /// Match a local preset list that supports every combination of dimensions
     /// and refresh rates. A backend cannot override the wire allocation limits.
