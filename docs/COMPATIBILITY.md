@@ -1,5 +1,18 @@
 # Compatibility
 
+## Retained baseline
+
+| Configuration | Evidence |
+| --- | --- |
+| Apple Silicon macOS 0.1.0 (3) host | Signed and notarized public release. Apple hardware evidence covers hosting with Extend, Mirror, display placement, independent cursor, HiDPI scaling, and lease cleanup. |
+| macOS receiver | Native same-Mac loopback exercised real captured desktop content, Extend, Mirror, and cleanup. Separate-Mac receiver performance remains unqualified. |
+| iPhone and iPad 0.1.0 (5) | Physical Apple mobile pairing, trusted reconnection and reception verified. Wi-Fi and IP-capable wired playback were exercised on tested routes. Retain the internal TestFlight build for everyday use. |
+| Windows 11 x64 receiver | Earlier native and physical receiver verification. The current build still needs native and physical retesting. |
+
+Earlier tests include 720p, 1080p, and 1440p at 60 Hz and native iPad Extend at 2732 × 2048 encoded pixels with 1366 × 1024 logical points. Actual cadence varies with source activity, device, and network. Mobile receiving requires the app to stay in the foreground. Wireless coexistence, discovery delay, and recovery after sleep or sustained interruption remain limitations to check during everyday use. [Mobile guide](IOS.md) · [Windows handoff](WINDOWS.md)
+
+## Engineering evidence by development pass
+
 Each claim below lists its evidence. Compilation verifies a target artifact. Native runtime verification requires running on the operating system. Physical verification requires the relevant GPU, displays, machines and cables.
 
 | Work item | macOS arm64 | macOS Intel | Windows x64 |

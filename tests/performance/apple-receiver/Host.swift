@@ -15,7 +15,8 @@ struct Usage: LocalizedError {
     init(_ message: String) { self.message = message }
 }
 
-private func runProbe(layer: CAMetalLayer, surface: MobileVideoPipeline? = nil, finish: @escaping (String, Bool) -> Void) {
+private func runProbe(layer: CAMetalLayer, surface: MobileVideoPipeline? = nil,
+                      finish: @escaping (String, Bool) -> Void) {
     let args = CommandLine.arguments
     do {
         guard let stageIndex = args.firstIndex(of: "--stage"),
@@ -26,19 +27,34 @@ private func runProbe(layer: CAMetalLayer, surface: MobileVideoPipeline? = nil, 
               let stage = Stage(rawValue: args[stageIndex + 1]),
               let device = MTLCreateSystemDefaultDevice()
         else { throw Usage("Supply --stage decode|present|surface and --height 720|1080|1440 on a Metal device.") }
+        func integerOption(_ option: String, default value: Int, allowed: ClosedRange<Int>) throws -> Int {
+            guard let index = args.firstIndex(of: option) else { return value }
+            guard args.indices.contains(index + 1), let selected = Int(args[index + 1]), allowed.contains(selected)
+            else { throw Usage("\(option) must be between \(allowed.lowerBound) and \(allowed.upperBound).") }
+            return selected
+        }
+        let seconds = try integerOption("--seconds", default: 10, allowed: 5...120)
+        let layerHeight = try integerOption("--drawable-height", default: height, allowed: 720...2160)
+        let paired = args.contains("--paired-arrivals")
+        guard stage != .decode || !paired else { throw Usage("Paired arrivals require presentation.") }
+        if args.contains("--drawable-height"), stage != .present {
+            throw Usage("Set --drawable-height only for the direct Metal presentation stage.")
+        }
         let directory: URL
         if let index = args.firstIndex(of: "--fixtures"), args.indices.contains(index + 1) {
             directory = URL(fileURLWithPath: args[index + 1], isDirectory: true)
         } else {
             directory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         }
+        let fixture = ArrivalFixture(seconds: seconds, paired: paired)
         layer.device = device
         layer.pixelFormat = .bgra8Unorm
-        layer.drawableSize = CGSize(width: width, height: height)
+        layer.drawableSize = CGSize(width: layerHeight * 16 / 9, height: layerHeight)
         layer.maximumDrawableCount = 3
         DispatchQueue(label: "LocalDisplay.ReceiverBench", qos: .userInitiated).async {
             do {
-                let result = try benchmark(stage: stage, width: width, height: height, layer: layer, fixtures: directory, surface: surface)
+                let result = try benchmark(stage: stage, width: width, height: height, layer: layer, fixtures: directory,
+                                           surface: surface, seconds: seconds, fixture: fixture)
                 let data = try JSONSerialization.data(withJSONObject: result, options: [.sortedKeys])
                 DispatchQueue.main.async { finish(String(decoding: data, as: UTF8.self), true) }
             } catch {
@@ -163,7 +179,8 @@ final class BenchScreen: UIViewController {
             label.backgroundColor = .systemBackground
             self.view.addSubview(label)
             UIApplication.shared.isIdleTimerDisabled = false
-            let url = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let reportDirectory = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            let url = reportDirectory
                 .appendingPathComponent("receiver-benchmark.json")
             do { try result.write(to: url, atomically: true, encoding: .utf8) }
             catch { print("Could not export result: \(error)") }

@@ -604,6 +604,19 @@ mod tests {
         assert_eq!(result.unwrap(), (WINDOWS, None));
     }
 
+    #[test]
+    fn retired_receiver_code_is_rejected_without_reassigning_active_codes() {
+        for platform in [MAC, WINDOWS, TABLET] {
+            assert_eq!(Availability::decode(&platform.encode()).unwrap(), platform);
+        }
+        let mut advertisement = TABLET.encode();
+        advertisement[2] = 5;
+        assert!(matches!(
+            Availability::decode(&advertisement),
+            Err(TransportError::PresenceProtocol)
+        ));
+    }
+
     #[tokio::test]
     async fn authenticated_reachability_rejects_another_certificate_and_revocation() {
         let known = Identity::generate().unwrap();

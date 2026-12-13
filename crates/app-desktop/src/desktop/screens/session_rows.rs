@@ -4,6 +4,10 @@ use std::time::Duration;
 
 impl Desktop {
     pub(in crate::desktop) fn session_busy(&self, cx: &Context<Self>) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.live.is_some() && display_platform_macos::updater::status().installing {
+            return true;
+        }
         if self.incoming.is_some() {
             return true;
         }

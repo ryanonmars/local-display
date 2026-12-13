@@ -1,6 +1,6 @@
 # iPhone and iPad receiver
 
-Local Display for iOS and iPadOS is a foreground receiver. An updated Mac starts an extended or mirrored desktop over the local network. The first build accepts 720p, 1080p, and 1440p at 30 or 60 Hz. The receiver preserves aspect ratio through orientation changes. macOS continues to own display arrangement, logical sizing, and capture.
+Local Display for iOS and iPadOS is a foreground receiver. Use macOS 0.1.0 (3) and the official **Local Display 0.1.0 (5)** internal TestFlight build for everyday use. An eligible Mac can extend or mirror its desktop over the local network. The receiver preserves aspect ratio through orientation changes. macOS owns display arrangement, logical sizing, and capture.
 
 ## Build locally
 
@@ -46,7 +46,7 @@ The initial transport uses IPv4 QUIC for presence and streaming, as on the curre
 
 ## Internal TestFlight
 
-Build 0.1.0 (2) has reached **Testing** in the **Personal Testing** internal group. Open TestFlight using the invited Apple Account and update **Local Display**. Apple Silicon Mac availability is off for the app and for this TestFlight group. The build's export declaration identifies standard cryptography implemented by the app. Distribution is scoped to personal internal testing. Keep the source plist's encryption declaration unset until a reusable value is independently established.
+Keep **Local Display 0.1.0 (5)** in TestFlight on both devices. It uses bundle ID `com.ryanpoelker.localdisplay.mobile` and was verified in **Testing** for the **Personal Testing** internal group. Open TestFlight using the invited Apple Account and check the build number before removing development or diagnostic apps. Apple Silicon Mac availability is off. The build's export declaration covers standard cryptography implemented by the app.
 
 Prepare distribution only after real physical discovery, pairing, extended and mirrored playback, statistics, and clean disconnection pass. Keep the development provisioning result distinct from registration of an explicit App Store bundle ID.
 

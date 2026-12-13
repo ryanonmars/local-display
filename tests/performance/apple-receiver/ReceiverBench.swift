@@ -107,6 +107,7 @@ private final class Presentation {
     var outputs = [Output]()
     var gpuTimes = [Double]()
     var gpuErrors = 0
+    var acquisitionTimes = [Double]()
     let gpu = DispatchSemaphore(value: 1)
     let callbacks = DispatchGroup()
     var misses = 0
@@ -149,8 +150,10 @@ private final class Presentation {
         var committed = false
         defer { if !committed { gpu.signal() } }
         let planes = try textures()
+        let acquireStart = measured ? CACurrentMediaTime() : 0
         guard let drawable = layer.nextDrawable(), let command = queue.makeCommandBuffer()
         else { if measured { misses += 1 }; return }
+        if measured { acquisitionTimes.append(CACurrentMediaTime() - acquireStart) }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = drawable.texture
         pass.colorAttachments[0].loadAction = .dontCare
@@ -197,8 +200,10 @@ private final class Presentation {
 }
 
 func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtures: URL,
-               surface: MobileVideoPipeline?) throws -> [String: Any] {
-    let warmup = 60, measured = 600
+               surface: MobileVideoPipeline?, seconds: Int, fixture: ArrivalFixture) throws -> [String: Any] {
+    let warmup = fixture.firstMeasured, measured = fixture.offsets.count - warmup
+    var measuredUsage = rusage()
+    let rssAtStart = getrusage(RUSAGE_SELF, &measuredUsage) == 0 ? measuredUsage.ru_maxrss : 0
     var output = [Output]()
     var calls = [Double]()
     var wake = [Double]()
@@ -226,10 +231,10 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
     let initialThermal = ProcessInfo.processInfo.thermalState.rawValue
     let epoch = CACurrentMediaTime() + 0.1
     #if LOCAL_DISPLAY_RECEIVER_BENCH
-    ReceiverSurfaceProbe.shared.prepare(epoch: epoch, firstFrame: warmup)
+    ReceiverSurfaceProbe.shared.prepare(epoch: epoch, fixture: fixture)
     #endif
-    for frame in 0..<(warmup + measured) {
-        let deadline = epoch + Double(frame) / 60
+    for (frame, offset) in fixture.offsets.enumerated() {
+        let deadline = epoch + offset
         let delay = deadline - CACurrentMediaTime()
         if delay > 0 { Thread.sleep(forTimeInterval: delay) }
         let now = CACurrentMediaTime()
@@ -263,8 +268,12 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
         }
     }
     var result: [String: Any] = ["stage": stage.rawValue, "width": width, "height": height, "target_hz": 60,
-                                "warmup": warmup, "offered": measured, "wake_lateness": summary(wake),
+                                "warmup": warmup, "offered": measured, "seconds": seconds,
+                                "arrival_pattern": fixture.pattern,
+                                "wake_lateness": summary(wake),
                                 "stage_call": summary(calls)]
+    result["resident_peak_at_start_bytes"] = rssAtStart
+    if getrusage(RUSAGE_SELF, &measuredUsage) == 0 { result["resident_peak_bytes"] = measuredUsage.ru_maxrss }
     result["thermal_initial"] = initialThermal
     result["thermal_final"] = ProcessInfo.processInfo.thermalState.rawValue
     #if LOCAL_DISPLAY_RECEIVER_BENCH
@@ -293,16 +302,34 @@ func benchmark(stage: Stage, width: Int, height: Int, layer: CAMetalLayer, fixtu
             result["gpu_execution"] = summary(render.gpuTimes)
             result["gpu_errors"] = render.gpuErrors
             result["unshown_drawables"] = render.outputs.count - output.count
+            result["missing_presentation_callbacks"] = render.acquisitionTimes.count - render.outputs.count
         }
         result["drained"] = drained
         result["admission_misses"] = render.misses
+        result["submitted"] = render.acquisitionTimes.count
+        result["drawable_acquisition"] = summary(render.acquisitionTimes)
+        result["drawable_width"] = Int(layer.drawableSize.width)
+        result["drawable_height"] = Int(layer.drawableSize.height)
     }
-    result["outputs"] = output.count
-    result["source_deadline_to_output"] = summary(output.map { $0.time - $0.deadline })
-    let ordered = output.sorted { $0.time < $1.time }
+    // Count the first actual presentation of each synthetic source frame.
+    let earliest = Dictionary(grouping: output, by: \.frame).values.compactMap { frames in
+        frames.min { $0.time < $1.time }
+    }
+    let ordered = earliest.sorted { $0.time < $1.time }
+    result["outputs"] = ordered.count
+    result["unique_output_fps"] = Double(ordered.count) / Double(seconds)
+    result["duplicate_outputs"] = output.count - ordered.count
+    result["source_deadline_to_output"] = summary(ordered.map { $0.time - $0.deadline })
     result["offer_to_output"] = summary(ordered.map { $0.time - $0.deadline - wake[$0.frame - warmup] })
     let pairs = zip(ordered, ordered.dropFirst())
     result["output_gap"] = summary(pairs.map { $1.time - $0.time })
+    if stage != .decode {
+        // An estimate of refresh slots holding the previous image. The actual
+        // number of repeated HDMI frames is not exposed by Metal.
+        result["estimated_held_refresh_slots"] = pairs.reduce(0) {
+            $0 + max(0, Int((($1.1.time - $1.0.time) * 60).rounded()) - 1)
+        }
+    }
     result["longest_gaps"] = pairs.sorted { a, b in
         a.1.time - a.0.time > b.1.time - b.0.time
     }.prefix(5).map { previous, next in

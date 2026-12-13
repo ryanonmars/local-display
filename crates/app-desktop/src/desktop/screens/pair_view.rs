@@ -284,7 +284,7 @@ impl Desktop {
                 Phase::Failed,
                 pairing_summary(
                     "Local network access blocked",
-                    "Allow Local Display in System Settings → Privacy & Security → Local Network, then reopen Add Device.",
+                    "Allow this app in System Settings → Privacy & Security → Local Network, then reopen Add Device.",
                     p,
                 ),
                 actions,

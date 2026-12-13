@@ -200,7 +200,7 @@ final class ReceiverModel {
             ? ReceiverAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
             : .system
         automaticAcceptance = preview == nil && defaults.bool(forKey: Keys.autoAccept)
-        let defaultName = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        let defaultName = MobileEngine.defaultName
         displayName = preview == nil ? defaults.string(forKey: Keys.name) ?? defaultName : defaultName
         if let preview { loadPreview(preview) }
     }

@@ -9,7 +9,9 @@ targetTemplates:
     sources:
       - Host.swift
       - ReceiverBench.swift
+      - ArrivalFixture.swift
       - ../../../apps/ios/LocalDisplay/Video/FramePacingTrace.swift
+      - ../../../apps/ios/LocalDisplay/Video/MobileCursor.swift
       - ../../../apps/ios/LocalDisplay/Video/MobileVideoPipeline.swift
       - ../../../apps/ios/LocalDisplay/Video/MobileVideo.metal
     settings:
@@ -19,22 +21,24 @@ targetTemplates:
         PRODUCT_BUNDLE_IDENTIFIER: com.ryanpoelker.localdisplay.receiverbench
         MARKETING_VERSION: "1.0"
         CURRENT_PROJECT_VERSION: 1
+  Surface:
+    sources:
+      - ProductionSurface.swift
+      - ../../../apps/ios/LocalDisplay/Video/MobileReceiverView.swift
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: LOCAL_DISPLAY_RECEIVER_BENCH
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
 targets:
   MacReceiverBench:
     templates: [Probe]
     platform: macOS
   PhoneReceiverBench:
-    templates: [Probe]
+    templates: [Probe, Surface]
     platform: iOS
-    sources:
-      - ProductionSurface.swift
-      - ../../../apps/ios/LocalDisplay/Video/MobileCursor.swift
-      - ../../../apps/ios/LocalDisplay/Video/MobileReceiverView.swift
     settings:
       base:
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS: LOCAL_DISPLAY_RECEIVER_BENCH
         TARGETED_DEVICE_FAMILY: "1,2"
         INFOPLIST_FILE: Refresh.plist
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight UIInterfaceOrientationPortraitUpsideDown"

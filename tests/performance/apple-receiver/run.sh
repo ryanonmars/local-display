@@ -2,8 +2,10 @@
 # Run from an unlocked graphical session, with other benchmarks stopped.
 # Mac: ./run.sh mac FIXTURE_DIR
 # Physical iPhone: DEVELOPMENT_TEAM=TEAM ./run.sh DEVICE_UDID FIXTURE_DIR
+# Set BENCH_SECONDS to change sample duration or BENCH_PAIRED_ARRIVALS=1
+# to test short bursts in presentation stages.
 # Set BENCH_HEIGHTS or BENCH_STAGES to run selected trials, e.g. BENCH_STAGES=surface.
-# For the phone surface stage, set BENCH_CURSOR_OVERLAY=1, BENCH_TWO_DRAWABLES=1,
+# For the surface stage, set BENCH_CURSOR_OVERLAY=1, BENCH_TWO_DRAWABLES=1,
 # or BENCH_IMMEDIATE_DRAW=1 for isolated A/B trials. BENCH_REFRESH=60 or
 # 120 holds a display link for the probe. BENCH_REFRESH=motion exercises
 # the idle-expiring path instead. Input is always 60 Hz.
@@ -43,17 +45,29 @@ else
     done
 fi
 
-read -r -a heights <<< "${BENCH_HEIGHTS:-720 1080 1440}"
+default_heights="720 1080 1440"
 default_stages="decode present"
 if [[ $device != mac ]]; then default_stages+=" surface"; fi
+read -r -a heights <<< "${BENCH_HEIGHTS:-$default_heights}"
 read -r -a stages <<< "${BENCH_STAGES:-$default_stages}"
+seconds="${BENCH_SECONDS:-10}"
+if [[ ! $seconds =~ ^[1-9][0-9]*$ ]] || (( seconds < 5 || seconds > 120 )); then
+    echo "BENCH_SECONDS must be an integer between 5 and 120" >&2
+    exit 2
+fi
 for height in "${heights[@]}"; do
     for stage in "${stages[@]}"; do
         if [[ $device == mac ]]; then
             "$build/Build/Products/Release/MacReceiverBench.app/Contents/MacOS/MacReceiverBench" \
-                --fixtures "$fixtures" --height "$height" --stage "$stage"
+                --fixtures "$fixtures" --height "$height" --stage "$stage" --seconds "$seconds"
         else
-            flags=(--stage "$stage" --height "$height" --exit-after-report)
+            flags=(--stage "$stage" --height "$height" --seconds "$seconds" --exit-after-report)
+            if [[ $stage == present && -n "${BENCH_DRAWABLE_HEIGHT:-}" ]]; then
+                flags+=(--drawable-height "$BENCH_DRAWABLE_HEIGHT")
+            fi
+            if [[ $stage != decode && ${BENCH_PAIRED_ARRIVALS:-0} == 1 ]]; then
+                flags+=(--paired-arrivals)
+            fi
             if [[ $stage == surface ]]; then
                 [[ ${BENCH_CURSOR_OVERLAY:-0} == 1 ]] && flags+=(--cursor-overlay)
                 [[ ${BENCH_TWO_DRAWABLES:-0} == 1 ]] && flags+=(--two-drawables)
@@ -72,7 +86,7 @@ for height in "${heights[@]}"; do
                     *) echo "BENCH_REFRESH must be default, 60, 120 or motion" >&2; exit 2 ;;
                 esac
             fi
-            xcrun devicectl device process launch --timeout 45 --device "$device" --terminate-existing \
+            xcrun devicectl device process launch --timeout "$((seconds + 35))" --device "$device" --terminate-existing \
                 --console "$bundle" -- "${flags[@]}"
         fi
     done

@@ -10,10 +10,14 @@ final class ReceiverSurfaceProbe: @unchecked Sendable {
     private let callbacks = DispatchGroup()
     private var epoch: Double = 0
     private var firstFrame = 0
+    private var offsets = [Double]()
     private var last = -1
     private var output = [Output]()
     private var submissionAge = [Double]()
     private var gpuTimes = [Double]()
+    private var completionTimes = [Double]()
+    private var acquisitionTimes = [Double]()
+    private var gpuErrors = 0
     private var cursorApply = [Double]()
     func appliedCursor(sampleTime: Double) {
         let now = CACurrentMediaTime()
@@ -27,20 +31,22 @@ final class ReceiverSurfaceProbe: @unchecked Sendable {
     private var interruptions = 0
     var interruptionCount: Int { lock.withLock { interruptions } }
     func interrupted() { lock.withLock { interruptions += 1 } }
-    func prepare(epoch: Double, firstFrame: Int) {
+    func prepare(epoch: Double, fixture: ArrivalFixture) {
         lock.withLock {
             self.epoch = epoch
-            self.firstFrame = firstFrame
+            firstFrame = fixture.firstMeasured
+            offsets = fixture.offsets
             interruptions = 0
         }
     }
-    func observe(_ id: UInt64, _ command: MTLCommandBuffer, _ drawable: CAMetalDrawable) {
+    func observe(_ id: UInt64, _ command: MTLCommandBuffer, _ drawable: CAMetalDrawable, acquisitionTime: Double) {
         let frame = Int(id)
         let submit = CACurrentMediaTime()
         let deadline: Double? = lock.withLock {
             guard frame >= firstFrame else { return nil }
-            let deadline = epoch + Double(frame) / 60
+            let deadline = epoch + offsets[frame]
             submissionAge.append(submit - deadline)
+            acquisitionTimes.append(acquisitionTime)
             width = drawable.texture.width
             height = drawable.texture.height
             callbacks.enter()
@@ -50,9 +56,13 @@ final class ReceiverSurfaceProbe: @unchecked Sendable {
         }
         guard let deadline else { return }
         command.addCompletedHandler { [self] completed in
+            let completion = CACurrentMediaTime()
             lock.withLock {
                 if completed.status == .completed, completed.gpuEndTime > completed.gpuStartTime {
                     gpuTimes.append(completed.gpuEndTime - completed.gpuStartTime)
+                    completionTimes.append(completion - submit)
+                } else if completed.status == .error {
+                    gpuErrors += 1
                 }
             }
             callbacks.leave()
@@ -73,7 +83,10 @@ final class ReceiverSurfaceProbe: @unchecked Sendable {
             return (shown, [
                 "cursor_offer_to_layer_update": summary(cursorApply),
                 "submitted": submissionAge.count, "source_deadline_to_submit": summary(submissionAge),
-                "gpu_execution": summary(gpuTimes), "unshown_drawables": output.count - shown.count,
+                "gpu_execution": summary(gpuTimes), "submit_to_gpu_completion_callback": summary(completionTimes),
+                "gpu_errors": gpuErrors, "drawable_acquisition": summary(acquisitionTimes),
+                "unshown_drawables": output.count - shown.count,
+                "missing_presentation_callbacks": submissionAge.count - output.count,
                 "last_submitted": last, "drained": drained, "drawable_width": width, "drawable_height": height
             ])
         }

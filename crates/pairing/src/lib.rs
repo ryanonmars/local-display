@@ -1,6 +1,7 @@
 //! Explicit trust pins and protected local identities.
 
 mod cli;
+mod desktop_profile;
 mod storage;
 
 use directories::ProjectDirs;
@@ -18,6 +19,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub use cli::run_cli;
+pub use desktop_profile::DesktopProfile;
 
 const IDENTITY_VERSION: &[u8; 4] = b"LDI1";
 const PIN_VERSION: &[u8; 4] = b"LDP1";
@@ -99,6 +101,9 @@ pub enum DevicePlatform {
     Windows,
     Ios,
     IpadOs,
+    // Recognize existing pins' metadata without making this platform active.
+    #[serde(rename = "tvos")]
+    Retired,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,8 +141,8 @@ pub fn save_confirmed(peer: &ConfirmedPairing) -> Result<(), PairingError> {
 }
 
 fn data_dir() -> Result<PathBuf, PairingError> {
-    let project =
-        ProjectDirs::from("local", "", "Local Display").ok_or(PairingError::NoLocalDirectory)?;
+    let project = ProjectDirs::from("local", "", DesktopProfile::current().application_name())
+        .ok_or(PairingError::NoLocalDirectory)?;
     Ok(project.data_local_dir().to_owned())
 }
 
@@ -437,6 +442,9 @@ impl TrustStore {
                 let pin = peer.fingerprint();
                 // Metadata is optional and never participates in certificate trust.
                 let metadata = self.metadata(pin).unwrap_or_default();
+                if metadata.platform == Some(DevicePlatform::Retired) {
+                    return None;
+                }
                 Some((
                     pin,
                     PairedDevice {

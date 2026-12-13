@@ -141,7 +141,7 @@ impl Desktop {
                 )])
         };
 
-        div()
+        let settings = div()
             .w_full()
             .max_w(px(544.))
             .flex()
@@ -167,7 +167,221 @@ impl Desktop {
             )
             .child(general)
             .child(display)
-            .child(settings_group("Privacy & security", privacy, p))
+            .child(settings_group("Privacy & security", privacy, p));
+        #[cfg(target_os = "macos")]
+        let settings = settings.children(self.software_updates(p, cx));
+        #[cfg(windows)]
+        let settings = settings.children(self.portable_software_updates(p, cx));
+        settings
+    }
+
+    #[cfg(target_os = "macos")]
+    fn software_updates(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        use display_platform_macos::updater;
+
+        self.live.as_ref()?;
+        let update = updater::status();
+        if !update.configured {
+            return None;
+        }
+        let label = if !update.ready {
+            Some("Update checking is unavailable in this installation.")
+        } else if update.waiting_for_session {
+            Some("Installation will start when the display session ends.")
+        } else if update.installing {
+            Some("Installing the approved update…")
+        } else if self.session_busy(cx) {
+            Some("Finish the display session to check for updates.")
+        } else {
+            None
+        };
+        let version = design::settings_row("Installed version", label, p)
+            .child(detail(
+                updater::installed_version().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into()),
+                p,
+            ))
+            .when(update.ready && label.is_none(), |row| {
+                row.child(button(
+                    "check-updates",
+                    "Check for Updates…",
+                    p,
+                    Button::Secondary,
+                    cx,
+                    |_, _, _| updater::check(),
+                ))
+            });
+        let preferences = [
+            (
+                "Automatic checks",
+                "Disabled",
+                "Enabled",
+                update.automatic,
+                updater::set_automatic as fn(bool),
+            ),
+            (
+                "Release channel",
+                "Stable",
+                "Include previews",
+                update.preview,
+                updater::set_preview as fn(bool),
+            ),
+        ];
+        let rows =
+            std::iter::once(version).chain(preferences.into_iter().filter(|_| update.ready).map(
+                |(name, off, on, current, save)| {
+                    design::settings_row(name, None, p).child(
+                        design::segments(p).children([(off, false), (on, true)].into_iter().map(
+                            |(label, value)| {
+                                on_activate(
+                                    design::segment(
+                                        (name, usize::from(value)),
+                                        p,
+                                        current == value,
+                                    )
+                                    .child(label),
+                                    cx,
+                                    move |_, _, cx| {
+                                        save(value);
+                                        cx.notify();
+                                    },
+                                )
+                            },
+                        )),
+                    )
+                },
+            ));
+        Some(settings_group("Software updates", rows, p))
+    }
+
+    #[cfg(windows)]
+    fn portable_software_updates(&self, p: Palette, cx: &Context<Self>) -> Option<Div> {
+        let update = self.portable_updates.as_ref()?;
+        let session_active = self.session_busy(cx);
+        let controls_enabled = !update.busy && !session_active;
+        let mut rows = vec![
+            design::settings_row(
+                "Installed version",
+                session_active.then_some("Finish the display session to check for updates."),
+                p,
+            )
+            .child(detail(update.installed_version().to_string(), p))
+            .when(controls_enabled, |row| {
+                row.child(button(
+                    "check-portable-updates",
+                    "Check for Updates…",
+                    p,
+                    Button::Secondary,
+                    cx,
+                    |view, _, cx| view.check_portable_updates(true, cx),
+                ))
+            }),
+        ];
+        if !update.busy {
+            type SavePreference = fn(&mut Desktop, bool, &mut Context<Desktop>);
+            let preferences = [
+                (
+                    "Automatic checks",
+                    "Disabled",
+                    "Enabled",
+                    update.automatic(),
+                    Self::set_portable_update_automatic as SavePreference,
+                ),
+                (
+                    "Release channel",
+                    "Stable",
+                    "Include previews",
+                    update.preview(),
+                    Self::set_portable_update_channel,
+                ),
+            ];
+            rows.extend(
+                preferences
+                    .into_iter()
+                    .map(|(name, off, on, current, save)| {
+                        design::settings_row(name, None, p).child(
+                            design::segments(p).children(
+                                [(off, false), (on, true)]
+                                    .into_iter()
+                                    .map(|(label, value)| {
+                                        on_activate(
+                                            design::segment(
+                                                (name, usize::from(value)),
+                                                p,
+                                                current == value,
+                                            )
+                                            .child(label),
+                                            cx,
+                                            move |view, _, cx| save(view, value, cx),
+                                        )
+                                    }),
+                            ),
+                        )
+                    }),
+            );
+        }
+        if let Some(release) = &update.available {
+            rows.push(
+                design::settings_row("Available version", None, p)
+                    .child(detail(release.version().to_string(), p))
+                    .when(controls_enabled, |row| {
+                        row.child(button(
+                            "save-portable-update",
+                            "Download…",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            |view, _, cx| view.save_portable_update(cx),
+                        ))
+                    }),
+            );
+            if !release.notes().is_empty() {
+                rows.push(
+                    div()
+                        .px_3()
+                        .py_2()
+                        .child(detail(release.notes().to_owned(), p)),
+                );
+            }
+            if controls_enabled {
+                rows.push(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(button(
+                            "defer-portable-update",
+                            "Later",
+                            p,
+                            Button::Quiet,
+                            cx,
+                            |view, _, cx| view.defer_portable_update(false, cx),
+                        ))
+                        .child(button(
+                            "skip-portable-update",
+                            "Skip This Version",
+                            p,
+                            Button::Quiet,
+                            cx,
+                            |view, _, cx| view.defer_portable_update(true, cx),
+                        )),
+                );
+            }
+        }
+        if let Some(message) = &update.status {
+            rows.push(div().px_3().py_2().child(detail(message.clone(), p)));
+        }
+        if let Some(path) = update.saved.clone() {
+            rows.push(div().px_3().py_2().child(button(
+                "reveal-portable-update",
+                "Show in Folder",
+                p,
+                Button::Quiet,
+                cx,
+                move |_, _, cx| cx.reveal_path(&path),
+            )));
+        }
+        Some(settings_group("Software updates", rows, p))
     }
 
     fn diagnostics(&self, p: Palette, cx: &Context<Self>) -> Div {

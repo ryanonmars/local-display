@@ -12,8 +12,11 @@ pub(crate) fn version() -> &'static str {
 
 pub(crate) fn log_directory() -> io::Result<PathBuf> {
     #[cfg(target_os = "macos")]
-    let directory =
-        directories::BaseDirs::new().map(|dirs| dirs.home_dir().join("Library/Logs/Local Display"));
+    let directory = directories::BaseDirs::new().map(|dirs| {
+        dirs.home_dir()
+            .join("Library/Logs")
+            .join(crate::app_profile::application_name())
+    });
     #[cfg(windows)]
     let directory = directories::ProjectDirs::from("local", "", "Local Display")
         .map(|dirs| dirs.data_local_dir().join("logs"));

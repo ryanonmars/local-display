@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish = false
 
+[build-dependencies]
+embed-resource = "3.0.12"
+
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 directories.workspace = true
 gpui.workspace = true
@@ -25,7 +28,12 @@ gpui = { workspace = true, features = ["font-kit"] }
 display-platform-macos = { path = "../platform-macos" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_UI_WindowsAndMessaging"] }
+display-update = { path = "../update", features = ["https"] }
+hex = "0.4.3"
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_Console", "Win32_System_SystemInformation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 display-platform-windows = { path = "../platform-windows" }

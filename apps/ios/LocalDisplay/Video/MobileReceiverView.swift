@@ -312,10 +312,15 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         let luma = plane(.r8Unorm, in: buffer, plane: 0)
         let chroma = plane(.rg8Unorm, in: buffer, plane: 1)
         // MTKView may acquire its drawable while building the pass descriptor.
-        let acquireStart = trace == nil ? 0 : CACurrentMediaTime()
+        #if LOCAL_DISPLAY_RECEIVER_BENCH
+        let measureAcquisition = trace != nil || drawing.isNew
+        #else
+        let measureAcquisition = trace != nil
+        #endif
+        let acquireStart = measureAcquisition ? CACurrentMediaTime() : 0
         let pass = view.currentRenderPassDescriptor
         let drawable = view.currentDrawable
-        let acquired = trace == nil ? 0 : CACurrentMediaTime()
+        let acquired = measureAcquisition ? CACurrentMediaTime() : 0
         guard let luma, let chroma, let pass, let drawable,
               let lumaTexture = CVMetalTextureGetTexture(luma),
               let chromaTexture = CVMetalTextureGetTexture(chroma),
@@ -353,7 +358,9 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
         #if LOCAL_DISPLAY_RECEIVER_BENCH
-        if drawing.isNew { ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable) }
+        if drawing.isNew {
+            ReceiverSurfaceProbe.shared.observe(drawing.picture.id, command, drawable, acquisitionTime: acquired - acquireStart)
+        }
         #endif
         #if !targetEnvironment(simulator)
         if let trace {

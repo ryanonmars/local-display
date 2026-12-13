@@ -1,12 +1,14 @@
 # Mac-to-Windows Wi-Fi testing
 
-Use the portable Windows x64 ZIP prepared for preview.4. Extract the ZIP and open `display-desktop.exe`. Use the matching signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Existing device pairs carry over. The Dell Precision 3590 preview.3 result is recorded in the test log. Physical preview.4 verification is pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
+Replace `MAC_LAN_IP` in the commands below with the Mac host's current LAN IPv4 address.
 
-## Preview.4 regression test
+For the next qualification use a fresh native Windows x64 build and the signed Mac development app. Pair the development app separately and use its own Screen Recording grant. Public Windows ZIPs are historical previews. Preview.4 is an unpublished diagnostics reference. The Dell Precision 3590 preview.3 result is recorded in the test log. [Native build and packaging](../WINDOWS.md) · [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
 
-Run the checks on the same Windows laptop and Beryl AX network. Use Windows display settings to record the physical receiver display refresh rate. Keep the laptop plugged in and the receiver window visible. Use the same window size and power profile across runs.
+## Physical receiver regression test
 
-1. Extract the entire ZIP. Open Command Prompt in the extracted folder and run `bench-windows-receiver.cmd 720`, then `bench-windows-receiver.cmd 1080`. Keep each visual probe in the foreground until it closes. Each run saves a `receiver-bench-*.diag` report in the extracted folder. The tools use Windows system media APIs and the included synthetic H.264 clips. They require no compiler or development tools.
+Use the same Windows laptop and network as the previous test when available. Record the physical receiver refresh rate in Windows display settings. Keep the laptop plugged in and the receiver window visible. Use the same window size and power profile across runs.
+
+1. Place the native `windows-probe.exe` and `scripts/bench-windows-receiver.cmd` in a local test folder. Use `scripts/build-receiver-bench-fixtures.sh` on the Mac to generate synthetic clips and copy them into that folder's `bench` subfolder. If using the earlier diagnostic ZIP as a control, extract its complete contents. In Command Prompt, run `bench-windows-receiver.cmd 720`, then `bench-windows-receiver.cmd 1080`. Keep each visual probe in the foreground until it closes. Each run saves a `receiver-bench-*.diag` report locally.
 2. Compare **decode**, **render** and **combined** against the 60 FPS target. The first two measure unpaced capacity and the combined run feeds 60 FPS input. Decode reads a local file into the hardware MFT and drains output without opening a window or presenting. Render presents a generated surface. Combined uses the same local fixture, decoder and Direct3D renderer. A slower combined run with healthy independent stages points to contention or coupling. Record failed transforms and write down which stage failed. The optional `--poll-1ms` on the combined command compares 1 ms and 8 ms polling requests. Use the measured wake gaps to see what Windows actually delivered.
 3. Each run repeats the tests with basic timing. Compare these passes before attributing a difference to diagnostics. Detailed timing collects stage distributions and polls DXGI frame statistics. Basic timing retains frame totals but skips distributions and the DXGI query. Keep per-frame tracing off.
 4. Run the network-only check below. Then run the real desktop session at 720p/60 before 1080p/60. Compare separate cursor movement, scrolling, window dragging, and a moving video case. Use the same content and durations for each retest. Do 1440p only after capturing usable 720p and 1080p evidence.
@@ -19,14 +21,14 @@ Quit any `--bench-transport` processes from previous tests. On each computer run
 On the Mac, open Terminal and run the signed bundle executable. Replace the example IP with the Mac’s Wi-Fi address and `windows` with the Windows peer’s label on the Mac.
 
 ```sh
-LD_EXE="$PWD/target/dev/Local Display.app/Contents/MacOS/display-desktop"
-"$LD_EXE" --bench-transport listen 192.168.1.20:45821 windows 8
+LD_EXE="$PWD/target/dev/Local Display Dev.app/Contents/MacOS/display-desktop"
+"$LD_EXE" --bench-transport listen MAC_LAN_IP:45821 windows 8
 ```
 
 In the extracted folder on Windows, use Command Prompt and the Mac peer’s local label to start receiving.
 
 ```bat
-start "" /b /wait display-desktop.exe --bench-transport receive 192.168.1.20:45821 mac > transport-8mbps.diag 2>&1
+start "" /b /wait display-desktop.exe --bench-transport receive MAC_LAN_IP:45821 mac > transport-8mbps.diag 2>&1
 ```
 
 Repeat at 14 Mbps, and at 24 Mbps when needed. The rate applies to the sender command. Each run schedules 900 synthetic frames in 15 seconds. Reports include delivery cadence, pacing lateness, QUIC write wait and estimated enqueue-to-read age bounds from a short clock exchange. They also state the clock uncertainty. These are transport measurements. The fixture stream does not reproduce live H.264 keyframe bursts, and enqueue-to-read age excludes capture, decoding and scan-out.
@@ -55,7 +57,7 @@ Check the reported codec property before and after, windowed decode-to-output de
 
 ### Live A/B
 
-Compare one setting per repeat. To test the Mac capture cadence hypothesis, quit the Mac app after the default run. From the project root, launch the same signed bundle with `open -n -a "$PWD/target/dev/Local Display.app" --env LOCAL_DISPLAY_CAPTURE_INTERVAL=90`. Repeat the same 60 Hz Extend workload. This changes only ScreenCaptureKit's requested minimum interval to 90% of a frame period. The Mac log shows complete and idle capture callbacks, PTS gaps, and capture-to-QUIC-write age. For the default, quit and launch normally. Keep the encoder, resolution, router and Windows settings fixed.
+Compare one setting per repeat. To test the Mac capture cadence hypothesis, quit the Mac development app after the default run. From the project root, launch the same signed bundle with `open -n -a "$PWD/target/dev/Local Display Dev.app" --env LOCAL_DISPLAY_CAPTURE_INTERVAL=90`. Repeat the same 60 Hz Extend workload. This changes only ScreenCaptureKit's requested minimum interval to 90% of a frame period. The Mac log shows complete and idle capture callbacks, PTS gaps, and capture-to-QUIC-write age. For the default, quit and launch normally. Keep the encoder, resolution, network and Windows settings fixed.
 
 To test Windows diagnostic cost in a live run, quit Local Display on Windows. Open Command Prompt in the extracted folder, run `set LOCAL_DISPLAY_WINDOWS_BASIC_TIMING=1`, then run `start "" display-desktop.exe`. Compare with a normal launch from a terminal without that variable. Keep per-frame tracing off for both. Record the before and after at the same resolution and the same phase. Use the receiver's measured DXGI-accepted FPS and queue metrics. Use an external camera for physical cursor or scan-out latency.
 
@@ -95,7 +97,7 @@ Normal discovery uses IPv4 DNS-SD and exact mutual certificate authentication on
 To reproduce the developer certificate exchange, export a public certificate on each computer. On the Mac, run from the repository:
 
 ```sh
-LD_APP="$PWD/target/dev/Local Display.app"
+LD_APP="$PWD/target/dev/Local Display Dev.app"
 "$LD_APP/Contents/MacOS/display-desktop" --pair export "$PWD/target/dev/mac-device.der"
 ```
 
@@ -126,7 +128,7 @@ The label is local. macOS Keychain and Windows DPAPI protect private identity ma
 On the Mac, find the Wi-Fi IPv4 address in System Settings → Wi-Fi → Details → TCP/IP. Substitute it for the example below. Launch the signed host through Launch Services so macOS attributes Screen Recording to the app:
 
 ```sh
-LD_HOST=192.168.1.20
+LD_HOST=MAC_LAN_IP
 open -n -a "$LD_APP" --stderr "$PWD/target/dev/mac-wireless-host.log" \
   --args --host "$LD_HOST:45820" windows extend
 tail -f "$PWD/target/dev/mac-wireless-host.log"
@@ -143,7 +145,7 @@ On Windows, run the GUI with local logs:
 Open **Settings → Diagnostics**, then open **Manual connection**. Paste the Mac's address and port under **Host address**. Select the trusted label **mac**, leave 1280×720 at 60 Hz, and choose **Extend**. The command-line equivalent is:
 
 ```powershell
-.\display-desktop.exe --receive 192.168.1.20:45820 mac extend 1280 720 60 2> .\windows-wireless-receiver.log
+.\display-desktop.exe --receive MAC_LAN_IP:45820 mac extend 1280 720 60 2> .\windows-wireless-receiver.log
 ```
 
 Start the Mac host with `mirror` and select **Mirror** in the receiver for the separate mirror check.

@@ -14,7 +14,7 @@ use display_receiver::statistics::{
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,
     feedback::{Outcome, ReceiptGuard, Sequence},
-    video::{VideoFrame, write_frame},
+    video::{FrameWriteProgress, VideoFrame, write_frame, write_frame_with_progress},
 };
 use std::{
     cell::Cell,
@@ -310,7 +310,10 @@ async fn serve_session(
                     deadline = deadline.min(limit);
                 }
                 // Waiting behind earlier tickets consumes this picture's budget.
-                if tokio::time::Instant::now() >= deadline {
+                let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let ordinal = sequence.ordinal().saturating_add(1);
+                if budget.is_zero() {
+                    tracing::warn!(frame_id, ordinal, sync, queued_receipts = pending.len(), "decoder feedback ticket overdue before read");
                     return Err("decoder feedback overdue".into());
                 }
                 let outcome = tokio::time::timeout_at(deadline, async {
@@ -320,10 +323,15 @@ async fn serve_session(
                     };
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(sequence.read(stream).await?)
                 }).await.map_err(|_| {
-                    tracing::warn!(frame_id, sync, path = ?connection.path_metrics(), "decoder feedback deadline expired");
+                    tracing::warn!(
+                        frame_id, ordinal, sync, feedback_stream_open = input.is_some(),
+                        read_budget_us = budget.as_micros() as u64,
+                        queued_receipts = pending.len(), path = ?connection.path_metrics(),
+                        "decoder feedback deadline expired"
+                    );
                     "decoder feedback deadline expired"
                 })??;
-                tracing::trace!(frame_id, sync, ?outcome, receipt_ns = monotonic_ns(), "host decoder receipt");
+                tracing::trace!(frame_id, sync, ?outcome, ordinal, read_budget_us = budget.as_micros() as u64, receipt_ns = monotonic_ns(), "host decoder receipt");
                 guard.observe(sync, outcome)?;
                 if !guard.awaiting_sync() {
                     repair_by = None;
@@ -340,6 +348,7 @@ async fn serve_session(
         };
         #[cfg(debug_assertions)]
         let mut trial = super::burst_trial::BurstTrial::from_environment();
+        let trace_writes = cfg!(debug_assertions) && tracing::enabled!(tracing::Level::TRACE);
         let transmission = async {
             while let Some(frame) = capture.frames.recv().await {
                 #[cfg(debug_assertions)]
@@ -353,8 +362,26 @@ async fn serve_session(
                 let start = Instant::now();
                 let budget = if feedback { FEEDBACK_TIMEOUT } else { VIDEO_TIMEOUT };
                 let deadline = tokio::time::Instant::from_std(start + budget);
-                tokio::time::timeout_at(deadline, write_frame(video, &frame)).await
-                    .map_err(|_| "media write deadline expired")??;
+                let mut written = FrameWriteProgress::default();
+                let writing = async {
+                    if trace_writes {
+                        write_frame_with_progress(video, &frame, &mut written).await
+                    } else {
+                        write_frame(video, &frame).await
+                    }
+                };
+                tokio::time::timeout_at(deadline, writing).await.map_err(|_| {
+                    let (stream_blocked, connection_blocked, stream_grants) = connection.flow_control_counts();
+                    tracing::warn!(
+                        frame_id = frame.captured_ns, sync = frame.keyframe, feedback,
+                        frame_bytes = frame.bytes.len(),
+                        header_accepted = trace_writes.then_some(written.header_bytes),
+                        payload_accepted = trace_writes.then_some(written.payload_bytes),
+                        stream_blocked, connection_blocked, stream_grants, path = ?connection.path_metrics(),
+                        "media write deadline expired"
+                    );
+                    "media write deadline expired"
+                })??;
                 let elapsed = start.elapsed();
                 if let Some((stream, connection_blocked, grants)) = credit {
                     let after = connection.flow_control_counts();

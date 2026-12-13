@@ -72,15 +72,14 @@ impl Receiver {
     pub fn resolutions(self, kind: SessionKind) -> impl Iterator<Item = Pixels> {
         let tablet = kind == SessionKind::Extend
             && matches!(self.target, Target::Tablet { extra_modes: true });
-        let count = if self.target == Target::Desktop {
-            STANDARD_RESOLUTIONS.len()
-        } else {
-            3
+        let sizes = match self.target {
+            Target::Desktop => STANDARD_RESOLUTIONS.as_slice(),
+            Target::Phone | Target::Tablet { .. } => &STANDARD_RESOLUTIONS[..3],
         };
         TABLET_EXTENSIONS
             .into_iter()
             .filter(move |_| tablet)
-            .chain(STANDARD_RESOLUTIONS.into_iter().take(count))
+            .chain(sizes.iter().copied())
     }
 
     pub fn recommended(self, kind: SessionKind) -> Pixels {

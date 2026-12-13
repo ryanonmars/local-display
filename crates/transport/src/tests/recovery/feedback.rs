@@ -216,3 +216,99 @@ async fn receipt_age_recovery() {
         }
     }
 }
+
+// Exercise the production receipt protocol on a single connection after an
+// interruption similar in length to the gap observed on a physical receiver.
+#[tokio::test]
+#[ignore = "local-only directional interruption and receipt recovery experiment"]
+async fn receipt_blackout_recovery() {
+    use crate::feedback::{Outcome, Sequence};
+
+    for fault in [Fault::ForwardBlackout(2400), Fault::ReverseBlackout(2400)] {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let bind = |local: &Identity, peer: &Identity| {
+            let cert = peer.certificate_der();
+            let trusted = TrustedPeer::verify(cert, fingerprint(cert)).unwrap();
+            PairedEndpoint::bind_with_receipts(([127, 0, 0, 1], 0).into(), local, &trusted, false)
+                .unwrap()
+        };
+        let host = bind(&a, &b);
+        let receiver = bind(&b, &a);
+        let proxy = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let onset = Cell::new(None);
+        let dropped = Cell::new(0);
+        let received = Cell::<Option<Instant>>::new(None);
+        let session = async {
+            let (host, receiver) =
+                tokio::try_join!(host.connect(proxy.local_addr().unwrap()), receiver.accept())
+                    .unwrap();
+            assert!(host.supports_receipts() && receiver.supports_receipts());
+            let send = async {
+                let mut media = host.open_video().await.unwrap();
+                let mut receipts = None;
+                let mut sequence = Sequence::default();
+                for id in 1..=3 {
+                    let start = Instant::now();
+                    if id == 2 && fault.blocks(true) {
+                        onset.set(Some(start));
+                    }
+                    video::write_frame(
+                        &mut media,
+                        &video::VideoFrame {
+                            keyframe: id == 1,
+                            captured_ns: id,
+                            capture_delay_ns: 0,
+                            encode_ns: 0,
+                            bytes: vec![id as u8; BYTES],
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    if receipts.is_none() {
+                        receipts = Some(host.accept_video().await.unwrap());
+                    }
+                    let outcome = sequence.read(receipts.as_mut().unwrap()).await.unwrap();
+                    assert_eq!(outcome, Outcome::Decoded);
+                    assert_eq!(sequence.ordinal(), id);
+                    if id == 2 {
+                        let arrived = received.get().unwrap();
+                        println!(
+                            "{fault:?} forward_ms={:.1} receipt_return_ms={:.1} within_host_budget={}",
+                            ms(arrived - start),
+                            ms(arrived.elapsed()),
+                            start.elapsed() < Duration::from_secs(5),
+                        );
+                    }
+                }
+            };
+            let receive = async {
+                let mut media = receiver.accept_video().await.unwrap();
+                let mut receipts = receiver.open_video().await.unwrap();
+                let mut sequence = Sequence::default();
+                for id in 1..=3 {
+                    let frame = video::read_frame(&mut media).await.unwrap();
+                    assert_eq!(frame.captured_ns, id);
+                    if id == 2 {
+                        let arrived = Instant::now();
+                        received.set(Some(arrived));
+                        if fault.blocks(false) {
+                            onset.set(Some(arrived));
+                        }
+                    }
+                    sequence
+                        .write(&mut receipts, Outcome::Decoded)
+                        .await
+                        .unwrap();
+                }
+            };
+            tokio::join!(send, receive);
+        };
+        tokio::select! {
+            _ = relay(&proxy, host.local_addr().unwrap(), receiver.local_addr().unwrap(),
+                      fault, &onset, &dropped) => unreachable!(),
+            result = timeout(Duration::from_secs(12), session) => result.unwrap(),
+        }
+        assert!(dropped.get() > 0);
+    }
+}

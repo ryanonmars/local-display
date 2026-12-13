@@ -377,6 +377,11 @@ impl Desktop {
     }
 
     fn sidebar(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
+        let edition = self
+            .preview
+            .is_none()
+            .then(crate::app_profile::edition_label)
+            .flatten();
         let navigation = [
             ("displays-nav", Page::Displays, "display", "Displays"),
             (
@@ -416,6 +421,7 @@ impl Desktop {
                         div()
                             .size(px(25.))
                             .flex()
+                            .flex_shrink_0()
                             .items_center()
                             .justify_center()
                             .rounded(px(6.))
@@ -424,9 +430,21 @@ impl Desktop {
                     )
                     .child(
                         div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(13.))
-                            .child("Local Display"),
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(13.))
+                                    .child("Local Display"),
+                            )
+                            .children(edition.map(|label| {
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(p.secondary)
+                                    .child(label)
+                            })),
                     ),
             )
             .children(navigation.into_iter().map(|(id, page, glyph, label)| {
@@ -622,7 +640,7 @@ impl Desktop {
                     [design::empty(
                         "devices",
                         "Local network access blocked",
-                        "Allow Local Display in System Settings → Privacy & Security → Local Network.",
+                        "Allow this app in System Settings → Privacy & Security → Local Network.",
                         p,
                     )],
                     p,

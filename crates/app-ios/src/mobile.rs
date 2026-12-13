@@ -38,7 +38,7 @@ type Trust = BTreeMap<Pin, (PairedDevice, TrustedPeer)>;
 pub(crate) struct Config {
     pub path: PathBuf,
     pub name: String,
-    pub ipad: bool,
+    pub platform: MachinePlatform,
     pub auto_accept: bool,
     pub hardware_available: bool,
 }
@@ -48,7 +48,7 @@ impl Config {
         // Only an explicit iPad extension can select these additional modes.
         self.hardware_available
             && (supports_standard_mobile_mode(mode)
-                || (self.ipad
+                || (self.platform == MachinePlatform::IpadOs
                     && kind == SessionKind::Extend
                     && mode.matches_presets(&TABLET_EXTENSIONS, &MOBILE_REFRESH_RATES)))
     }
@@ -184,11 +184,7 @@ async fn run_with_identity(
         LOCAL.into(),
         &identity,
         Availability {
-            platform: if config.ipad {
-                MachinePlatform::IpadOs
-            } else {
-                MachinePlatform::Ios
-            },
+            platform: config.platform,
             protocol_version: VERSION,
             can_host: false,
             can_receive: config.hardware_available,
@@ -226,7 +222,7 @@ async fn run_with_identity(
                         width,
                         height,
                         portrait,
-                        tablet_extensions: config.ipad,
+                        tablet_extensions: config.platform == MachinePlatform::IpadOs,
                     });
                 }
                 Command::SetAutomatic { enabled } => auto = enabled,
@@ -541,7 +537,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tablet_modes_are_restricted_to_ipad_extension_offers() {
+    fn apple_receiver_modes_follow_the_advertised_platform() {
         for (width, height, standard, tablet) in [
             (1280, 720, true, false),
             (1920, 1080, true, false),
@@ -563,17 +559,18 @@ mod tests {
                     supports_standard_mobile_mode(mode),
                     supported_rate && standard
                 );
-                for ipad in [false, true] {
+                for platform in [MachinePlatform::Ios, MachinePlatform::IpadOs] {
                     let mut config = Config {
                         path: PathBuf::new(),
                         name: String::new(),
-                        ipad,
+                        platform,
                         hardware_available: true,
                         auto_accept: true,
                     };
                     assert_eq!(
                         config.supports_offer(SessionKind::Extend, mode),
-                        supported_rate && (standard || (ipad && tablet)),
+                        supported_rate
+                            && (standard || (platform == MachinePlatform::IpadOs && tablet)),
                     );
                     assert_eq!(
                         config.supports_offer(SessionKind::Mirror, mode),
@@ -693,7 +690,7 @@ mod integration {
                             Config {
                                 path: directory,
                                 name: "Test iPhone".into(),
-                                ipad: false,
+                                platform: MachinePlatform::Ios,
                                 auto_accept: false,
                                 hardware_available: true,
                             },

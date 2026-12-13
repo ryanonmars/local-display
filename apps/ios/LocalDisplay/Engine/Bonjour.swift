@@ -28,10 +28,10 @@ final class Bonjour: NSObject, @preconcurrency NetServiceDelegate {
         self.permission = permission
     }
 
-    func start(name: String, ipad: Bool) {
+    func start(name: String, platform: String) {
         stop()
         self.name = name
-        platform = ipad ? "ipados" : "ios"
+        self.platform = platform
         let browser = NWBrowser(for: .bonjour(type: Self.presenceType, domain: "local."), using: .udp)
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             MainActor.assumeIsolated {

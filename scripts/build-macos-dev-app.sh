@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 root="$PWD"
 target="$root/target"
 dev="$target/dev"
-app="$dev/Local Display.app"
+app="$dev/Local Display Dev.app"
 requested_identity="${LOCAL_DISPLAY_CODESIGN_IDENTITY:--}"
 identity="-"
 
@@ -43,7 +43,24 @@ if [[ "$requested_identity" != '-' ]]; then
     fi
 fi
 
-cargo build --locked --target-dir "$target" -p display-desktop -p display-platform-macos
+revision="$(git rev-parse --short=12 HEAD)"
+if [[ -n "$(git status --porcelain)" ]]; then
+    revision="$revision.dirty"
+fi
+metadata="$(cargo metadata --locked --no-deps --format-version 1)"
+bundle_metadata="$(/usr/bin/python3 -c '
+import json, sys
+metadata = json.load(sys.stdin)
+version = next(package["version"] for package in metadata["packages"] if package["name"] == "display-desktop")
+print(version, metadata["metadata"]["release"]["macos"]["minimum-os"])
+' <<< "$metadata")"
+read -r version minimum_os <<< "$bundle_metadata"
+# Isolate intermediates from default Cargo builds, which may retain native
+# archives built by an older SDK or with different build-script inputs.
+CARGO_BUILD_BUILD_DIR="${CARGO_BUILD_BUILD_DIR:-$dev/cargo-build}" \
+    MACOSX_DEPLOYMENT_TARGET="$minimum_os" \
+    LOCAL_DISPLAY_BUILD_VERSION="$version-dev+$revision" \
+    cargo build --locked --target-dir "$target" -p display-desktop -p display-platform-macos
 source="$target/debug/display-desktop"
 if ! /usr/bin/xcrun dwarfdump --uuid "$source" | grep -q '^UUID: '; then
     printf '%s\n' 'Missing executable UUID. macOS cannot reliably attribute Local Network access.' >&2
@@ -52,7 +69,7 @@ fi
 source_digest="$(shasum -a 256 "$source")"
 source_digest="${source_digest%% *}"
 staging="$(mktemp -d "$dev/.local-display.XXXXXX")"
-candidate="$staging/Local Display.app"
+candidate="$staging/Local Display Dev.app"
 backup="$staging/previous.app"
 cleanup() {
     if [[ -e "$backup" && ! -e "$app" ]]; then
@@ -70,12 +87,12 @@ cat > "$plist" <<'PLIST'
 <plist version="1.0">
 <dict>
     <key>CFBundleExecutable</key><string>display-desktop</string>
-    <key>CFBundleIdentifier</key><string>local.localdisplay.development</string>
-    <key>CFBundleName</key><string>Local Display</string>
+    <key>CFBundleIdentifier</key><string>local.localdisplay.dev</string>
+    <key>CFBundleName</key><string>Local Display Dev</string>
+    <key>CFBundleDisplayName</key><string>Local Display Dev</string>
     <key>CFBundlePackageType</key><string>APPL</string>
-    <key>CFBundleShortVersionString</key><string>0.1.0</string>
     <key>CFBundleVersion</key><string>1</string>
-    <key>LSMinimumSystemVersion</key><string>12.3</string>
+    <key>LocalDisplayReleaseChannel</key><string>development</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>Send the display you choose to your paired receiver.</string>
     <key>NSLocalNetworkUsageDescription</key>
@@ -89,6 +106,9 @@ cat > "$plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+/usr/bin/plutil -insert CFBundleShortVersionString -string "${version%%-*}" "$plist"
+/usr/bin/plutil -insert LSMinimumSystemVersion -string "$minimum_os" "$plist"
+/usr/bin/plutil -insert LocalDisplaySourceRevision -string "$revision" "$plist"
 /usr/bin/plutil -insert LocalDisplayDevelopmentSourceDigest -string "$source_digest" "$plist"
 /usr/bin/plutil -insert LocalDisplayDevelopmentSigningIdentity -string "$identity" "$plist"
 

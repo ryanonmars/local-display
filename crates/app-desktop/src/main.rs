@@ -4,6 +4,8 @@
 )]
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
+mod app_profile;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod local_diagnostics;

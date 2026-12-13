@@ -150,6 +150,34 @@ fn nickname_and_platform_persist_without_changing_the_legacy_pin() {
 }
 
 #[test]
+fn retired_receiver_is_hidden_without_touching_other_pins() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    let retired = Identity::generate().unwrap();
+    let tablet = Identity::generate().unwrap();
+    let retired_pin = fingerprint(retired.certificate_der());
+    let tablet_pin = fingerprint(tablet.certificate_der());
+    trust
+        .add("retired", retired.certificate_der(), retired_pin)
+        .unwrap();
+    trust
+        .add("tablet", tablet.certificate_der(), tablet_pin)
+        .unwrap();
+    trust
+        .record_platform(tablet_pin, DevicePlatform::IpadOs)
+        .unwrap();
+    let legacy = br#"{"name":"Den","platform":"tvos"}"#;
+    fs::write(trust.metadata_path(retired_pin), legacy).unwrap();
+
+    let active = trust.fingerprints().unwrap();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[&tablet_pin].platform, Some(DevicePlatform::IpadOs));
+    assert_eq!(trust.get("tablet").unwrap().fingerprint(), tablet_pin);
+    assert_eq!(trust.get("retired").unwrap().fingerprint(), retired_pin);
+    assert_eq!(fs::read(trust.metadata_path(retired_pin)).unwrap(), legacy);
+}
+
+#[test]
 fn forgetting_an_identity_removes_all_aliases_and_its_nickname() {
     let directory = tempfile::tempdir().unwrap();
     let trust = TrustStore::new(directory.path().to_owned());

@@ -169,13 +169,20 @@ impl ReceiverControl {
     }
 
     pub(super) fn connect(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if display_platform_macos::updater::status().installing {
+            return;
+        }
         if self.stop.is_some() {
             return;
         }
         let address = match parse_address(OsStr::new(&self.address)) {
             Ok(address) => address,
             Err(_) => {
-                self.fail("Enter a local IP and port, such as 192.168.1.20:45820.", cx);
+                self.fail(
+                    "Enter the host’s local IP address followed by its port.",
+                    cx,
+                );
                 return;
             }
         };
@@ -543,7 +550,7 @@ impl Render for ReceiverControl {
                                 .when_else(
                                     self.address.is_empty(),
                                     |field| {
-                                        field.text_color(palette.muted).child("192.168.1.20:45820")
+                                        field.text_color(palette.muted).child("IP address:port")
                                     },
                                     |field| field.child(self.address.clone()),
                                 ),

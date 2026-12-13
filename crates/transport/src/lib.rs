@@ -370,6 +370,11 @@ impl PeerConnection {
         )
     }
 
+    /// Connection-wide number of stream credit updates sent by this endpoint.
+    pub fn stream_credit_updates_sent(&self) -> u64 {
+        self.0.stats().frame_tx.max_stream_data
+    }
+
     pub fn path_metrics(&self) -> PathMetrics {
         let path = self.0.stats().path;
         PathMetrics {

@@ -9,7 +9,7 @@ fi
 mkdir -p "$1"
 output="$(cd "$1" && pwd)"
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-app="$root/target/dev/Local Display.app"
+app="$root/target/dev/Local Display Dev.app"
 log="$output/session.log"
 : > "$log"
 

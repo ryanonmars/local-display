@@ -19,6 +19,10 @@ const BAD_RECEIPT: &str = "invalid decoder receipt";
 pub struct Sequence(u64);
 
 impl Sequence {
+    pub fn ordinal(&self) -> u64 {
+        self.0
+    }
+
     fn next(&mut self) -> io::Result<u64> {
         self.0 = self.0.checked_add(1).ok_or_else(invalid)?;
         Ok(self.0)

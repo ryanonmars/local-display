@@ -1,40 +1,45 @@
 # Local Display
 
-Local Display is the working name for a native macOS and Windows application that turns a second computer into an extended monitor over a local connection.
+Local Display turns a nearby device into a mirrored or extended Mac display over a local network. The Mac creates a separate desktop for Extend, so you can move windows onto it from your usual keyboard and mouse. The desktop app uses native GPUI controls and a shared Rust streaming engine.
 
-Local Display is wireless-first. Ethernet and other IP-capable wired links use the same transport. Both desktop apps find nearby devices and display a matching code for interactive pairing. The macOS developer bundle provides host-only Screen Recording setup and Extend and Mirror controls. A physical Apple Silicon Mac and Windows 11 PC paired over Wi-Fi and displayed a real 720p/60 extended desktop. Receiver telemetry also verified live 1080p/60 and 1440p/60 sessions. [Test results](docs/testing/test-results.md#physical-mac-to-windows-wi-fi)
+![Local Display showing display arrangement in its built-in design preview](assets/docs/arrangement.jpg)
 
-The native iPhone and iPad receiver is in development. [iOS build and testing guide](docs/IOS.md)
+## Releases and compatibility
 
-## Windows 11 x64
+| Platform | Availability |
+| --- | --- |
+| Apple Silicon Mac | Stable 0.1.0 (3), signed and notarized. The Mac hosts Extend and Mirror. Mac receiving was verified with real content in native same-Mac tests. |
+| iPhone and iPad | Local Display 0.1.0 (5) in internal TestFlight. Physical iPhone and iPad verified receiving an extended or mirrored Mac desktop. |
+| Windows 11 x64 | Receiver previews. Earlier physical tests verified a Mac extended desktop, with visible frame drops. Windows receiving and hosting remain in development. |
+| Intel Mac | Earlier compilation checks. Runtime and distribution are unqualified. |
 
-Install Git for Windows, [Rustup](https://rustup.rs/), and Visual Studio 2022 Build Tools or newer. In Visual Studio Installer, select **Desktop development with C++**, including the **MSVC x64/x86 build tools** (v143 for Visual Studio 2022), a **Windows 11 SDK**, and **C++ CMake tools for Windows**. The SDK provides `rc.exe` for the GPUI Windows manifest. Cargo builds the pinned GPUI 0.2.2 crate and its dependencies from `Cargo.lock`. [Microsoft Rust setup](https://learn.microsoft.com/en-us/windows/dev-environment/rust/setup)
+Mobile screen sharing remains in development. Linux hosting and receiving and Android receiving are future work. See the [compatibility record](docs/COMPATIBILITY.md) for measured coverage.
 
-Open **x64 Native Tools Command Prompt for VS**. Sign into GitHub with the account that has access to the private repository when Git Credential Manager prompts you. Then build and run the receiver.
+## Install and connect
 
-```bat
-git clone https://github.com/ryanonmars/local-display.git
-cd local-display
-rustup toolchain install 1.100.1-x86_64-pc-windows-msvc --profile minimal --component clippy --component rustfmt
-cargo +1.100.1-x86_64-pc-windows-msvc build --workspace --locked --target x86_64-pc-windows-msvc
-.\target\x86_64-pc-windows-msvc\debug\windows-probe.exe
-.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe --smoke-test
-.\target\x86_64-pc-windows-msvc\debug\display-desktop.exe
-```
+1. **Mac.** Download the notarized DMG for Apple Silicon, open it, and drag Local Display into Applications. Open the app and follow Screen Recording onboarding when you first share a display. The app offers signed automatic update checks and a manual **Check for Updates**. Update checks are optional. [macOS release](https://github.com/ryanonmars/local-display/releases/tag/v0.1.0)
+2. **iPhone or iPad.** Open TestFlight with the Apple Account invited to **Personal Testing**. Keep **Local Display 0.1.0 (5)**. Leave the receiver in the foreground while using the Mac display. [Mobile setup](docs/IOS.md)
+3. **Windows preview.** Extract the full ZIP before starting `display-desktop.exe`. Use the GPU vendor driver, and install the Media Feature Pack if you use Windows 11 N. [Windows x64 preview](https://github.com/ryanonmars/local-display/releases/tag/v0.1.0-preview.3) · [Microsoft Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n)
 
-Use the GPU vendor driver. Windows 11 N requires the Media Feature Pack and a restart for Media Foundation. Receiving uses Direct3D 11 and Media Foundation hardware H.264 decoding. The WDK and a virtual display driver are needed only for future Windows extended-display hosting. [Media Feature Pack](https://support.microsoft.com/en-au/windows/experience/platform-variants/media-feature-pack-for-windows-n)
+On each device choose **Add Device**, check that the eight-digit code matches, and approve it on both. Select **Extend** or **Mirror** on the Mac. Use **Arrangement** to position the extension next to your other displays. Paired devices can rediscover each other without repeating first-time pairing.
 
-The native MSVC build, GPUI smoke test, Media Foundation hardware decoding and Direct3D presentation passed on Windows 11 x64. For graphical pairing and a 720p wireless session from a Mac, follow the [Windows receiver guide](docs/testing/windows-receiver.md).
+Both devices must be able to reach each other over the local network. Wi-Fi and IP-capable wired streaming have been verified with Apple mobile receivers on the tested routes. Guest networks and client isolation can prevent discovery or connections. Normal Apple wireless activity can coincide with delivery gaps under load.
 
-## macOS
+## Security and privacy
 
-With full Xcode selected and Rustup installed, build and open the development bundle.
+Discovery supplies connection hints. Explicit pairing establishes device trust, and sessions use authenticated encrypted QUIC with pinned device identities. Streaming and pairing work without an internet connection or account. Software update checks are optional and use the internet when enabled. [Architecture](docs/ARCHITECTURE.md) · [Security](docs/SECURITY.md)
+
+Report suspected vulnerabilities privately to the repository owner. If you need a private contact, ask for one in an issue without describing the vulnerability. Keep private keys, device identities, addresses, diagnostic logs, and desktop captures out of public issues.
+
+## Development
+
+On macOS, select full Xcode and install Rustup. The development app has a separate identity and data directory.
 
 ```sh
 scripts/build-macos-dev-app.sh
-open "$PWD/target/dev/Local Display.app"
+open "$PWD/target/dev/Local Display Dev.app"
 ```
 
-Use [Design Preview](docs/UI.md#design-preview) to try the interface without a second computer.
+Use `--design-preview` to explore the interface using synthetic data. See the [local build guide](docs/BUILDING.md), [mobile build guide](docs/IOS.md), and [Windows development handoff](docs/WINDOWS.md).
 
-See the [build guide](docs/BUILDING.md) for consistent development signing and permission setup, the [project status](docs/STATUS.md) for the development handoff, and the [compatibility matrix](docs/COMPATIBILITY.md) for verified results.
+The source remains under its existing copyright terms. For public bug reports, include the platform and version, connection direction and steps to reproduce with synthetic content. Review [AGENTS.md](AGENTS.md) before contributing, and include relevant validation results with changes.

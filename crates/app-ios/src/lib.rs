@@ -1,4 +1,4 @@
-//! C ABI owned by an iOS/iPadOS foreground application.
+//! C ABI owned by a foreground iOS or iPadOS receiver.
 mod mobile;
 mod video;
 
@@ -86,14 +86,18 @@ pub unsafe extern "C" fn ld_receiver_create(
     let config = mobile::Config {
         path,
         name: name.to_owned(),
-        ipad,
+        platform: if ipad {
+            display_transport::presence::MachinePlatform::IpadOs
+        } else {
+            display_transport::presence::MachinePlatform::Ios
+        },
         auto_accept,
         hardware_available,
     };
     let (commands, input) = mpsc::channel(12);
     let (shutdown, close) = watch::channel(false);
     let Ok(worker) = thread::Builder::new()
-        .name("local-display-ios".into())
+        .name("local-display-receiver".into())
         .spawn(move || run_worker(config, callbacks, input, close))
     else {
         return std::ptr::null_mut();

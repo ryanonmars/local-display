@@ -54,6 +54,44 @@ pub async fn write_frame(
     writer: &mut (impl AsyncWrite + Unpin),
     frame: &VideoFrame,
 ) -> io::Result<()> {
+    writer.write_all(&frame_header(frame)?).await?;
+    writer.write_all(&frame.bytes).await
+}
+
+#[derive(Default, Debug)]
+pub struct FrameWriteProgress {
+    pub header_bytes: usize,
+    pub payload_bytes: usize,
+}
+
+/// Diagnostic variant that makes bytes accepted before cancellation available to the caller.
+pub async fn write_frame_with_progress(
+    writer: &mut (impl AsyncWrite + Unpin),
+    frame: &VideoFrame,
+    progress: &mut FrameWriteProgress,
+) -> io::Result<()> {
+    *progress = FrameWriteProgress::default();
+    write_counted(writer, &frame_header(frame)?, &mut progress.header_bytes).await?;
+    write_counted(writer, &frame.bytes, &mut progress.payload_bytes).await
+}
+
+async fn write_counted(
+    writer: &mut (impl AsyncWrite + Unpin),
+    mut bytes: &[u8],
+    accepted: &mut usize,
+) -> io::Result<()> {
+    while !bytes.is_empty() {
+        let count = writer.write(bytes).await?;
+        if count == 0 {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        *accepted += count;
+        bytes = &bytes[count..];
+    }
+    Ok(())
+}
+
+fn frame_header(frame: &VideoFrame) -> io::Result<[u8; HEADER_BYTES]> {
     if !(1..=MAX_FRAME_BYTES).contains(&frame.bytes.len()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -66,8 +104,7 @@ pub async fn write_frame(
     header[5..13].copy_from_slice(&frame.captured_ns.to_be_bytes());
     header[13..21].copy_from_slice(&frame.capture_delay_ns.to_be_bytes());
     header[21..29].copy_from_slice(&frame.encode_ns.to_be_bytes());
-    writer.write_all(&header).await?;
-    writer.write_all(&frame.bytes).await
+    Ok(header)
 }
 
 #[cfg(test)]
@@ -92,5 +129,33 @@ mod tests {
         header[..4].copy_from_slice(&1u32.to_be_bytes());
         let result = read_frame(&mut Cursor::new(header)).await;
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[tokio::test]
+    async fn diagnostic_write_retains_progress_if_cancelled_inside_a_frame() {
+        let frame = VideoFrame {
+            keyframe: false,
+            captured_ns: 42,
+            capture_delay_ns: 7,
+            encode_ns: 3,
+            bytes: vec![2; 16],
+        };
+        for (capacity, header, payload) in [(5, 5, 0), (HEADER_BYTES + 4, HEADER_BYTES, 4)] {
+            let (mut out, _unread) = tokio::io::duplex(capacity);
+            let mut progress = FrameWriteProgress::default();
+            {
+                let mut writing =
+                    std::pin::pin!(write_frame_with_progress(&mut out, &frame, &mut progress));
+                std::future::poll_fn(|cx| {
+                    assert!(std::future::Future::poll(writing.as_mut(), cx).is_pending());
+                    std::task::Poll::Ready(())
+                })
+                .await;
+            }
+            assert_eq!(
+                (progress.header_bytes, progress.payload_bytes),
+                (header, payload)
+            );
+        }
     }
 }

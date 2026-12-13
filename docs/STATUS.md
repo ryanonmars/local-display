@@ -1,5 +1,17 @@
 # Status
 
+## Stable everyday-use baseline
+
+Use the notarized macOS 0.1.0 (3) release at `/Applications/Local Display.app` and **Local Display 0.1.0 (5)** in the internal **Personal Testing** group on iPhone and iPad. Build 5 is the retained mobile baseline. Keep `target/dev/Local Display Dev.app` for isolated development. [macOS downloads](https://github.com/ryanonmars/local-display/releases/tag/v0.1.0) · [Mobile setup](IOS.md#internal-testflight)
+
+Physical Apple receiver checks covered secure pairing, trusted reconnection, Extend, Mirror, hardware decoding, and cleanup. Verified IP-capable wired and Wi-Fi runs used the same authenticated transport. Earlier results include native iPad geometry and independent cursor checks. Mac-to-Mac evidence is from native same-Mac testing. [Compatibility](COMPATIBILITY.md)
+
+During everyday use, connect from the regular Mac app. Use Arrangement when you need to move the extension or check its logical scaling. After stopping a session, macOS Displays should return to the usual screens. Reopen the mobile receiver when returning from its home screen. Sleep, wake, relaunch, and reconnect timing are useful observations during the pause. Manual update checks are available on the Mac when the display session is idle.
+
+Windows receiver requalification is the next development phase. [Windows handoff](WINDOWS.md)
+
+## Earlier qualification
+
 ## Native iPhone and iPad receiver
 
 The SwiftUI app uses the desktop Rust receiver, Bonjour, Keychain, VideoToolbox, and MetalKit. A signed build on a physical iPhone 16 Pro discovered and paired with the Mac, accepted a one-sided invitation, and displayed an AppKit window on an independent macOS virtual display. Physical mirroring, hardware decode, returned receiver statistics, and virtual-display cleanup were verified. The signed simulator received all three initial extended modes and exercised rotation, automatic acceptance, and background cleanup. [Mobile build and use](IOS.md) · [Mobile test evidence](testing/test-results.md#native-apple-mobile-receiver)

@@ -356,7 +356,12 @@ async fn receive_session<S: Sink>(
                     biased;
                     _ = wait_for_stop(stop) => break 'media false,
                     result = &mut control => {
-                        result?;
+                        result.inspect_err(|_| {
+                            tracing::debug!(
+                                stream_grants_sent = connection.stream_credit_updates_sent(),
+                                path = ?connection.path_metrics(), "receiver control read failed"
+                            );
+                        })?;
                         break 'media true;
                     }
                     result = &mut cursor => { result?; break 'media false; }
@@ -369,6 +374,7 @@ async fn receive_session<S: Sink>(
                         let present = sink.report(&report);
                         let arrival = arrivals.take_sample();
                         report.log(&present, arrival);
+                        tracing::debug!(stream_grants_sent = connection.stream_credit_updates_sent(), "receiver stream credit");
                         if started {
                             let receiver = report.statistics(&present, started_at.elapsed());
                             status(ReceiverProgress::Statistics {
@@ -396,16 +402,23 @@ async fn receive_session<S: Sink>(
                         }
                         metrics.note_activity(activity);
                     }
-                    result = &mut reading => break result?,
+                    result = &mut reading => break result.inspect_err(|error| {
+                        tracing::debug!(
+                            kind = ?error.kind(), stream_grants_sent = connection.stream_credit_updates_sent(),
+                            path = ?connection.path_metrics(), "receiver media read ended"
+                        );
+                    })?,
                 }
             };
             let arrived = Instant::now();
+            let frame_id = frame.captured_ns;
             arrivals.record(arrived);
             metrics.frames += 1;
             metrics.bytes += frame.bytes.len() as u64;
             if let Some(out) = &mut receipts {
                 if !chain.admit(frame.keyframe) {
-                    timeout(CONTROL_TIMEOUT, sequence.write(out, chain.finish(None)?)).await??;
+                    write_decoder_receipt(&mut sequence, out, frame_id, chain.finish(None)?)
+                        .await?;
                     continue;
                 }
             } else if !frame.keyframe
@@ -415,7 +428,6 @@ async fn receive_session<S: Sink>(
             }
             started = true;
             metrics.note_host_frame(&frame);
-            let frame_id = frame.captured_ns;
             let handling = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
             let activity = sink.decode(frame, arrived.duration_since(started_at))?;
             if let Some(handling) = handling {
@@ -436,7 +448,7 @@ async fn receive_session<S: Sink>(
             if S::SYNCHRONOUS_OUTPUT {
                 let outcome = chain.finish(Some(activity.decoded != 0))?;
                 if let Some(out) = &mut receipts {
-                    timeout(CONTROL_TIMEOUT, sequence.write(out, outcome)).await??;
+                    write_decoder_receipt(&mut sequence, out, frame_id, outcome).await?;
                 } else if outcome == Outcome::RequestSync {
                     // The final update on a stationary desktop may have failed.
                     // Do not rely on new motion producing a periodic keyframe.
@@ -461,6 +473,32 @@ async fn receive_session<S: Sink>(
         }
         stop_session(&mut control_out, control).await
     }
+}
+
+async fn write_decoder_receipt(
+    sequence: &mut Sequence,
+    stream: &mut display_transport::SendStream,
+    frame_id: u64,
+    outcome: display_transport::feedback::Outcome,
+) -> SessionResult {
+    let started = tracing::enabled!(tracing::Level::TRACE).then(Instant::now);
+    tracing::trace!(
+        frame_id,
+        ordinal = sequence.ordinal().saturating_add(1),
+        ?outcome,
+        "receiver writing decoder receipt"
+    );
+    timeout(CONTROL_TIMEOUT, sequence.write(stream, outcome)).await??;
+    if let Some(started) = started {
+        tracing::trace!(
+            frame_id,
+            ordinal = sequence.ordinal(),
+            ?outcome,
+            elapsed_us = started.elapsed().as_micros() as u64,
+            "receiver queued decoder receipt"
+        );
+    }
+    Ok(())
 }
 
 async fn read_running_control(
