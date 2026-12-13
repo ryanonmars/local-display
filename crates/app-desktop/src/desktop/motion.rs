@@ -230,6 +230,12 @@ struct Track {
     tick: RefCell<Option<(Instant, Task<()>)>>,
 }
 
+// Keep each name centered on its computer, even when labels extend
+// into the space under the connecting line.
+const CARD_COMPUTER: f32 = 124.;
+const CARD_LINK: f32 = 80.;
+pub(super) const CARD_CENTER_DISTANCE: f32 = CARD_COMPUTER + CARD_LINK;
+
 fn illustration(
     p: Palette,
     phase: Phase,
@@ -243,7 +249,7 @@ fn illustration(
         _ => 0.,
     };
     let (computer_width, link_width, height) = if wide {
-        (124., 80., 92.)
+        (CARD_COMPUTER, CARD_LINK, 92.)
     } else {
         (110., 62., 82.)
     };
