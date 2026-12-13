@@ -107,18 +107,20 @@ static bool consume(Frame *frame, int i, int timeScale, FILE *output, CMVideoCod
 
 int main(int argc, const char **argv) { @autoreleasepool {
     if (argc != 9 && argc != 10) {
-        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|sparse|demand|lowlat|vbv|speed|double-clock|hevc|hevc-offline INPUT.nv12 OUTPUT [REPEATS]\n");
+        fprintf(stderr, "Usage: quality-encode HEIGHT FRAMES TARGET_BPS WINDOW_MS PEAK_MULTIPLE stock|offline|sparse|demand|demand-step|lowlat|vbv|speed|double-clock|hevc|hevc-offline|hevc-demand INPUT.nv12 OUTPUT [REPEATS]\n");
         return 2;
     }
     int h = atoi(argv[1]), w = h == 2048 ? 2732 : h * 16 / 9, count = atoi(argv[2]), bps = atoi(argv[3]);
     double window = atof(argv[4]) / 1000, peak = atof(argv[5]);
     BenchmarkRateControl policy = BenchmarkAverage;
-    bool hevc = !strcmp(argv[6], "hevc") || !strcmp(argv[6], "hevc-offline");
+    bool hevcDemand = !strcmp(argv[6], "hevc-demand");
+    bool hevc = hevcDemand || !strcmp(argv[6], "hevc") || !strcmp(argv[6], "hevc-offline");
     CMVideoCodecType codec = hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264;
     // Change only the encoder-local clock and matching rate budget. The
     // quality harness still measures one picture per 1/60 s of real content.
     bool fastClock = !strcmp(argv[6], "double-clock");
-    bool demand = !strcmp(argv[6], "demand");
+    bool step = !strcmp(argv[6], "demand-step");
+    bool demand = hevcDemand || step || !strcmp(argv[6], "demand");
     bool sparse = !strcmp(argv[6], "sparse");
     int timeScale = fastClock ? FPS * 2 : FPS;
     if (!strcmp(argv[6], "lowlat")) policy = BenchmarkLowLatency;
@@ -130,7 +132,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
         bps > 100000000 || !isfinite(window) || window < 0 || window > 2 ||
         !isfinite(peak) || peak < 1 || peak > 5) return 2;
     int repeats = argc == 10 ? atoi(argv[9]) : 1;
-    if (repeats < 1 || repeats > 20000 / count) return 2;
+    if (repeats < 1 || repeats > 20000 / count || (step && repeats != 4)) return 2;
     FILE *file = fopen(argv[7], "rb");
     FILE *output = fopen(argv[8], "wx");
     if (!file || !output) {
@@ -157,6 +159,17 @@ int main(int argc, const char **argv) { @autoreleasepool {
         if (i >= Depth && !consume(slot, i - Depth, timeScale, output, codec)) { ok = false; break; }
         if (i && !(i % count) && (fgetc(file) != EOF || ferror(file) || fseek(file, 0, SEEK_SET))) {
             ok = false; break;
+        }
+        // Four identical loops in one session. Compare against "demand" x4.
+        // No drain or IDR at transitions. Score emitted bytes independently.
+        if (step && (i == count || i == 3 * count)) {
+            NSNumber *target = @(i == count ? bps * 3 / 4 : bps);
+            CFStringRef key = kVTCompressionPropertyKey_AverageBitRate;
+            status = VTSessionSetProperty(session, key, (__bridge CFNumberRef)target);
+            fprintf(stderr, "rate_step frame=%d bps=%d status=%d\n", i, target.intValue, status);
+            if (status || !benchmark_readback(session, key, (__bridge CFTypeRef)target)) {
+                ok = false; break;
+            }
         }
         CVPixelBufferRef buffer = read_source(file, w, h);
         if (!buffer) { ok = false; break; }
