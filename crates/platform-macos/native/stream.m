@@ -343,7 +343,7 @@ API_AVAILABLE(macos(12.3))
 - (void)stop;
 - (int)read:(uint32_t)waitMs output:(LDNativeFrame *)output;
 - (void)requestKeyframe;
-- (void)writeCompleted:(bool)keyframe;
+- (void)writeCompleted:(bool)keyframe requestSync:(bool)requestSync;
 - (void)consumeScreenSample:(CMSampleBufferRef)sample;
 - (void)drainLatest;
 - (void)scheduleDrainLocked;
@@ -667,8 +667,7 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
     [self scheduleDrainLocked];
 }
 
-- (void)requestKeyframe {
-    [_lock lock];
+- (void)requestKeyframeLocked {
     if (!_waitingForIDR) {
         // A queued sync sample already repairs the receiver before subsequent
         // deltas. Avoid discarding it in response to a duplicate request.
@@ -681,12 +680,17 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
             [self discardDependencies];
         }
     }
+}
+
+- (void)requestKeyframe {
+    [_lock lock];
+    [self requestKeyframeLocked];
     [_lock unlock];
 }
 
-// Called after Quinn has accepted one complete access unit. No encoded frame
+// Called after the negotiated receipt, or after the legacy QUIC write. No encoded frame
 // is discarded merely because the sender took longer than a refresh period.
-- (void)writeCompleted:(bool)keyframe {
+- (void)writeCompleted:(bool)keyframe requestSync:(bool)requestSync {
     [_lock lock];
     NSAssert(_inTransport > 0, @"unbalanced video write completion");
     _inTransport--;
@@ -694,6 +698,8 @@ static void capture_encoder_output(void *context, void *source, OSStatus status,
         NSAssert(_syncFramesInTransport > 0, @"unbalanced sync sample write completion");
         _syncFramesInTransport--;
     }
+    // Mark reference loss before the sample queue can use this credit for a delta.
+    if (requestSync) [self requestKeyframeLocked];
     [self scheduleDrainLocked];
     [_lock unlock];
 }
@@ -1072,9 +1078,9 @@ int ld_capture_read(void *handle, uint32_t wait_ms, LDNativeFrame *output) {
     }
 }
 
-void ld_capture_write_completed(void *handle, bool keyframe) {
+void ld_capture_write_completed(void *handle, bool keyframe, bool requestSync) {
     if (@available(macOS 12.3, *)) {
-        [(__bridge LDDisplayCapture *)handle writeCompleted:keyframe];
+        [(__bridge LDDisplayCapture *)handle writeCompleted:keyframe requestSync:requestSync];
     }
 }
 
@@ -1118,7 +1124,7 @@ int ld_bench_encoder(uint32_t display, uint32_t width, uint32_t height, uint32_t
         int got = [capture read:50 output:&frame];
         if (got < 0) { status = 6; break; }
         if (!got) continue;
-        [capture writeCompleted:frame.keyframe];
+        [capture writeCompleted:frame.keyframe requestSync:false];
         if (frame.captured_ns >= start && frame.captured_ns < end) {
             printf("encoded %llu %llu %llu %ld %d\n", (unsigned long long)frame.captured_ns,
                    (unsigned long long)frame.source_pts_ns, (unsigned long long)frame.encode_ns,

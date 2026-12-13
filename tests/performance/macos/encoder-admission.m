@@ -127,15 +127,15 @@ static void exercise(bool realtime) {
         assert([capture read:10 output:&frame] == 0);
         LDCaptureMetrics stalled = [capture metrics];
         assert(stalled.submitted == 3 && stalled.raw_replaced == 29);
-        [capture writeCompleted:sync[0]];
+        [capture writeCompleted:sync[0] requestSync:false];
         assert([capture read:2000 output:&frame] == 1);
         assert(frame.source_pts_ns == 550000000);
         bool postStallKey = frame.keyframe;
         decode_frame(decoder, frame, 33);
         for (int i = 1; i < 3; i++) {
-            [capture writeCompleted:sync[i]];
+            [capture writeCompleted:sync[i] requestSync:false];
         }
-        [capture writeCompleted:postStallKey];
+        [capture writeCompleted:postStallKey requestSync:false];
         assert([capture metrics].force_keyframe_submissions == 1);
         // Simulate a decoder reset on an idle desktop. No further SC frame
         // arrives. Many peer requests before write completion must yield one IDR.
@@ -147,7 +147,7 @@ static void exercise(bool realtime) {
         assert(frame.keyframe && frame.source_pts_ns == 550000000);
         decode_frame(decoder, frame, 33);
         [capture requestKeyframe];
-        [capture writeCompleted:true];
+        [capture writeCompleted:true requestSync:false];
         assert([capture read:100 output:&frame] == 0);
         LDCaptureMetrics recovered = [capture metrics];
         assert(recovered.captured == 33 && recovered.submitted == 5 && recovered.encoded == 5);
@@ -160,8 +160,15 @@ static void exercise(bool realtime) {
         [capture requestKeyframe];
         assert([capture read:2000 output:&frame] == 1 && frame.keyframe);
         decode_frame(decoder, frame, 33);
-        [capture writeCompleted:true];
         assert([capture metrics].recovery_replays == 2);
+        // The decoder rejected that sync itself. Its own outstanding ticket
+        // cannot satisfy a repair request made by the same receipt.
+        [capture writeCompleted:true requestSync:true];
+        assert([capture read:2000 output:&frame] == 1 && frame.keyframe);
+        assert(frame.source_pts_ns == 550000000);
+        decode_frame(decoder, frame, 33);
+        [capture writeCompleted:true requestSync:false];
+        assert([capture metrics].recovery_replays == 3);
 
         // Fail an already submitted recovery after a fresh capture becomes
         // available. Keep two access units in transport to exercise admission.
@@ -175,7 +182,7 @@ static void exercise(bool realtime) {
         // Complete any sync samples so the next request represents a new loss.
         for (int i = 0; i < 2; i++) {
             if (held[i]) {
-                [capture writeCompleted:true];
+                [capture writeCompleted:true requestSync:false];
             }
         }
         capture.deferred = dispatch_semaphore_create(0);
@@ -186,12 +193,12 @@ static void exercise(bool realtime) {
         [capture failDeferredCallback];
         for (int i = 0; i < 2; i++) {
             if (!held[i]) {
-                [capture writeCompleted:false];
+                [capture writeCompleted:false requestSync:false];
             }
         }
         assert([capture read:2000 output:&frame] == 1 && frame.keyframe);
         decode_frame(decoder, frame, 36);
-        [capture writeCompleted:true];
+        [capture writeCompleted:true requestSync:false];
 
         // A failed static recovery with no newer source must terminate the
         // session rather than leave the remote permanently waiting or spin.

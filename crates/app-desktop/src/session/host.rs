@@ -13,7 +13,7 @@ use display_receiver::statistics::{
 };
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,
-    feedback::{Outcome, Sequence},
+    feedback::{Outcome, ReceiptGuard, Sequence},
     video::{VideoFrame, write_frame},
 };
 use std::{
@@ -235,7 +235,7 @@ async fn serve_session(
                     Control::Stop {} => {
                         return Ok::<(), Box<dyn std::error::Error + Send + Sync>>(());
                     }
-                    Control::RequestKeyframe {} => {
+                    Control::RequestKeyframe {} if !feedback => {
                         remote_keyframe_requests.set(remote_keyframe_requests.get() + 1);
                         keyframe.store(true, Ordering::Release);
                     }
@@ -252,12 +252,28 @@ async fn serve_session(
         // When negotiated, keep the capture reservation until the receiver
         // has consumed that access unit. Only ordinal metadata crosses this
         // channel. Backpressure reaches the latest raw surface, never a delta.
-        let (tickets, mut pending) = mpsc::channel::<(u64, bool)>(8);
+        let (tickets, mut pending) = mpsc::channel::<(u64, bool, tokio::time::Instant)>(8);
         let acknowledgements = async {
             let mut input = None;
             let mut sequence = Sequence::default();
-            while let Some((frame_id, sync)) = pending.recv().await {
-                let outcome = timeout(VIDEO_TIMEOUT, async {
+            let mut guard = ReceiptGuard::default();
+            // A stationary desktop can be silent indefinitely after synchronization.
+            // While waiting for a repair, even a missing ticket must time out.
+            let mut repair_by = Some(tokio::time::Instant::now() + START_TIMEOUT);
+            loop {
+                let ticket = match repair_by {
+                    Some(limit) => tokio::time::timeout_at(limit, pending.recv()).await?,
+                    None => pending.recv().await,
+                };
+                let Some((frame_id, sync, mut deadline)) = ticket else { break };
+                if let Some(limit) = repair_by {
+                    deadline = deadline.min(limit);
+                }
+                // Waiting behind earlier tickets consumes this picture's budget.
+                if tokio::time::Instant::now() >= deadline {
+                    return Err("decoder feedback overdue".into());
+                }
+                let outcome = tokio::time::timeout_at(deadline, async {
                     let stream = match input.as_mut() {
                         Some(stream) => stream,
                         None => input.insert(connection.accept_video().await?),
@@ -265,12 +281,16 @@ async fn serve_session(
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(sequence.read(stream).await?)
                 }).await??;
                 tracing::trace!(frame_id, sync, ?outcome, receipt_ns = monotonic_ns(), "host decoder receipt");
+                guard.observe(sync, outcome)?;
+                if !guard.awaiting_sync() {
+                    repair_by = None;
+                } else if outcome == Outcome::RequestSync {
+                    let limit = tokio::time::Instant::now() + VIDEO_TIMEOUT * 2;
+                    repair_by = Some(repair_by.map_or(limit, |prior| prior.min(limit)));
+                    remote_keyframe_requests.set(remote_keyframe_requests.get() + 1);
+                }
                 if let Some(capture) = native_capture.upgrade() {
-                    capture.write_completed(sync);
-                    if outcome == Outcome::RequestSync {
-                        remote_keyframe_requests.set(remote_keyframe_requests.get() + 1);
-                        capture.request_keyframe();
-                    }
+                    capture.write_completed(sync, outcome == Outcome::RequestSync);
                 }
             }
             Err::<(), Box<dyn std::error::Error + Send + Sync>>("media sender closed".into())
@@ -301,9 +321,9 @@ async fn serve_session(
                     );
                 }
                 if feedback {
-                    tickets.try_send((frame.captured_ns,frame.keyframe))?;
+                    tickets.try_send((frame.captured_ns, frame.keyframe, tokio::time::Instant::now() + VIDEO_TIMEOUT))?;
                 } else if let Some(capture) = native_capture.upgrade() {
-                    capture.write_completed(frame.keyframe);
+                    capture.write_completed(frame.keyframe, false);
                 }
                 sent.set(
                     sent.get()
@@ -690,6 +710,11 @@ fn send_frames(
     stop: &AtomicBool,
     keyframe: &AtomicBool,
 ) {
+    // Qualification only. Ask for one replay after motion stops. A benchmark
+    // receiver rejects it so the real repair path must replay the same surface.
+    #[cfg(debug_assertions)]
+    let mut idle_probe =
+        (std::env::var("LOCAL_DISPLAY_TRIAL_IDLE_SYNC").as_deref() == Ok("1")).then(Instant::now);
     let mut send_queue_waits = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
@@ -749,7 +774,13 @@ fn send_frames(
                     );
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                #[cfg(debug_assertions)]
+                if idle_probe.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
+                    idle_probe = None;
+                    capture.request_keyframe();
+                }
+            }
             Err(error) => {
                 tracing::warn!(%error, "native capture failed");
                 break;

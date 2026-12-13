@@ -120,7 +120,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn ld_capture_stop(handle: *mut c_void);
     fn ld_capture_read(handle: *mut c_void, wait_ms: u32, output: *mut NativeFrame) -> c_int;
-    fn ld_capture_write_completed(handle: *mut c_void, keyframe: bool);
+    fn ld_capture_write_completed(handle: *mut c_void, keyframe: bool, request_sync: bool);
     fn ld_capture_request_keyframe(handle: *mut c_void);
     fn ld_capture_metrics(handle: *mut c_void, output: *mut CaptureMetrics);
     fn ld_decoder_create() -> *mut c_void;
@@ -284,9 +284,9 @@ impl Capture {
     }
 
     /// Release the encoder admission slot after the complete media write.
-    pub fn write_completed(&self, keyframe: bool) {
+    pub fn write_completed(&self, keyframe: bool, request_sync: bool) {
         // SAFETY: Capture is live and the reservation is updated under its native lock.
-        unsafe { ld_capture_write_completed(self.0.as_ptr(), keyframe) };
+        unsafe { ld_capture_write_completed(self.0.as_ptr(), keyframe, request_sync) };
     }
 
     pub fn request_keyframe(&self) {
