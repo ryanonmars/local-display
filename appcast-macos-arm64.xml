@@ -1,0 +1,26 @@
+<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
+--><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+    <channel>
+        <title>Local Display</title>
+        <item>
+            <title>0.1.0</title>
+            <pubDate>Sun, 13 Dec 2026 15:12:44 -0500</pubDate>
+            <sparkle:version>3</sparkle:version>
+            <sparkle:shortVersionString>0.1.0</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.3</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Local Display 0.1.0 is the first direct macOS release. It runs on Apple Silicon Macs with macOS 12.3 or later.
+
+- Pair with supported nearby receivers and extend or mirror the Mac desktop over your local network.
+- Configure display size, scaling, refresh rate, and position in Local Display.
+- This direct build keeps the existing macOS application identity and supports optional signed software updates.
+- Apple TV remains in development. Windows remains a receiver preview.
+]]></description>
+            <enclosure url="https://github.com/ryanonmars/local-display/releases/download/v0.1.0/local-display-v0.1.0-macos-arm64.zip" length="8639900" type="application/octet-stream" sparkle:edSignature="9cqjSm87s1i3iA4B8smtYpXJmr5JiOAyJTGzcXn9jefAtZa9WP62tQR+mJ20zGKvjtxWEiL5gK2jxbDQrz2wBg=="></enclosure>
+        </item>
+    </channel>
+</rss><!-- sparkle-signatures:
+edSignature: g4iaIpQX5JWpMDmqmg0yN2IcXzG0LmkHlNp02Dgv+2z4xlc02YivFJ4jGpyG6UTs/0hdx1VMgbkeKQKi6RsRDg==
+length: 1705
+-->
