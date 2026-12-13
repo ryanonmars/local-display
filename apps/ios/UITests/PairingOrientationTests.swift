@@ -107,6 +107,25 @@ final class ReceiverLayoutTests: XCTestCase {
         }
     }
 
+    func testMyDevicesKeepsPairingControlsWithoutDuplicateTitle() {
+        let device = XCUIDevice.shared
+        device.orientation = .landscapeLeft
+        defer { device.orientation = .portrait }
+        let app = launch("Trusted devices")
+        let section = app.staticTexts["Trusted devices"]
+        XCTAssertTrue(section.waitForExistence(timeout: 8))
+        XCTAssertFalse(app.navigationBars["My Devices"].exists)
+        let add = app.buttons["Add Device"].firstMatch
+        XCTAssertTrue(add.isHittable)
+        capture("MyDevices-wide")
+        add.tap()
+        let dialog = app.navigationBars["Add Device"]
+        XCTAssertTrue(dialog.waitForExistence(timeout: 5))
+        dialog.buttons["Cancel"].tap()
+        XCTAssertTrue(dialog.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(add.isHittable)
+    }
+
     func testDetailNavigationAndLargerText() {
         XCUIDevice.shared.orientation = .portrait
         let app = launch("Settings", arguments: ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityL"])
