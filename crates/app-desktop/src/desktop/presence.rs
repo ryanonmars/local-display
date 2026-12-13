@@ -5,7 +5,10 @@ use display_discovery::{Advertisement, NearbyBrowser, NearbyDevice, OperatingSys
 use display_protocol::VERSION;
 use display_transport::{
     Identity, TrustedPeer, fingerprint, is_local_route,
-    presence::{Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint},
+    presence::{
+        Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint, PresenceReport,
+        ReceiverScreen,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -44,6 +47,7 @@ pub(super) struct AvailableDevice {
     pub can_host: bool,
     pub can_receive: bool,
     pub addresses: Vec<SocketAddr>,
+    pub screen: Option<ReceiverScreen>,
 }
 
 pub(super) struct Presence {
@@ -207,7 +211,7 @@ async fn run(
         while probes.len() < MAX_PROBES
             && let Some((pin, address)) = reachability.next_probe(Instant::now())
         {
-            let probe = endpoint.probe(address, &trust[&pin]);
+            let probe = endpoint.probe_with_screen(address, &trust[&pin]);
             probes.spawn(async move { (pin, address, probe.await.ok()) });
         }
         let refresh_at = refreshed + TRUST_REFRESH;
@@ -337,12 +341,12 @@ mod tests {
             protocol_version: VERSION + 1,
             ..REPLY
         };
-        reachable.set_result(pin, route, Some(unsupported), now);
+        reachable.set_result(pin, route, Some((unsupported, None)), now);
         assert!(reachable.devices(now).is_empty());
         assert_eq!(reachable.next_probe(now), None);
         let retried = now + Duration::from_secs(2);
         assert_eq!(reachable.next_probe(retried), Some((pin, route)));
-        reachable.set_result(pin, route, Some(REPLY), retried);
+        reachable.set_result(pin, route, Some((REPLY, None)), retried);
         assert_eq!(
             reachable.devices(retried)[&pin],
             AvailableDevice {
@@ -350,6 +354,7 @@ mod tests {
                 can_host: false,
                 can_receive: true,
                 addresses: vec![route],
+                screen: None,
             }
         );
     }
@@ -366,7 +371,7 @@ mod tests {
         reachable.reconcile(&trusted, &records, now);
         assert_eq!(reachable.next_probe(now), Some((pin, route)));
         assert_eq!(reachable.next_probe(now), None);
-        reachable.set_result(pin, route, Some(REPLY), now);
+        reachable.set_result(pin, route, Some((REPLY, None)), now);
 
         reachable.reconcile(&trusted, &[], now);
         let half_grace = now + REMOVED_GRACE / 2;
@@ -376,7 +381,7 @@ mod tests {
         let recovered = now + REMOVED_GRACE + Duration::from_secs(1);
         reachable.reconcile(&trusted, &records, recovered);
         assert_eq!(reachable.next_probe(recovered), Some((pin, route)));
-        reachable.set_result(pin, route, Some(REPLY), recovered);
+        reachable.set_result(pin, route, Some((REPLY, None)), recovered);
         assert!(reachable.devices(recovered).contains_key(&pin));
         reachable.reconcile(&BTreeMap::new(), &records, recovered);
         assert!(reachable.devices(recovered).is_empty());
@@ -395,7 +400,7 @@ mod tests {
         reachable.reconcile(&trusted, &[hint(pin, old)], now);
         assert_eq!(reachable.next_probe(now), Some((pin, old)));
         reachable.reconcile(&trusted, &[hint(pin, new)], now);
-        reachable.set_result(pin, old, Some(REPLY), now);
+        reachable.set_result(pin, old, Some((REPLY, None)), now);
         assert!(reachable.devices(now).is_empty());
     }
 
@@ -428,7 +433,7 @@ mod tests {
         let due = now + Duration::from_secs(2);
         assert_eq!(reachable.next_probe(due), Some((pin, new)));
         assert!(reachable.devices(due).is_empty());
-        reachable.set_result(pin, new, Some(REPLY), due);
+        reachable.set_result(pin, new, Some((REPLY, None)), due);
         assert_eq!(reachable.devices(due)[&pin].addresses, [new]);
     }
 
@@ -469,7 +474,7 @@ mod tests {
         let mut reachable = Reachability::default();
         reachable.reconcile(&trusted, &[hint(pin, healthy)], now);
         assert_eq!(reachable.next_probe(now), Some((pin, healthy)));
-        reachable.set_result(pin, healthy, Some(REPLY), now);
+        reachable.set_result(pin, healthy, Some((REPLY, None)), now);
         reachable.reconcile(&trusted, &[hint(pin, healthy), hint(pin, other)], now);
         assert_eq!(
             reachable.next_deadline(true, now + TRUST_REFRESH),
@@ -489,12 +494,12 @@ mod tests {
         let mut reachable = Reachability::default();
         reachable.reconcile(&trusted, &[hint(pin, old)], now);
         assert_eq!(reachable.next_probe(now), Some((pin, old)));
-        reachable.set_result(pin, old, Some(REPLY), now);
+        reachable.set_result(pin, old, Some((REPLY, None)), now);
         reachable.reconcile(&trusted, &[hint(pin, new)], now);
 
         let recheck = now + Duration::from_secs(2);
         assert_eq!(reachable.next_probe(recheck), Some((pin, new)));
-        reachable.set_result(pin, new, Some(REPLY), recheck);
+        reachable.set_result(pin, new, Some((REPLY, None)), recheck);
         assert_eq!(reachable.devices(recheck)[&pin].addresses, [new]);
     }
 }
@@ -636,7 +641,7 @@ impl Reachability {
         &mut self,
         pin: Pin,
         route: SocketAddr,
-        response: Option<Availability>,
+        response: Option<PresenceReport>,
         now: Instant,
     ) {
         let Some(peer) = self.0.get_mut(&pin) else {
@@ -650,7 +655,9 @@ impl Reachability {
         else {
             return;
         };
-        if let Some(response) = response.filter(|value| value.protocol_version == VERSION) {
+        if let Some((response, screen)) =
+            response.filter(|(value, _)| value.protocol_version == VERSION)
+        {
             let os = match response.platform {
                 MachinePlatform::Mac => OperatingSystem::Mac,
                 MachinePlatform::Windows => OperatingSystem::Windows,
@@ -663,6 +670,7 @@ impl Reachability {
                     can_host: response.can_host,
                     can_receive: response.can_receive,
                     addresses: vec![route],
+                    screen,
                 },
                 now + LEASE,
             ));

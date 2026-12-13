@@ -31,13 +31,13 @@ use tokio::{
 
 pub type SessionResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
 
-// Presence v1 conveys the ability to receive, without a list of modes.
-// The desktop picker and mobile sink must agree on the conservative presets.
-pub const MOBILE_REFRESH_RATES: [u32; 2] = [30_000, 60_000];
+// Presence v1 has no list of modes. New tablet extension capabilities
+// do not expand the list of standard mobile mirror modes.
+pub use display_protocol::{REFRESH_RATES as MOBILE_REFRESH_RATES, TABLET_EXTENSIONS};
 
 pub fn supports_standard_mobile_mode(mode: DisplayMode) -> bool {
     mode.matches_presets(
-        &[(1280, 720), (1920, 1080), (2560, 1440)],
+        &display_protocol::STANDARD_RESOLUTIONS[..3],
         &MOBILE_REFRESH_RATES,
     )
 }

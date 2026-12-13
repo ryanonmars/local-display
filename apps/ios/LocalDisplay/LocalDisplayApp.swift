@@ -111,6 +111,9 @@ struct ReceiverRoot: View {
         .fullScreenCover(isPresented: sessionPresented) {
             FullscreenReceiver(model: model)
         }
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { _ in
+            model.updatePanel()
+        }
         .onChange(of: scenePhase, initial: true) { _, phase in
             model.updateScenePhase(phase)
         }

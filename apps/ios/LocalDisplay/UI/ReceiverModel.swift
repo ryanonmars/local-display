@@ -240,13 +240,20 @@ final class ReceiverModel {
         return [version, build.map { "(\($0))" }].compactMap { $0 }.joined(separator: " ")
     }
 
+    func updatePanel() {
+        engine?.updatePanel()
+    }
+
     func updateScenePhase(_ phase: ScenePhase) {
         guard preview == nil else { return }
         foreground = phase == .active
         switch phase {
         case .active:
             if hasStarted, !engineRunning { startEngine() }
-            if engineRunning { engine?.setAutomaticAcceptance(automaticAcceptance) }
+            if engineRunning {
+                engine?.updatePanel()
+                engine?.setAutomaticAcceptance(automaticAcceptance)
+            }
         case .inactive:
             if engineRunning { engine?.setAutomaticAcceptance(false) }
         case .background:
