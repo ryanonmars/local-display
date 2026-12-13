@@ -192,7 +192,8 @@ def check_untraced(args):
     if (args.trace_writer or args.tags or args.order or args.filler or args.demand
             or args.receipts or args.offline or args.sparse or args.fresh_drawables
             or args.credit_kib != 512 or args.gop != 1 or args.interval
-            or args.geometry_clock or args.document_clock or args.probe_reference_loss
+            or args.geometry_clock or args.document_clock or args.probe_idle_loss
+            or args.probe_reference_loss or args.probe_decoder_restart
             or args.probe_receiver_hold or args.probe_slow_trace):
         raise ValueError("--untraced requires ordinary sender and receiver settings")
 
@@ -397,6 +398,28 @@ def untraced_summary(output, schedule_file):
                 host_environment_samples=len(env.splitlines()), resources=stats)
 
 
+def confirm_idle_repair(frames, host_log):
+    # The unchanged image, failed replay and successful replay share the same
+    # capture timestamp. Require a new presentation, never count it as motion.
+    faults = [i for i, f in enumerate(frames) if "decoded_us" not in f.times]
+    if len(faults) != 1 or not 0 < faults[0] < len(frames) - 1:
+        raise ValueError("missing stationary intervention")
+    i = faults[0]
+    prior, failed, repair = frames[i-1:i+2]
+    events = re.findall(r"host decoder receipt frame_id=(\d+) sync=(true|false) outcome=(\w+)", host_log)
+    if (not failed.keyframe or not repair.keyframe or prior.capture != failed.capture
+            or repair.capture != failed.capture or "presented_us" not in prior.times
+            or "presented_us" not in repair.times or "decode_start_us" not in failed.times
+            or sum(e[2] == "RequestSync" for e in events) != 1
+            or events[i:i+2] != [(str(failed.capture), "true", "RequestSync"),
+                                 (str(failed.capture), "true", "Decoded")]):
+        raise ValueError("missing stationary sync replay or presentation")
+    delay = repair.times["presented_us"] - failed.times["decode_start_us"]
+    if delay <= 0:
+        raise ValueError("invalid stationary recovery timing")
+    return dict(repair_bytes=repair.size, failure_to_draw_ms=delay/1000)
+
+
 def confirm_repair(frames, host_log, ordinal=240):
     # A repair can replay the same raw frame. Use decoder input order, not
     # a dict keyed by capture timestamps. Withheld deltas never enter the sink.
@@ -437,6 +460,8 @@ def sender_environment(args, output):
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
+    if args.probe_idle_loss:
+        env["LOCAL_DISPLAY_TRIAL_IDLE_SYNC"] = "1"
     if args.demand:
         env["LOCAL_DISPLAY_TRIAL_DEMAND"] = "1"
     if args.receipts:
@@ -601,7 +626,11 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     if args.probe_receiver_hold:
         from trial_summary import receiver_hold
         print(receiver_hold(read_phone(output / "phone.csv")), flush=True)
-    if args.probe_reference_loss:
+    if args.probe_idle_loss:
+        print(confirm_idle_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
+    if args.probe_decoder_restart and "FRAME_PACING_TRACE decoder_restart input=240" not in read(console):
+        raise RuntimeError("missing decoder restart marker")
+    if args.probe_reference_loss or args.probe_decoder_restart:
         print(confirm_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
     if args.demand and not demand_prepared(read(log)):
         raise RuntimeError("demand refresh unavailable for this hardware/mode")
@@ -692,6 +721,8 @@ def main():
     p.add_argument("--ellipse", action="store_true", help="Continuous window motion without the two-axis pause")
     p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
     p.add_argument("--probe-receiver-hold", action="store_true", help="Dedicated build only. Pause decoder worker once")
+    p.add_argument("--probe-idle-loss", action="store_true", help="Withhold a replay of a stationary desktop")
+    p.add_argument("--probe-decoder-restart", action="store_true", help="Exercise decoder teardown in a recovery build")
     p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
     p.add_argument("--demand", action="store_true", help="Probe negotiated reference repair on measured encoders")
     p.add_argument("--receipts", action="store_true", help="Hold capture admission until negotiated synchronous decoder receipt")
@@ -714,11 +745,11 @@ def main():
         check_untraced(args)
     except ValueError as error:
         p.error(str(error))
-    if args.probe_slow_trace and (not args.trace_writer or args.probe_reference_loss
+    if args.probe_slow_trace and (not args.trace_writer or args.probe_reference_loss or args.probe_decoder_restart
                                   or args.probe_receiver_hold or args.order or args.filler
                                   or args.work not in ("scroll", "movement", "tags", "video")):
         p.error("use --trace-writer and one motion workload without other interventions")
-    if args.probe_receiver_hold and (args.probe_reference_loss or args.order or args.filler
+    if args.probe_receiver_hold and (args.probe_reference_loss or args.probe_decoder_restart or args.order or args.filler
                                      or args.work not in ("scroll", "movement", "tags", "video")):
         p.error("use one motion workload for the receiver hold")
     if args.geometry_clock and (args.work not in ("movement", "resize") or not args.tags):
@@ -734,7 +765,12 @@ def main():
         p.error("document timing requires --work scroll --tags")
     if args.demand and not (args.defaults and args.receipts):
         p.error("use --demand with --defaults and --receipts")
-    if args.probe_reference_loss and not (args.receipts and (args.sparse or args.demand) and not args.order):
+    if args.probe_idle_loss and (not args.demand or args.work != "static" or
+                                 args.probe_reference_loss or args.probe_decoder_restart):
+        p.error("idle repair requires a standalone static workload with --demand")
+    if args.probe_reference_loss and args.probe_decoder_restart:
+        p.error("only one decoder fault per session")
+    if (args.probe_reference_loss or args.probe_decoder_restart) and not (args.receipts and (args.sparse or args.demand) and not args.order):
         p.error("recovery probe requires standalone --sparse or --demand and --receipts")
     if args.sparse and (args.defaults or args.offline or args.filler or args.gop != 1):
         p.error("use --sparse alone or with --order")
@@ -754,7 +790,7 @@ def main():
     if not output.is_relative_to(Path("target/dev/perf").resolve()):
         p.error("use a new output directory under target/dev/perf")
     args.bundle = (Path("target/dev/Local Display.app").resolve() if args.dev_bundle
-                   else args.tools / "Trial.app")
+                   else (args.tools / "Trial.app").resolve())
     sp.run(["codesign", "--verify", "--strict", args.bundle], check=True)
     if host_pid(args.bundle / "Contents/MacOS/display-desktop"):
         p.error("host application is already running")
@@ -784,6 +820,10 @@ def main():
     flags = receiver_launch(args.credit_kib, args.fresh_drawables)
     if args.probe_receiver_hold:
         flags.append("--probe-receiver-hold")
+    if args.probe_idle_loss:
+        flags.append("--probe-idle-loss")
+    if args.probe_decoder_restart:
+        flags.append("--probe-decoder-restart")
     if args.probe_reference_loss:
         flags.append("--probe-reference-loss")
     with console.open("x") as log:

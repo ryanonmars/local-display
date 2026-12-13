@@ -293,6 +293,19 @@ class ReceiverTrials(unittest.TestCase):
         self.assertEqual(report["after_held_decode_ms"], 39)
         self.assertIsNone(receiver_hold(rows[:-1], ordinal=2)["after_held_decode_ms"])
 
+    def test_idle_repair_requires_identical_source_and_a_new_draw(self):
+        rows, _, _ = fixture([0, 17, 34], [0, 1, 2])
+        rows[1].times = {"decode_start_us": 17000}
+        log = "\n".join(f"host decoder receipt frame_id={rows[0].capture} sync=true outcome={state}"
+                        for state in ("Decoded", "RequestSync", "Decoded"))
+        with self.assertRaises(ValueError):
+            runner.confirm_idle_repair(rows, log)
+        rows[1].capture = rows[2].capture = rows[0].capture
+        self.assertGreater(runner.confirm_idle_repair(rows, log)["failure_to_draw_ms"], 0)
+        rows[2].times.pop("presented_us")
+        with self.assertRaises(ValueError):
+            runner.confirm_idle_repair(rows, log)
+
     def test_repair_probe_requires_recovery_and_a_new_draw(self):
         rows, _, _ = fixture(range(0, 170, 17), [0, 2])
         rows[1].times = {}
@@ -414,7 +427,7 @@ class ReceiverTrials(unittest.TestCase):
         base = dict(untraced=True, already_open=False, credit_kib=512, gop=1)
         switches = ("tags", "trace_writer", "order", "filler", "demand", "receipts",
                     "offline", "sparse", "fresh_drawables", "interval", "geometry_clock",
-                    "document_clock", "probe_reference_loss", "probe_receiver_hold", "probe_slow_trace")
+                    "document_clock", "probe_idle_loss", "probe_reference_loss", "probe_decoder_restart", "probe_receiver_hold", "probe_slow_trace")
         base.update(dict.fromkeys(switches, False))
         runner.check_untraced(Namespace(**base))
         self.assertEqual(runner.sender_environment(Namespace(**base), Path("unused")), {})

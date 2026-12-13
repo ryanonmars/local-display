@@ -45,6 +45,10 @@ private let videoLogger = Logger(subsystem: "LocalDisplay", category: "Video")
 // One decoder per stream. The Rust worker supplies validated AVCC slices.
 final class MobileVideoPipeline: @unchecked Sendable {
     private let decoderLock = NSLock()
+    #if LOCAL_DISPLAY_RECOVERY_BENCH
+    private var previousCapture: UInt64 = 0
+    private var rejectReplay = false
+    #endif
     private var frameTrace: FramePacingTrace?
     private var decoder: MobileH264Decoder?
     let display = MobileVideoDisplay()
@@ -66,6 +70,10 @@ final class MobileVideoPipeline: @unchecked Sendable {
             else {
                 return false
             }
+            #if LOCAL_DISPLAY_RECOVERY_BENCH
+            previousCapture = 0
+            rejectReplay = CommandLine.arguments.contains("--probe-idle-loss")
+            #endif
             frameTrace = FramePacingTrace.enabled ? FramePacingTrace() : nil
             if frameTrace != nil {
                 print("FRAME_PACING_TRACE start thermal=\(ProcessInfo.processInfo.thermalState.rawValue)")
@@ -92,6 +100,14 @@ final class MobileVideoPipeline: @unchecked Sendable {
                                                          keyframe: !sps.isEmpty, bytes: video.count,
                                                          decodeStart: CACurrentMediaTime()))
                     #if LOCAL_DISPLAY_RECOVERY_BENCH
+                    if frameTrace != nil, rejectReplay, hostID != 0,
+                       previousCapture == hostID, !sps.isEmpty {
+                        rejectReplay = false
+                        display.recordDecoderDrop()
+                        print("FRAME_PACING_TRACE idle_loss input=\(frameID)")
+                        return true
+                    }
+                    previousCapture = hostID
                     // Reproducible downstream stall on the media worker. The
                     // injected interval is included in input 240's trace and
                     // must be excluded from decoder service-time statistics.
@@ -105,6 +121,15 @@ final class MobileVideoPipeline: @unchecked Sendable {
                     if frameTrace != nil, frameID == 240,
                        CommandLine.arguments.contains("--probe-reference-loss") {
                         display.recordDecoderDrop()
+                        return true
+                    }
+                    // Exercise teardown and reconfiguration even if the repair
+                    // has byte-identical parameter sets to the original stream.
+                    if frameTrace != nil, frameID == 240,
+                       CommandLine.arguments.contains("--probe-decoder-restart") {
+                        _ = try decoder.missingOutput(status: kVTInvalidSessionErr)
+                        display.recordDecoderDrop()
+                        print("FRAME_PACING_TRACE decoder_restart input=240")
                         return true
                     }
                     #endif
@@ -150,7 +175,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
     }
 }
 
-private final class MobileH264Decoder {
+final class MobileH264Decoder {
     enum Output {
         case waitingForParameterSets
         case dropped
@@ -197,6 +222,21 @@ private final class MobileH264Decoder {
         format = nil
         hardware = nil
         checkedHardware = false
+    }
+
+    // Only synchronous decode outcomes reach this path. A missing picture
+    // reports zero output to the shared reference chain. Discard both the
+    // session and cached format so even an unchanged SPS/PPS recreates the
+    // decoder. Legacy streams wait for their next ordinary sync picture.
+    func missingOutput(status: OSStatus) throws -> Output {
+        switch status {
+        case noErr, kVTInvalidSessionErr, kVTVideoDecoderReferenceMissingErr,
+             kVTVideoDecoderBadDataErr, kVTVideoDecoderMalfunctionErr:
+            invalidate()
+            return .dropped
+        default:
+            throw Failure.native(status)
+        }
     }
 
     private func configure(sps: UnsafeRawBufferPointer, pps: UnsafeRawBufferPointer) throws {
@@ -278,15 +318,17 @@ private final class MobileH264Decoder {
         guard let sample else { throw Failure.emptySample }
 
         let result = SynchronousOutput()
-        try check(VTDecompressionSessionDecodeFrame(
+        let status = VTDecompressionSessionDecodeFrame(
             session, sampleBuffer: sample, flags: [], infoFlagsOut: nil,
             outputHandler: { status, flags, pixelBuffer, _, _ in
                 result.status = status
                 if !flags.contains(.frameDropped) { result.buffer = pixelBuffer }
             }
-        ))
-        try check(result.status)
-        guard let output = result.buffer else { return .dropped }
+        )
+        if status != noErr { return try missingOutput(status: status) }
+        guard result.status == noErr, let output = result.buffer else {
+            return try missingOutput(status: result.status)
+        }
 
         if !checkedHardware {
             checkedHardware = true
