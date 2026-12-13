@@ -493,6 +493,8 @@ def sender_environment(args, output):
                    LOCAL_DISPLAY_TRIAL_SECONDS=str(args.seconds))
     if args.filler:
         env["LOCAL_DISPLAY_FILLER_ORDER"] = args.filler
+    if getattr(args, "load_order", None):
+        env["LOCAL_DISPLAY_FILLER_ORDER"] = "load-" + args.load_order
     if args.tags:
         env["LOCAL_DISPLAY_CAPTURE_TAGS"] = "1"
     if args.trace_writer:
@@ -661,6 +663,9 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     if args.interval and f"interval_percent={args.interval} " not in read(log):
         raise RuntimeError("capture gate not confirmed")
     size = validate(output, schedule_file, require_tags=args.tags)
+    if args.load_order:
+        from load_probe import pressure_blocks
+        pressure_blocks(output, args.load_order)
     if args.order or args.filler:
         from trial_summary import summarize
         blocks = summarize(output)
@@ -755,9 +760,15 @@ def main():
     arm.add_argument("--defaults", action="store_true", help="Use the current automatic sender policy")
     arm.add_argument("--offline", action="store_true", help="Use VT RealTime=false throughout")
     arm.add_argument("--filler", choices=["ABBA", "BAAB"])
+    p.add_argument("--load-order", choices=["ABBA", "BAAB"],
+                   help="Alternate 5 s blocks of normal and padded media at fixed quality")
     arm.add_argument("--order", choices=["ABBA", "BAAB"],
                      help="Compare VT RealTime=true vs false on one leased display, seconds per arm")
     args = p.parse_args()
+    if args.load_order and (not args.demand or args.seconds < 45 or args.work not in ("scroll", "movement", "tags", "video")
+                            or args.probe_slow_trace or args.probe_decoder_restart or args.probe_receiver_hold
+                            or args.probe_reference_loss or args.tags or args.untraced):
+        p.error("load comparison requires traced --defaults --receipts --demand, one continuous workload >=45s, no fault injection")
     if args.expect_interface and args.verify_wifi:
         p.error("select one interface check")
     if args.verify_wifi and (not args.untraced or args.route != "auto"):

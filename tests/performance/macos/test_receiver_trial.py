@@ -14,6 +14,47 @@ from trial_summary import MotionPool, document_times, check_matched, probes, res
 
 
 class ReceiverTrials(unittest.TestCase):
+    def test_load_probe_checks_capture_clock_padding_and_order(self):
+        from load_probe import validate_markers
+        frames, _, _ = fixture([0, 5000, 14999, 15000, 25000])
+        rows = []
+        for frame, block, padding in zip(frames, [0, 1, 2, 3, 5], [0, 32000, 32000, 0, 32000]):
+            frame.size += padding
+            rows.append((frame.capture, block, padding))
+        self.assertEqual(validate_markers(rows, frames, "ABBA"), frames[0].capture)
+        for bad in [rows[:-1], list(reversed(rows)), rows[:1] + [(frames[1].capture, 1, 0)] + rows[2:]]:
+            with self.assertRaises(ValueError):
+                validate_markers(bad, frames, "ABBA")
+        with self.assertRaises(ValueError):
+            validate_markers(rows, frames, "BAAB")
+
+    def test_pressure_blocks_require_receipts_and_only_allow_a_tail_at_stop(self):
+        from load_probe import pressure_blocks, report
+        frames, _, _ = fixture(range(0, 45001, 1000))
+        lines = []
+        for f in frames:
+            block = (f.capture - frames[0].capture) // 5_000_000_000
+            padding = 32000 if "ABBA"[block % 4] == "B" else 0
+            f.size += padding
+            lines.append(f"load trial frame_id={f.capture} block={block} added={padding}\n")
+            lines.append(f"host decoder receipt frame_id={f.capture} sync=false outcome=Decoded "
+                         f"receipt_ns={f.capture + 40_000_000}\n")
+        with TemporaryDirectory() as folder, patch("load_probe.read_phone", return_value=frames):
+            run = Path(folder) / "run"
+            run.mkdir()
+            run.with_suffix(".log").write_text("block 0 scroll 5 50 5\nfinished 50\n")
+            host = run / "host.log"
+            host.write_text("".join(lines) + "load trial frame_id=51000000000 block=9 added=32000\n")
+            data = pressure_blocks(run, "ABBA")
+            self.assertEqual(report(data)["severe"], 20)  # includes cross-arm gaps
+            self.assertEqual(report(data)["feedback_age"], "40.00/40.00/40.00/40.00")
+            host.write_text("".join(lines[:41] + lines[42:]))  # one missing receipt
+            with self.assertRaisesRegex(ValueError, "missing decoder receipt"):
+                pressure_blocks(run, "ABBA")
+            host.write_text("".join(lines) + lines[0])
+            with self.assertRaisesRegex(ValueError, "in-flight"):
+                pressure_blocks(run, "ABBA")
+
     def test_router_only_probe_parses_rtt_separately_from_sequence_and_never_starts_display(self):
         main = runpy.run_path(str(Path(__file__).with_name("display-route.py")))["main"]
         with patch.dict(main.__globals__, gateway=lambda: ("en7", "192.168.1.1")), \

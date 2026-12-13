@@ -1,5 +1,5 @@
-//! Diagnostic intervention downstream of VideoToolbox. Move the same amount
-//! of H.264 filler data between slots without altering any coded pictures.
+//! Diagnostic intervention downstream of VideoToolbox. Vary either the burst
+//! distribution or sustained H.264 filler load without changing coded pictures.
 //! Excluded from release builds. Only the explicit signed trial CLI opts in.
 use display_transport::video::{MAX_FRAME_BYTES, VideoFrame};
 
@@ -10,26 +10,50 @@ const PROBE_SLOT: usize = 30;
 pub(super) struct BurstTrial {
     order: Option<[u8; 4]>,
     index: usize,
+    load_start: Option<u64>,
+    vary_load: bool,
 }
 
 impl BurstTrial {
     pub(super) fn from_environment() -> Self {
-        let order = if std::env::args_os().nth(1).as_deref() == Some("--trial-offer".as_ref()) {
-            match std::env::var("LOCAL_DISPLAY_FILLER_ORDER").as_deref() {
-                Ok("ABBA") => Some(*b"ABBA"),
-                Ok("BAAB") => Some(*b"BAAB"),
-                _ => None,
-            }
-        } else {
-            None
-        };
-        Self { order, index: 0 }
+        let (order, vary_load) =
+            if std::env::args_os().nth(1).as_deref() == Some("--trial-offer".as_ref()) {
+                match std::env::var("LOCAL_DISPLAY_FILLER_ORDER").as_deref() {
+                    Ok("ABBA") => (Some(*b"ABBA"), false),
+                    Ok("BAAB") => (Some(*b"BAAB"), false),
+                    Ok("load-ABBA") => (Some(*b"ABBA"), true),
+                    Ok("load-BAAB") => (Some(*b"BAAB"), true),
+                    _ => (None, false),
+                }
+            } else {
+                (None, false)
+            };
+        Self {
+            order,
+            index: 0,
+            load_start: None,
+            vary_load,
+        }
     }
 
     pub(super) fn apply(&mut self, mut frame: VideoFrame) -> std::io::Result<VideoFrame> {
         let Some(order) = self.order else {
             return Ok(frame);
         };
+        if self.vary_load {
+            // Equal time, not equal frame count. A blocked sender must not
+            // prolong the intervention. Never catch up omitted padding.
+            let start = *self.load_start.get_or_insert(frame.captured_ns);
+            let block = frame.captured_ns.saturating_sub(start) / 5_000_000_000;
+            let added = if order[(block % 4) as usize] == b'B' {
+                32_000
+            } else {
+                0
+            };
+            Self::pad(&mut frame, added)?;
+            tracing::trace!(frame_id = frame.captured_ns, block, added, "load trial");
+            return Ok(frame);
+        }
         let block = self.index / SLOTS;
         let slot = self.index % SLOTS;
         self.index += 1;
@@ -39,6 +63,19 @@ impl BurstTrial {
             (true, PROBE_SLOT) => PER_SLOT * SLOTS,
             _ => 0,
         };
+        Self::pad(&mut frame, added)?;
+        tracing::trace!(
+            frame_id = frame.captured_ns,
+            block,
+            slot,
+            burst,
+            added,
+            "filler trial"
+        );
+        Ok(frame)
+    }
+
+    fn pad(frame: &mut VideoFrame, added: usize) -> std::io::Result<()> {
         if added > 0 {
             let end = frame.bytes.len() + added;
             if end > MAX_FRAME_BYTES {
@@ -54,15 +91,7 @@ impl BurstTrial {
             frame.bytes.resize(end - 1, 0xff);
             frame.bytes.push(0x80);
         }
-        tracing::trace!(
-            frame_id = frame.captured_ns,
-            block,
-            slot,
-            burst,
-            added,
-            "filler trial"
-        );
-        Ok(frame)
+        Ok(())
     }
 }
 
@@ -71,10 +100,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn load_uses_elapsed_capture_time_without_backfilling_after_gaps() {
+        let mut trial = BurstTrial {
+            order: Some(*b"ABBA"),
+            index: 0,
+            load_start: None,
+            vary_load: true,
+        };
+        for (seconds, added) in [(0, 0), (5, 32000), (14, 32000), (15, 0), (25, 32000)] {
+            let input = [0, 0, 0, 2, 0x41, 0x80];
+            let frame = trial
+                .apply(VideoFrame {
+                    captured_ns: 3_000_000_000 + seconds * 1_000_000_000,
+                    capture_delay_ns: 0,
+                    encode_ns: 0,
+                    keyframe: false,
+                    bytes: input.to_vec(),
+                })
+                .unwrap();
+            assert!(frame.bytes.starts_with(&input));
+            assert_eq!(frame.bytes.len(), input.len() + added);
+        }
+    }
+
+    #[test]
     fn same_budget_unchanged_picture_and_one_burst_per_b_block() {
         let mut trial = BurstTrial {
             order: Some(*b"ABBA"),
             index: 0,
+            load_start: None,
+            vary_load: false,
         };
         let input = [0, 0, 0, 2, 0x41, 0x80];
         for expected_count in [60, 1, 1, 60, 60] {
