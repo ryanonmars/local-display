@@ -120,17 +120,8 @@ impl Desktop {
             return;
         }
         self.dismiss_peer_error(pin, cx);
-        self.kind = self.config.default_kind;
-        self.mode = self.config.default_mode;
-        if self
-            .available
-            .get(&pin)
-            .is_some_and(|device| device.os.is_mobile())
-            && !display_receiver::supports_standard_mobile_mode(self.mode)
-        {
-            self.mode.width = 1920;
-            self.mode.height = 1080;
-        }
+        self.modes
+            .open(&self.available[&pin], pin, self.live.is_some());
         self.receive_session = false;
         self.dialog = Some(Dialog::Connect(pin));
         cx.notify();
@@ -236,10 +227,7 @@ impl Desktop {
                     .when(!busy && self.can_share_with(pin), |footer| {
                         footer.child(button(
                             device_id("connect", pin),
-                            match self.config.default_kind {
-                                SessionKind::Extend => "Extend my desktop…",
-                                SessionKind::Mirror => "Mirror my desktop…",
-                            },
+                            "Connect…",
                             p,
                             Button::Primary,
                             cx,

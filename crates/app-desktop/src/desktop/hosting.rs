@@ -4,6 +4,7 @@ use super::{
     permission::{Access, Onboarding, Preferences},
     receiver::PeerSession,
 };
+use display_core::display::{Choice, Receiver};
 use display_platform_macos::{
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
     stream::{capture_access_available, request_capture_access},
@@ -18,13 +19,29 @@ pub(super) struct RemoteReceiver {
     pub label: String,
     pub name: String,
     pub addresses: Vec<SocketAddr>,
-    pub mode: DisplayMode,
+    pub profile: Receiver,
+    pub choice: Choice,
+    pub defaults: Choice,
+}
+
+impl RemoteReceiver {
+    fn remember(&self) {
+        let result = if self.choice == self.defaults.for_receiver(self.profile) {
+            super::modes::forget(self.pin)
+        } else {
+            super::modes::save(Some(self.pin), self.choice)
+        };
+        if result.is_err() {
+            tracing::warn!("Unable to save display preferences");
+        }
+    }
 }
 
 pub(super) struct Hosting {
     onboarding: Onboarding,
     host: Option<watch::Sender<bool>>,
     receiver: Option<RemoteReceiver>,
+    restart: Option<Choice>,
     notice: Option<String>,
     session: Option<crate::session::HostProgress>,
     generation: u64,
@@ -41,6 +58,7 @@ impl Hosting {
         })
         .detach();
         cx.on_app_quit(|view, _| {
+            view.restart = None;
             if let Some(host) = &view.host {
                 host.send_replace(true);
             }
@@ -53,6 +71,7 @@ impl Hosting {
             onboarding: Onboarding::new(prefs, capture_access_available()),
             host: None,
             receiver: None,
+            restart: None,
             notice: None,
             session: None,
             generation: 0,
@@ -170,8 +189,13 @@ impl Hosting {
                 &receiver.addresses,
                 crate::session::Request {
                     kind,
-                    mode: receiver.mode,
+                    mode: receiver.profile.resolve(receiver.choice).encoded,
                 },
+                receiver
+                    .profile
+                    .resolve(receiver.choice)
+                    .workspace
+                    .map(|w| w.scale),
                 send,
             ),
             None => crate::session::open_local_host(
@@ -197,6 +221,15 @@ impl Hosting {
                                 if view.generation == generation
                                     && view.host.as_ref().is_some_and(|stop| !*stop.borrow())
                                 {
+                                    if matches!(state, crate::session::HostProgress::Active { .. })
+                                        && !matches!(
+                                            view.session,
+                                            Some(crate::session::HostProgress::Active { .. })
+                                        )
+                                        && let Some(peer) = &view.receiver
+                                    {
+                                        peer.remember();
+                                    }
                                     view.session = Some(state);
                                     cx.notify();
                                 }
@@ -217,8 +250,18 @@ impl Hosting {
                     let _ = view.update(cx, |view, cx| {
                         view.host = None;
                         view.session = None;
+                        let restart = view.restart.take();
                         match result {
                             Ok(Ok(())) => {
+                                // Completion owns capture teardown and display removal.
+                                // Never start a second lease before that barrier.
+                                if let Some(choice) = restart
+                                    && let Some(peer) = &mut view.receiver
+                                {
+                                    peer.choice = choice;
+                                    view.choose(choice.kind, cx);
+                                    return;
+                                }
                                 if view.notice.as_deref() == Some("Disconnecting…") {
                                     view.notice = None;
                                 }
@@ -273,6 +316,7 @@ impl Hosting {
         if let Some(stop) = &self.host {
             stop.send_replace(true);
         }
+        self.restart = None;
         self.receiver = None;
         self.cancel(cx);
     }
@@ -369,7 +413,40 @@ impl Hosting {
         }
     }
 
+    pub(super) fn displayed(&self) -> Option<&RemoteReceiver> {
+        self.captured_display()?;
+        if *self.host.as_ref()?.borrow() {
+            return None;
+        }
+        self.receiver.as_ref()
+    }
+
+    pub(super) fn reconfigure(
+        &mut self,
+        pin: super::Pin,
+        choice: Choice,
+        defaults: Choice,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(peer) = self.displayed().filter(|peer| peer.pin == pin) else {
+            return;
+        };
+        let unchanged = peer.profile.resolve(choice) == peer.profile.resolve(peer.choice);
+        if let Some(receiver) = &mut self.receiver {
+            receiver.defaults = defaults;
+            if unchanged {
+                receiver.choice = choice;
+                receiver.remember();
+                cx.notify();
+                return;
+            }
+        }
+        self.stop(cx);
+        self.restart = Some(choice);
+    }
+
     fn stop(&mut self, cx: &mut Context<Self>) {
+        self.restart = None;
         if let Some(stop) = &self.host {
             stop.send_replace(true);
             self.notice = Some("Disconnecting…".into());

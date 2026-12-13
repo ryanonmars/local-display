@@ -58,6 +58,16 @@ pub struct Workspace {
     pub scale: u32,
 }
 
+impl Scaling {
+    pub fn required(size: Pixels) -> Option<Self> {
+        match size {
+            (1280, 720) => Some(Self::Workspace), // 640 × 360 is not a usable workspace.
+            (3840, 2160) => Some(Self::Sharp),    // 1x failed host activation checks.
+            _ => None,
+        }
+    }
+}
+
 impl Receiver {
     pub fn resolutions(self, kind: SessionKind) -> impl Iterator<Item = Pixels> {
         let tablet = kind == SessionKind::Extend
@@ -108,10 +118,9 @@ impl Receiver {
             .filter(|resolution| self.resolutions(kind).any(|r| r == *resolution))
             .unwrap_or_else(|| self.recommended(kind));
         let workspace = (kind == SessionKind::Extend).then(|| {
-            let scale = match ((width, height), choice.scaling) {
-                ((1280, 720), _) => 1,  // 640 × 360 is not a usable workspace.
-                ((3840, 2160), _) => 2, // 1x did not pass host activation checks.
-                (_, Scaling::Workspace) | ((1600, 1200), Scaling::Automatic) => 1,
+            let scale = Scaling::required((width, height)).unwrap_or(choice.scaling);
+            let scale = match (scale, (width, height)) {
+                (Scaling::Workspace, _) | (Scaling::Automatic, (1600, 1200)) => 1,
                 _ => 2,
             };
             Workspace {

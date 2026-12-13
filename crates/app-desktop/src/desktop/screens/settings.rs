@@ -40,7 +40,7 @@ impl Desktop {
         }
 
         let name = self.config.device_name().to_owned();
-        let mode = self.config.default_mode;
+
         let general = settings_group(
             "General",
             [
@@ -75,22 +75,7 @@ impl Desktop {
             ],
             p,
         );
-        let display = settings_group(
-            "Display defaults",
-            [
-                design::settings_row("Default mode", None, p).child(self.mode_control(
-                    p,
-                    cx,
-                    self.config.default_kind,
-                    true,
-                )),
-                design::settings_row("Resolution", None, p)
-                    .child(self.resolution_control(p, cx, mode, true, false)),
-                design::settings_row("Refresh rate", None, p)
-                    .child(self.refresh_control(p, cx, mode, true)),
-            ],
-            p,
-        );
+        let display = settings_group("Display defaults", self.display_controls(true, p, cx), p);
         let privacy = [design::settings_row("Incoming display requests", None, p).child(
             design::segments(p).children(
                 [("Ask", false), ("Auto-accept", true)]

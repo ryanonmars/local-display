@@ -91,6 +91,59 @@ impl Placements {
             .map(|entry| entry.origin))
     }
 
+    /// Prefer an exact saved workspace. Only infer an edge for a single,
+    /// unchanged host. The backend still validates live adjacency and ownership.
+    pub fn restore(&self, layout: &Layout) -> io::Result<Option<(i32, i32)>> {
+        let entries = self.read()?;
+        if let Some(exact) = entries.iter().find(|e| &e.layout == layout) {
+            return Ok(Some(exact.origin));
+        }
+        let [host] = layout.hosts.as_slice() else {
+            return Ok(None);
+        };
+        let Some(last) = entries
+            .iter()
+            .rev()
+            .find(|e| e.layout.hosts == layout.hosts)
+        else {
+            return Ok(None);
+        };
+        let (x, y) = (i64::from(last.origin.0), i64::from(last.origin.1));
+        let (left, top) = (i64::from(host.origin.0), i64::from(host.origin.1));
+        let right = left + i64::from(host.size.0);
+        let bottom = top + i64::from(host.size.1);
+        let (ow, oh) = last.layout.extension_size;
+        let (nw, nh) = layout.extension_size;
+        let (x, y) = if y < bottom
+            && y + i64::from(oh.min(nh)) > top
+            && (x + i64::from(ow) == left || x == right)
+        {
+            (
+                if x == right {
+                    right
+                } else {
+                    left - i64::from(nw)
+                },
+                y,
+            )
+        } else if x < right
+            && x + i64::from(ow.min(nw)) > left
+            && (y + i64::from(oh) == top || y == bottom)
+        {
+            (
+                x,
+                if y == bottom {
+                    bottom
+                } else {
+                    top - i64::from(nh)
+                },
+            )
+        } else {
+            return Ok(None);
+        };
+        Ok(i32::try_from(x).ok().zip(i32::try_from(y).ok()))
+    }
+
     pub fn save(&self, layout: Layout, origin: (i32, i32)) -> io::Result<()> {
         let mut entries = self.read()?;
         entries.retain(|entry| entry.layout != layout);
@@ -158,6 +211,29 @@ mod tests {
         assert!(Layout::new(hosts, (2560, 1440)).is_none());
         store(1).forget().unwrap();
         assert_eq!(store(1).lookup(&layout(monitors())).unwrap(), None);
+    }
+
+    #[test]
+    fn preserve_a_shared_edge_on_resize_but_prefer_an_exact_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Placements::for_peer(dir.path(), &[2; 32]);
+        let size = |w, h| Layout::new(vec![monitors()[0].clone()], (w, h)).unwrap();
+        store.save(size(1366, 1024), (-1366, 100)).unwrap();
+        assert_eq!(store.restore(&size(1280, 720)).unwrap(), Some((-1280, 100)));
+        store.save(size(1280, 720), (120, -720)).unwrap();
+        assert_eq!(store.restore(&size(960, 540)).unwrap(), Some((120, -540)));
+        assert_eq!(
+            store.restore(&size(1366, 1024)).unwrap(),
+            Some((-1366, 100))
+        );
+        store.save(size(1280, 720), (-1000, -720)).unwrap();
+        assert_eq!(store.restore(&size(960, 540)).unwrap(), None);
+        assert_eq!(
+            store
+                .restore(&Layout::new(monitors(), (1280, 720)).unwrap())
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
