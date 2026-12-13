@@ -22,6 +22,7 @@ PROFILES = {
     "offline": (0, 1, 1, "offline"),
     "sparse": (0, 1, 1, "sparse"),
     "demand": (0, 1, 1, "demand"),
+    "demand-step": (0, 1, 1, "demand-step"),
     "cap100": (100, 1.5, 1, "stock"),
     "cap100x2": (100, 2, 1, "stock"),
     "cap150": (150, 1.5, 1, "stock"),
@@ -36,6 +37,10 @@ PROFILES = {
     "hevc-offline": (0, 1, 1, "hevc-offline"),
     "hevc-75": (0, 1, .75, "hevc-offline"),
     "hevc-50": (0, 1, .50, "hevc-offline"),
+    # Match the Build 4 recovery-driven GOP before comparing codec budgets.
+    "hevc-demand": (0, 1, 1, "hevc-demand"),
+    "hevc-demand-75": (0, 1, .75, "hevc-demand"),
+    "hevc-demand-50": (0, 1, .50, "hevc-demand"),
 }
 
 
@@ -234,7 +239,9 @@ def main():
     parser.add_argument("--repeats", type=int, default=1,
                         help="repeat the reference in a single encoder session and score only the final loop")
     parser.add_argument("--profiles", nargs="+", choices=PROFILES,
-                        default=[p for p in PROFILES if not p.startswith("hevc")])
+                        default=[p for p in PROFILES if not p.startswith("hevc") and p != "demand-step"],
+                        help="demand-step requires --repeats 4 (100/75/75/100%%). "
+                             "frames.csv covers all loops, decoded scores cover the final loop.")
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument("--source-only", action="store_true")
     stages.add_argument("--encode-only", action="store_true")
@@ -251,6 +258,8 @@ def main():
         parser.error("use 121–900 frames")
     if args.repeats < 1 or args.frames * args.repeats > 20000:
         parser.error("use at least one repetition and at most 20,000 total pictures")
+    if "demand-step" in args.profiles and args.repeats != 4:
+        parser.error("demand-step needs four consecutive loops in one session")
     if args.repeats != 1 and args.crops_only:
         parser.error("crops are for single-pass streams only")
     root = (args.directory / str(args.height)).resolve()

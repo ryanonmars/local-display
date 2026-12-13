@@ -1,10 +1,10 @@
-// Offline hardware probe. See --help. Scalar metadata only; four synthetic buffers.
+// Offline hardware probe. See --help. Scalar metadata only; synthetic or packed NV12 fixture.
 // clang -O2 -fobjc-arc -Wall -Wextra -Werror -framework Foundation -framework CoreMedia \
 //   -framework CoreVideo -framework VideoToolbox encoder-recovery.m -o encoder-recovery
 #import <Foundation/Foundation.h>
 #import <VideoToolbox/VideoToolbox.h>
 
-enum { FrameCount = 210, ForceIDR = 97, ForceUnacknowledgedLTR = 137 };
+enum { FrameCount = 210, ForceIDR = 97, AckAt = 129, GapStart = 132, Repair = 137 };
 typedef struct { CMSampleBufferRef sample; OSStatus status; } Packet;
 
 static void encoded(void *unused, void *source, OSStatus status, VTEncodeInfoFlags flags,
@@ -15,7 +15,7 @@ static void encoded(void *unused, void *source, OSStatus status, VTEncodeInfoFla
     if (sample && !(flags & kVTEncodeInfo_FrameDropped)) packet->sample = (CMSampleBufferRef)CFRetain(sample);
 }
 
-static CVPixelBufferRef picture(int width, int height, int step) {
+static CVPixelBufferRef picture(int width, int height, int step, FILE *file) {
     CVPixelBufferRef pixel = NULL;
     NSDictionary *attributes = @{(__bridge id)kCVPixelBufferIOSurfacePropertiesKey: @{}};
     if (CVPixelBufferCreate(NULL, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -25,6 +25,14 @@ static CVPixelBufferRef picture(int width, int height, int step) {
         size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pixel, plane);
         uint8_t *dst = CVPixelBufferGetBaseAddressOfPlane(pixel, plane);
         for (size_t y = 0; y < CVPixelBufferGetHeightOfPlane(pixel, plane); y++) {
+            if (file) {
+                if (fread(dst + y * stride, 1, width, file) != (size_t)width) {
+                    CVPixelBufferUnlockBaseAddress(pixel, 0);
+                    CFRelease(pixel);
+                    return NULL;
+                }
+                continue;
+            }
             for (int x = 0; x < width; x++)
                 dst[y * stride + x] = plane ? 128 :
                     ((x + step * 16) % 320 < 48 ? 220 : 48 + ((x / 5 ^ y / 7) & 63));
@@ -90,7 +98,7 @@ static bool sameImage(CVPixelBufferRef a, CVPixelBufferRef b) {
     return equal;
 }
 
-static OSStatus decodeRange(Packet *packets, int first, int compareAt, CVPixelBufferRef *images) {
+static OSStatus decodeRange(Packet *packets, int first, int compareAt, bool gap, CVPixelBufferRef *images) {
     if (!packets[first].sample) return kVTVideoDecoderBadDataErr;
     VTDecompressionSessionRef decoder = NULL;
     NSDictionary *spec = @{(__bridge id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
@@ -99,6 +107,7 @@ static OSStatus decodeRange(Packet *packets, int first, int compareAt, CVPixelBu
         (__bridge CFDictionaryRef)spec, (__bridge CFDictionaryRef)attrs, NULL, &decoder);
     if (status) return status;
     for (int i = first; !status && i < compareAt + RecoveryPictures; i++) {
+        if (gap && i >= GapStart && i < compareAt) continue;
         if (!packets[i].sample) { status = kVTVideoDecoderBadDataErr; break; }
         status = VTDecompressionSessionDecodeFrameWithOutputHandler(decoder, packets[i].sample, 0, NULL,
             ^(OSStatus err, VTDecodeInfoFlags flags, CVImageBufferRef image, CMTime pts, CMTime duration) {
@@ -116,36 +125,53 @@ static OSStatus decodeRange(Packet *packets, int first, int compareAt, CVPixelBu
     return status;
 }
 
-static bool restartDecoder(Packet *packets, int start) {
-    CVPixelBufferRef intact[RecoveryPictures] = {}, cold[RecoveryPictures] = {};
-    OSStatus referenceStatus = decodeRange(packets, 0, start, intact);
-    OSStatus coldStatus = decodeRange(packets, start, start, cold);
-    unsigned outputs = 0, matches = 0;
+static bool compareDecoder(Packet *packets, int start, bool gap, bool negativeControl) {
+    CVPixelBufferRef intact[RecoveryPictures] = {}, test[RecoveryPictures] = {};
+    OSStatus referenceStatus = decodeRange(packets, 0, start, false, intact);
+    OSStatus testStatus = decodeRange(packets, gap ? 0 : start, start, gap, test);
+    unsigned outputs = 0, referenceOutputs = 0, matches = 0;
     for (int i = 0; i < RecoveryPictures; i++) {
-        outputs += cold[i] != NULL;
-        matches += sameImage(intact[i], cold[i]);
-        if (cold[i]) CVPixelBufferRelease(cold[i]);
+        referenceOutputs += intact[i] != NULL;
+        outputs += test[i] != NULL;
+        matches += sameImage(intact[i], test[i]);
+        if (test[i]) CVPixelBufferRelease(test[i]);
         if (intact[i]) CVPixelBufferRelease(intact[i]);
     }
-    printf("cold_start=%d outputs=%u pixel_matches=%u of %d status=%d reference_status=%d\n",
-           start, outputs, matches, RecoveryPictures, coldStatus, referenceStatus);
-    return !referenceStatus && !coldStatus && matches == RecoveryPictures;
+    printf("%s=%d outputs=%u pixel_matches=%u of %d status=%d reference_status=%d\n",
+           gap ? "warm_after_gap" : "cold_start", start, outputs, matches, RecoveryPictures, testStatus, referenceStatus);
+    // A missing reference output or a decode error cannot prove divergence.
+    return !referenceStatus && !testStatus && referenceOutputs == RecoveryPictures &&
+           outputs == RecoveryPictures && (negativeControl ? matches < RecoveryPictures : matches == RecoveryPictures);
+}
+
+static NSNumber *ltrToken(CMSampleBufferRef sample) {
+    if (!sample) return nil;
+    NSDictionary *attachment = [(__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample,false) firstObject];
+    id token = attachment[(__bridge id)kVTSampleAttachmentKey_RequireLTRAcknowledgementToken]
+        ?: (__bridge id)CMGetAttachment(sample,kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,NULL);
+    return [token isKindOfClass:NSNumber.class] ? token : nil;
 }
 
 int main(int argc, const char *argv[]) { @autoreleasepool {
-    if (argc != 3 || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440") && strcmp(argv[1], "2048")) ||
+    if ((argc != 3 && argc != 4) || (strcmp(argv[1], "1080") && strcmp(argv[1], "1440") && strcmp(argv[1], "2048")) ||
         (strcmp(argv[2], "ordinary") && strcmp(argv[2], "sparse") && strcmp(argv[2], "auto") && strcmp(argv[2], "demand") && strcmp(argv[2], "cap100") && strcmp(argv[2], "cap100x2") &&
          strcmp(argv[2], "slice16k") &&
-         strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr"))) {
-        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|auto|demand|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr\n");
+         strcmp(argv[2], "lowlat") && strcmp(argv[2], "lowlat-slice16k") && strcmp(argv[2], "lowlat-ltr") &&
+         strcmp(argv[2], "ltr-control") && strcmp(argv[2], "ltr-ack") &&
+         strcmp(argv[2], "ltr-full") && strcmp(argv[2], "demand-ltr"))) {
+        fprintf(stderr, "Usage: encoder-recovery 1080|1440|2048 ordinary|sparse|auto|demand|cap100|cap100x2|slice16k|lowlat|lowlat-slice16k|lowlat-ltr|ltr-control|ltr-ack|ltr-full|demand-ltr [INPUT.nv12]\n");
         return 2;
     }
     int height = atoi(argv[1]), width = height == 2048 ? 2732 : height * 16 / 9;
     bool automatic = !strcmp(argv[2], "auto");
-    bool demand = !strcmp(argv[2], "demand");
+    bool demandLTR = !strcmp(argv[2], "demand-ltr");
+    bool demand = demandLTR || !strcmp(argv[2], "demand");
     bool sparse = automatic || demand || !strcmp(argv[2], "sparse");
-    bool ltr = !strcmp(argv[2], "lowlat-ltr");
-    bool low = !strncmp(argv[2], "lowlat", 6);
+    bool control = !strcmp(argv[2], "ltr-control");
+    bool full = !strcmp(argv[2], "ltr-full");
+    bool acknowledge = full || control || demandLTR || !strcmp(argv[2], "ltr-ack");
+    bool ltr = acknowledge || !strcmp(argv[2], "lowlat-ltr");
+    bool low = (ltr && !demandLTR) || !strncmp(argv[2], "lowlat", 6);
     NSMutableDictionary *spec = [@{(__bridge id)kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:@YES} mutableCopy];
     if (low) spec[(__bridge id)kVTVideoEncoderSpecification_EnableLowLatencyRateControl] = @YES;
     VTCompressionSessionRef encoder = NULL;
@@ -193,15 +219,39 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
     }
     CVPixelBufferRef pictures[4] = {};
     Packet packets[FrameCount] = {};
-    for (int i = 0; i < 4 && !status; i++) if (!(pictures[i] = picture(width,height,i))) status = -1;
+    FILE *file = argc == 4 ? fopen(argv[3], "rb") : NULL;
+    if (argc == 4 && !file) status = -1;
+    for (int i = 0; !file && i < 4 && !status; i++)
+        if (!(pictures[i] = picture(width, height, i, NULL))) status = -1;
     for (int i = 0; i < FrameCount && !status; i++) {
         NSDictionary *request = nil;
         if (i == ForceIDR) request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES};
-        if (ltr && i == ForceUnacknowledgedLTR)
+        // Both warm arms drain at the same point. Model receipt only of
+        // post-IDR tokens strictly before the five omitted samples.
+        if (acknowledge && i == AckAt) {
+            status = VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
+            if (status) break;
+            NSMutableArray *tokens = [NSMutableArray array];
+            for (int j = ForceIDR; j < AckAt; j++) {
+                NSNumber *token = ltrToken(packets[j].sample);
+                if (token) [tokens addObject:token];
+            }
+            printf("ack_tokens=%lu at=%d withheld=[%d,%d) force=%d\n",
+                   (unsigned long)tokens.count, i, GapStart, Repair, !control);
+            if (!tokens.count) { status = -1; break; }
+            request = @{(__bridge id)kVTEncodeFrameOptionKey_AcknowledgedLTRTokens:tokens};
+        }
+        if (full && i == Repair)
+            request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceKeyFrame:@YES};
+        else if (ltr && !control && i == Repair)
             request = @{(__bridge id)kVTEncodeFrameOptionKey_ForceLTRRefresh:@YES};
-        status = VTCompressionSessionEncodeFrame(encoder, pictures[i % 4], CMTimeMake(i,60), CMTimeMake(1,60),
+        CVPixelBufferRef input = file ? picture(width, height, i, file) : pictures[i % 4];
+        if (!input) { status = -1; break; }
+        status = VTCompressionSessionEncodeFrame(encoder, input, CMTimeMake(i,60), CMTimeMake(1,60),
             (__bridge CFDictionaryRef)request, &packets[i], NULL);
+        if (file) CVPixelBufferRelease(input);
     }
+    if (file) fclose(file);
     if (!status) status = VTCompressionSessionCompleteFrames(encoder,kCMTimeInvalid);
     VTCompressionSessionInvalidate(encoder);
     CFRelease(encoder);
@@ -213,15 +263,21 @@ int main(int argc, const char *argv[]) { @autoreleasepool {
         size_t slices = 0, maxSliceBytes = 0;
         if (!inspect(packets[i].sample, &idr, &slices, &maxSliceBytes) || packets[i].status) status = -1;
         if (i == ForceIDR) forcedIDR = idr;
-        if (idr || (ltr && i == ForceUnacknowledgedLTR))
+        if (full && i == Repair && !idr) status = -1;
+        if (acknowledge && i >= GapStart && i < Repair && idr) status = -1;
+        if (idr || (ltr && i == Repair))
             printf("frame=%d idr=%d slices=%zu max_slice_bytes=%zu bytes=%zu\n", i, idr, slices, maxSliceBytes, CMSampleBufferGetTotalSampleSize(packets[i].sample));
-        NSDictionary *attachment = [(__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(packets[i].sample,false) firstObject];
-        if (attachment[(__bridge id)kVTSampleAttachmentKey_RequireLTRAcknowledgementToken] ||
-            CMGetAttachment(packets[i].sample,kVTSampleAttachmentKey_RequireLTRAcknowledgementToken,NULL)) tokens++;
+        if (ltrToken(packets[i].sample)) tokens++;
         outputs++;
     }
-    bool recovered = !status && forcedIDR && restartDecoder(packets, ForceIDR);
-    if (ltr && !status) (void)restartDecoder(packets, ForceUnacknowledgedLTR);
+    bool recovered = !status && forcedIDR && compareDecoder(packets, ForceIDR, false, false);
+    if (ltr && !status) {
+        bool cold = compareDecoder(packets, Repair, false, false);
+        if (full && !cold) recovered = false;
+    }
+    if (acknowledge && !status) {
+        if (!compareDecoder(packets, Repair, true, control)) recovered = false;
+    }
     printf("outputs=%u ltr_token_frames=%u force_idr=%d status=%d\n",outputs,tokens,forcedIDR,status);
     for (int i = 0; i < FrameCount; i++) if (packets[i].sample) CFRelease(packets[i].sample);
     for (int i = 0; i < 4; i++) if (pictures[i]) CFRelease(pictures[i]);
