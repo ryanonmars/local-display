@@ -173,7 +173,8 @@ impl Desktop {
             ))
             .child(
                 div()
-                    .w(px(328.))
+                    .w(px(motion::CARD_CENTER_DISTANCE + LABEL_WIDTH))
+                    .max_w_full()
                     .flex()
                     .justify_between()
                     .child(computer_label(
@@ -491,13 +492,17 @@ impl Desktop {
     }
 }
 
+const LABEL_WIDTH: f32 = motion::CARD_CENTER_DISTANCE - 16.;
+
 fn computer_label(name: &str, platform: &str, p: Palette) -> Div {
     div()
-        .w(px(124.))
+        .w(px(LABEL_WIDTH))
+        .min_w_0()
         .text_center()
         .child(
             div()
                 .font_weight(FontWeight::SEMIBOLD)
+                .w_full()
                 .truncate()
                 .child(name.to_owned()),
         )
