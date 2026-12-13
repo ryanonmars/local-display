@@ -20,7 +20,7 @@ edition = "2024"
 rust-version = "1.100"
 
 [workspace.metadata.release.macos]
-build = 2
+build = 3
 minimum-os = "12.3"
 
 [workspace.dependencies]

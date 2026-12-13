@@ -8,6 +8,27 @@ import gop_trial as trial
 
 
 class GOPTrialTests(unittest.TestCase):
+    def test_receiver_schedule_counts_unique_presentations_separately(self):
+        rows = [
+            trial.Frame(1, 100_000_000, True, 10, 0,
+                        {"decode_start_us": 10_000, "decoded_us": 11_000,
+                         "submit_us": 12_000, "presented_us": 20_000}),
+            trial.Frame(2, 100_000_000, False, 10, 0,
+                        {"decode_start_us": 21_000, "decoded_us": 22_000,
+                         "submit_us": 23_000, "presented_us": 36_000}),
+            trial.Frame(3, 200_000_000, False, 10, 0,
+                        {"decode_start_us": 80_000, "decoded_us": 81_000, "replaced_us": 83_000}),
+            trial.Frame(4, 300_000_000, False, 10, 0,
+                        {"decode_start_us": 90_000, "decoded_us": 91_000, "submit_us": 93_000}),
+        ]
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            trial.summarize_receiver_schedule([("scroll", 0, 1_000_000_000)], rows)
+        self.assertIn("4 inputs (4.00 fps)", output.getvalue())
+        self.assertIn("submit_us: 2 unique (2.00 fps)", output.getvalue())
+        self.assertIn("presented_us: 1 unique (1.00 fps)", output.getvalue())
+        self.assertIn("Frames replaced before submission: 1", output.getvalue())
+
     def test_drawable_recovery_uses_elapsed_times_and_requires_five_fresh_frames(self):
         def rows(times):
             return [trial.Frame(i, 8_000_000_000 + host * 1_000_000, False, 1, 0,

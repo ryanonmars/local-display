@@ -88,6 +88,9 @@ holder.autoresizingMask = [.width, .height]
 holder.wantsLayer = true
 holder.layer = video
 let start = ProcessInfo.processInfo.systemUptime
+let reportSchedule = ProcessInfo.processInfo.environment["LOCAL_DISPLAY_WORKLOAD_SCHEDULE"] == "1"
+func mediaHostSeconds() -> Double { CMTimeGetSeconds(CMClockGetTime(CMClockGetHostTimeClock())) }
+let scheduleStart = reportSchedule ? mediaHostSeconds() : 0
 var phase: String?
 let formatter = ISO8601DateFormatter()
 formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -114,6 +117,9 @@ let finish: () -> Never = {
     player.pause()
     window.close()
     report("complete")
+    if reportSchedule, ProcessInfo.processInfo.systemUptime - start >= phaseSeconds * Double(selected.count) {
+        print("finished \(mediaHostSeconds())")
+    }
     if traceUpdates {
         print("updates_ns=" + updates.map(String.init).joined(separator: ","))
         if !changedFrames.isEmpty {
@@ -142,6 +148,12 @@ let tick: () -> Void = {
     if phase != selected[next] {
         phase = selected[next]
         report("phase=\(selected[next])")
+        if reportSchedule {
+            let begin = scheduleStart + Double(next) * phaseSeconds
+            let actual = max(begin, mediaHostSeconds())
+            print("block \(next) \(selected[next]) \(begin) \(begin + phaseSeconds) \(actual)")
+            fflush(stdout)
+        }
         if phase == "video" {
             window.setFrameOrigin(origin)
             scroll.removeFromSuperview()

@@ -1,6 +1,7 @@
-"""Join phase markers in a Mac GOP trial to the physical iPhone's per-frame CSV.
+"""Analyze the per-frame receiver trace from a physical Apple device.
 
 Usage: python3 gop_trial.py host.log phone.csv [--trim 2]
+       python3 gop_trial.py schedule.log receiver.csv --schedule
 Timestamps are differenced on each endpoint and clock separately. Host capture
 IDs assign receiver frames to a trial and join encoder metadata. Keep all inputs
 in receiver sequence, including inputs superseded before presentation.
@@ -313,6 +314,35 @@ def summarize(phase, frames, pulled, written, trim):
                       f"({len(recovered)}/{len(holds)} confirmed within 2s)")
 
 
+def summarize_receiver_schedule(blocks, frames):
+    for name, start, end in blocks:
+        rows = [frame for frame in frames if start <= frame.capture < end]
+        if any(frame.recording == 1 for frame in rows):
+            raise ValueError(f"screen recording was active during {name}")
+        seconds = (end - start) / 1e9
+        print(f"\n{name}: {seconds:.2f} s measured, {len(rows)} inputs ({len(rows) / seconds:.2f} fps)")
+        for stage in ("decode_start_us", "decoded_us", "submit_us", "presented_us"):
+            stamps = sorted(frame.times[stage] for frame in rows if stage in frame.times)
+            unique = len({frame.capture for frame in rows if stage in frame.times})
+            gaps = [(b - a) / 1000 for a, b in zip(stamps, stamps[1:])]
+            print(f"  {stage}: {unique} unique ({unique / seconds:.2f} fps), "
+                  f"interval ms {distribution(gaps)}, >=80 ms {sum(gap >= 80 for gap in gaps)}")
+        for label, first, second in (
+                ("Decode", "decode_start_us", "decoded_us"),
+                ("Waiting for draw", "offered_us", "draw_start_us"),
+                ("Drawable acquisition", "acquire_start_us", "acquired_us"),
+                ("GPU execution", "gpu_start_us", "gpu_end_us"),
+                ("Decode to presentation", "decoded_us", "presented_us")):
+            durations = [(frame.times[second] - frame.times[first]) / 1000
+                         for frame in rows if first in frame.times and second in frame.times
+                         and frame.times[second] >= frame.times[first]]
+            print(f"  {label} ms: {distribution(durations)} (n={len(durations)})")
+        print("  Frames replaced before submission: "
+              f"{sum('replaced_us' in frame.times and 'submit_us' not in frame.times for frame in rows)}. "
+              f"Render failures: {sum('render_failed_us' in frame.times for frame in rows)}. "
+              f"Presentation skipped: {sum('skipped' in frame.times for frame in rows)}.")
+
+
 def pooled(phases, rows, names, trim):
     """Aggregate each block's observations. Never measure a gap across two blocks."""
     groups = {stage: {"at sync": [], "near sync": [], "ordinary delta": []} for stage in STAGES}
@@ -366,12 +396,20 @@ def main():
     p.add_argument("host", type=Path)
     p.add_argument("phone", type=Path)
     p.add_argument("--trim", type=float, default=2)
+    p.add_argument("--schedule", action="store_true",
+                   help="use the first file as an external workload schedule and report receiver stages")
     p.add_argument("--pool", action="append", default=[], metavar="PHASE,PHASE",
                    help="pool named blocks after checking their actual GOP and rate policy")
     p.add_argument("--off-sync-holds", action="store_true",
                    help="trace ordinary delta drawable gaps of at least 80 ms back to their source timestamps")
     args = p.parse_args()
     try:
+        if args.schedule:
+            if args.pool or args.off_sync_holds:
+                p.error("--schedule uses receiver-only evidence")
+            print("Timing in ms, nearest-rank p50/p95/p99/max. Presentation uses Metal drawable callbacks.")
+            summarize_receiver_schedule(windows(args.host.read_text(), args.trim), read_phone(args.phone))
+            return
         phases, pulled, written = read_host(args.host)
         rows = read_phone(args.phone)
         if not math.isfinite(args.trim) or args.trim < 0 or any(
