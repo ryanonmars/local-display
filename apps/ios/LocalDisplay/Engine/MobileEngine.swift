@@ -58,12 +58,30 @@ enum JSONValue: Codable, Sendable {
     }
 }
 
+/// Native panel pixels never come from the current window's size in points.
+/// Keep the receiver's current orientation separate from its panel dimensions.
+struct ReceiverPanel: Equatable {
+    let width: UInt16
+    let height: UInt16
+    let portrait: Bool
+
+    init?(native: CGSize, orientation: UIInterfaceOrientation) {
+        guard orientation.isPortrait || orientation.isLandscape,
+              let x = UInt16(exactly: native.width), let y = UInt16(exactly: native.height),
+              x > 0, y > 0 else { return nil }
+        width = max(x, y)
+        height = min(x, y)
+        portrait = orientation.isPortrait
+    }
+}
+
 @MainActor
 final class MobileEngine {
     private let video: MobileVideoPipeline
     private let onEvent: @MainActor (EngineEvent) -> Void
     private var desiredAutomaticAcceptance = false
     private var bridge: NativeHandle?
+    private var lastPanel: ReceiverPanel?
     private var teardown: Task<Void, Never>?
     private var localPin: String?
     private var presencePort: UInt16?
@@ -111,6 +129,7 @@ final class MobileEngine {
                     }
                 }
                 if bridge == nil { throw StartupError.worker }
+                updatePanel()
             } catch {
                 bonjour.stop()
                 onEvent(EngineEvent(kind: "error", message: error.localizedDescription))
@@ -123,10 +142,30 @@ final class MobileEngine {
         bonjour.stop()
         localPin = nil
         presencePort = nil
+        lastPanel = nil
         trustedPins.removeAll()
         if let bridge {
             self.bridge = nil
             teardown = Task.detached { bridge.close() }
+        }
+    }
+
+    func updatePanel() {
+        guard let bridge,
+              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive && $0.keyWindow != nil }),
+              let panel = ReceiverPanel(
+                native: scene.screen.nativeBounds.size,
+                orientation: scene.effectiveGeometry.interfaceOrientation
+              ), panel != lastPanel else { return }
+
+        // This optional hint goes to the pinned presence endpoint only. A full
+        // command mailbox must not interrupt pairing or an active session.
+        let command: [String: Any] = [
+            "command": "set_screen", "width": panel.width, "height": panel.height, "portrait": panel.portrait
+        ]
+        if let bytes = try? JSONSerialization.data(withJSONObject: command), bridge.send(bytes) {
+            lastPanel = panel
         }
     }
 
@@ -176,6 +215,7 @@ final class MobileEngine {
     private func consume(_ event: EngineEvent) {
         switch event.kind {
         case "ready":
+            updatePanel()
             localPin = event.pin
             presencePort = event.receiving_available == true ? event.port : nil
             updatePresence()

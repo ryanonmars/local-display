@@ -4,6 +4,24 @@ import XCTest
 @testable import LocalDisplay
 
 final class ReceiverModelTests: XCTestCase {
+    func testPanelReportsNativePixelsSeparatelyFromSceneOrientation() throws {
+        let tablet = try XCTUnwrap(ReceiverPanel(
+            native: CGSize(width: 2048, height: 2732), orientation: .landscapeLeft
+        ))
+        XCTAssertEqual(tablet.width, 2732)
+        XCTAssertEqual(tablet.height, 2048)
+        XCTAssertFalse(tablet.portrait)
+
+        let phone = try XCTUnwrap(ReceiverPanel(
+            native: CGSize(width: 2622, height: 1206), orientation: .portrait
+        ))
+        XCTAssertEqual(phone.width, 2622)
+        XCTAssertEqual(phone.height, 1206)
+        XCTAssertTrue(phone.portrait)
+        XCTAssertNil(ReceiverPanel(native: .zero, orientation: .portrait))
+        XCTAssertNil(ReceiverPanel(native: CGSize(width: 2048, height: 2732), orientation: .unknown))
+    }
+
     @MainActor
     func testPreviewNeverPersistsItsPreferences() throws {
         let suite = try XCTUnwrap(UserDefaults(suiteName: "LocalDisplayPreview-\(UUID())"))

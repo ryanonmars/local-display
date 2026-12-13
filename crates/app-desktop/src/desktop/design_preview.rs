@@ -366,6 +366,7 @@ fn fixture(view: &mut Desktop, pin: Pin, name: &str, os: OperatingSystem, online
                 can_host: true,
                 can_receive: true,
                 addresses: Vec::new(),
+                screen: None,
             },
         );
     }

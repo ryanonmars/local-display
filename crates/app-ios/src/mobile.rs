@@ -2,13 +2,15 @@ use super::{Callbacks, video::NativeSink};
 use display_pairing::{PairedDevice, TrustStore, load_identity};
 use display_protocol::{DISPLAY_PORT, DisplayMode, SessionKind, VERSION};
 use display_receiver::{
-    MOBILE_REFRESH_RATES, ReceiverProgress, Request, SessionResult, run_with,
+    MOBILE_REFRESH_RATES, ReceiverProgress, Request, SessionResult, TABLET_EXTENSIONS, run_with,
     supports_standard_mobile_mode,
 };
 use display_transport::{
     Identity, PairedEndpoint, TrustedPeer, fingerprint, is_local_route,
     pairing::{self, APPROVAL_TIME, IncomingPairing},
-    presence::{Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint},
+    presence::{
+        Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint, ReceiverScreen,
+    },
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -44,7 +46,6 @@ pub(crate) struct Config {
 impl Config {
     fn supports_offer(&self, kind: SessionKind, mode: DisplayMode) -> bool {
         // Only an explicit iPad extension can select these additional modes.
-        const TABLET_EXTENSIONS: [(u16, u16); 3] = [(1600, 1200), (2048, 1536), (2732, 2048)];
         self.hardware_available
             && (supports_standard_mobile_mode(mode)
                 || (self.ipad
@@ -56,6 +57,11 @@ impl Config {
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Command {
+    SetScreen {
+        width: u16,
+        height: u16,
+        portrait: bool,
+    },
     SetAutomatic {
         enabled: bool,
     },
@@ -215,6 +221,14 @@ async fn run_with_identity(
                 }
             }
             Some(command) = commands.recv() => match command {
+                Command::SetScreen { width, height, portrait } => {
+                    endpoint.set_screen(ReceiverScreen {
+                        width,
+                        height,
+                        portrait,
+                        tablet_extensions: config.ipad,
+                    });
+                }
                 Command::SetAutomatic { enabled } => auto = enabled,
                 Command::SetPairing { enabled: true } if pairing.is_none() => {
                     pairing = Some(start_pairing(
@@ -709,6 +723,20 @@ mod integration {
                 )
                 .unwrap();
 
+                command
+                    .send(Command::SetScreen {
+                        width: 2622,
+                        height: 1206,
+                        portrait: true,
+                    })
+                    .await
+                    .unwrap();
+                assert!(
+                    offers
+                        .probe_with_screen(mobile_route, &trusted_mobile)
+                        .await
+                        .is_err()
+                );
                 assert!(offers.probe(mobile_route, &trusted_mobile).await.is_err());
                 command
                     .send(Command::SetPairing { enabled: true })
@@ -758,6 +786,19 @@ mod integration {
                 let availability = offers.probe(mobile_route, &trusted_mobile).await.unwrap();
                 assert_eq!(availability.platform, MachinePlatform::Ios);
                 assert!(!availability.can_host && availability.can_receive);
+                let expected_screen = ReceiverScreen {
+                    width: 2622,
+                    height: 1206,
+                    portrait: true,
+                    tablet_extensions: false,
+                };
+                assert_eq!(
+                    offers
+                        .probe_with_screen(mobile_route, &trusted_mobile)
+                        .await
+                        .unwrap(),
+                    (availability, Some(expected_screen))
+                );
 
                 let mode = DisplayMode {
                     width: 1280,

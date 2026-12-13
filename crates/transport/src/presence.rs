@@ -8,6 +8,10 @@ use std::{collections::BTreeMap, future::Future, io, net::SocketAddr, sync::Arc,
 use tokio::time::timeout;
 
 const ALPN: &[u8] = b"local-display-presence/1";
+// The original requester rejects more than four reply bytes. Only send
+// a screen extension when both peers explicitly negotiate presence/2.
+const SCREEN_ALPN: &[u8] = b"local-display-presence/2";
+const SCREEN_REPLY_BYTES: usize = 9;
 const REQUEST: &[u8; 4] = b"LDP?";
 const DEADLINE: Duration = Duration::from_secs(2);
 const OFFER_PREFIX: &[u8; 4] = b"LDO?";
@@ -133,11 +137,76 @@ impl Availability {
     }
 }
 
+/// Physical panel pixels (long edge first) and interface orientation at the
+/// last authenticated probe. Neither the viewport nor the encoded video size.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiverScreen {
+    pub width: u16,
+    pub height: u16,
+    pub portrait: bool,
+    /// Additional 4:3 modes for an extension, never for a mirror.
+    pub tablet_extensions: bool,
+}
+
+impl ReceiverScreen {
+    fn valid(self, receiver: Availability) -> bool {
+        self.width >= self.height
+            && self.height != 0
+            && receiver.can_receive
+            && (!self.tablet_extensions || receiver.platform == MachinePlatform::IpadOs)
+    }
+
+    fn append(self, response: &mut Vec<u8>) {
+        response.extend(self.width.to_be_bytes());
+        response.extend(self.height.to_be_bytes());
+        response.push(u8::from(self.portrait) | (u8::from(self.tablet_extensions) << 1));
+    }
+}
+
+pub type PresenceReport = (Availability, Option<ReceiverScreen>);
+
+fn decode_report(bytes: &[u8]) -> Result<PresenceReport, TransportError> {
+    let Some((base, extra)) = bytes.split_at_checked(4) else {
+        return Err(TransportError::PresenceProtocol);
+    };
+    let receiver = Availability::decode(base)?;
+    match *extra {
+        [] => Ok((receiver, None)),
+        [w0, w1, h0, h1, flags] if flags & !3 == 0 => {
+            let screen = ReceiverScreen {
+                width: u16::from_be_bytes([w0, w1]),
+                height: u16::from_be_bytes([h0, h1]),
+                portrait: flags & 1 != 0,
+                tablet_extensions: flags & 2 != 0,
+            };
+            if !screen.valid(receiver) {
+                return Err(TransportError::PresenceProtocol);
+            }
+            Ok((receiver, Some(screen)))
+        }
+        _ => Err(TransportError::PresenceProtocol),
+    }
+}
+
+fn reports_screen(connection: &Connection) -> bool {
+    connection
+        .handshake_data()
+        .and_then(|data| data.downcast::<quinn::crypto::rustls::HandshakeData>().ok())
+        .is_some_and(|data| data.protocol.as_deref() == Some(SCREEN_ALPN))
+}
+
+enum Query {
+    Availability,
+    Screen,
+    Offer([u8; OFFER_BYTES]),
+}
+
 pub struct PresenceEndpoint {
     endpoint: Endpoint,
     identity: Arc<Identity>,
     pins: Arc<Pins>,
     availability: Availability,
+    screen: Option<ReceiverScreen>,
     transport: Arc<TransportConfig>,
 }
 
@@ -164,12 +233,19 @@ impl PresenceEndpoint {
             }),
             pins: Arc::default(),
             availability,
+            screen: None,
             transport: Arc::new(transport),
         })
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
         self.endpoint.local_addr()
+    }
+
+    /// Update the next authenticated probe. No new socket, multicast
+    /// advertisement, or change to a running stream is required on rotation.
+    pub fn set_screen(&mut self, screen: ReceiverScreen) {
+        self.screen = screen.valid(self.availability).then_some(screen);
     }
 
     /// Replace the inbound roots and exact certificate pins together.
@@ -198,6 +274,12 @@ impl PresenceEndpoint {
                 self.identity.key.clone_key(),
             )?;
         tls.alpn_protocols = vec![ALPN.to_vec()];
+        if matches!(
+            self.availability.platform,
+            MachinePlatform::Ios | MachinePlatform::IpadOs
+        ) {
+            tls.alpn_protocols.insert(0, SCREEN_ALPN.to_vec());
+        }
         tls.send_tls13_tickets = 0;
         let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
             .map_err(|_| TransportError::Config)?;
@@ -228,6 +310,7 @@ impl PresenceEndpoint {
                 incoming,
                 pins: self.pins.clone(),
                 availability: self.availability,
+                screen: self.screen,
             });
         }
     }
@@ -237,8 +320,17 @@ impl PresenceEndpoint {
         address: SocketAddr,
         peer: &TrustedPeer,
     ) -> impl Future<Output = Result<Availability, TransportError>> + use<> {
-        let exchange = self.exchange(address, peer, REQUEST.to_vec(), 4, DEADLINE);
+        let exchange = self.exchange(address, peer, Query::Availability);
         async move { Availability::decode(&exchange.await?) }
+    }
+
+    pub fn probe_with_screen(
+        &self,
+        address: SocketAddr,
+        peer: &TrustedPeer,
+    ) -> impl Future<Output = Result<PresenceReport, TransportError>> + use<> {
+        let exchange = self.exchange(address, peer, Query::Screen);
+        async move { decode_report(&exchange.await?) }
     }
 
     pub fn offer(
@@ -248,9 +340,8 @@ impl PresenceEndpoint {
         kind: SessionKind,
         mode: DisplayMode,
     ) -> impl Future<Output = Result<OfferReply, TransportError>> + use<> {
-        let exchange = encode_offer(kind, mode).map(|message| {
-            self.exchange(address, peer, message.to_vec(), 1, OFFER_TIMEOUT + DEADLINE)
-        });
+        let exchange = encode_offer(kind, mode)
+            .map(|message| self.exchange(address, peer, Query::Offer(message)));
         async move { OfferReply::decode(&exchange?.await?) }
     }
 
@@ -258,9 +349,7 @@ impl PresenceEndpoint {
         &self,
         address: SocketAddr,
         peer: &TrustedPeer,
-        message: Vec<u8>,
-        max_reply_bytes: usize,
-        reply_deadline: Duration,
+        query: Query,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + use<> {
         let endpoint = self.endpoint.clone();
         let identity = self.identity.clone();
@@ -279,6 +368,9 @@ impl PresenceEndpoint {
             .with_root_certificates(roots)
             .with_client_auth_cert(vec![identity.certificate.clone()], identity.key.clone_key())?;
             tls.alpn_protocols = vec![ALPN.to_vec()];
+            if matches!(query, Query::Screen) {
+                tls.alpn_protocols.insert(0, SCREEN_ALPN.to_vec());
+            }
             tls.resumption = rustls::client::Resumption::disabled();
             let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)
                 .map_err(|_| TransportError::Config)?;
@@ -289,9 +381,16 @@ impl PresenceEndpoint {
             if exact_certificate(&connection) != Some(expected) {
                 return Err(TransportError::PeerIdentity);
             }
+            let (message, max_reply_bytes, reply_deadline): (&[u8], _, _) = match &query {
+                Query::Offer(message) => (message, 1, OFFER_TIMEOUT + DEADLINE),
+                Query::Screen if reports_screen(&connection) => {
+                    (REQUEST, SCREEN_REPLY_BYTES, DEADLINE)
+                }
+                _ => (REQUEST, 4, DEADLINE),
+            };
             let mut receive = timeout(DEADLINE, async {
                 let (mut send, receive) = connection.open_bi().await?;
-                send.write_all(&message).await.map_err(protocol_error)?;
+                send.write_all(message).await.map_err(protocol_error)?;
                 send.finish().map_err(protocol_error)?;
                 Ok::<_, TransportError>(receive)
             })
@@ -309,6 +408,7 @@ pub struct PresenceRequest {
     incoming: Incoming,
     pins: Arc<Pins>,
     availability: Availability,
+    screen: Option<ReceiverScreen>,
 }
 
 impl PresenceRequest {
@@ -342,7 +442,13 @@ impl PresenceRequest {
         })
         .await??;
         let response = if request.as_slice() == REQUEST {
-            availability.encode().to_vec()
+            let mut response = availability.encode().to_vec();
+            if let Some(screen) = self.screen
+                && reports_screen(&connection)
+            {
+                screen.append(&mut response);
+            }
+            response
         } else {
             let (kind, mode) = decode_offer(&request)?;
             let result = if availability.can_receive {
@@ -434,6 +540,68 @@ mod tests {
             probe.probe(server.local_addr().unwrap(), expected_peer),
         );
         result
+    }
+
+    const TABLET: Availability = Availability {
+        platform: MachinePlatform::IpadOs,
+        ..WINDOWS
+    };
+    const PANEL: ReceiverScreen = ReceiverScreen {
+        width: 2732,
+        height: 2048,
+        portrait: false,
+        tablet_extensions: true,
+    };
+
+    #[test]
+    fn invalid_panel_reports_are_not_mode_authorizations() {
+        let mut reply = TABLET.encode().to_vec();
+        PANEL.append(&mut reply);
+        assert_eq!(reply.len(), SCREEN_REPLY_BYTES);
+        assert_eq!(decode_report(&reply).unwrap(), (TABLET, Some(PANEL)));
+        assert!(decode_report(&reply[..8]).is_err());
+        for index in [0, 1, 2, 3] {
+            let mut bad = reply.clone();
+            match index {
+                0 => bad[4..6].copy_from_slice(&1_u16.to_be_bytes()),
+                1 => bad[6..8].fill(0),
+                2 => bad[8] |= 4,
+                _ => bad[2] = 3, // iPhone cannot authorize tablet-only modes.
+            }
+            assert!(decode_report(&bad).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn presence_reports_orientation_only_with_negotiated_screen_support() {
+        let host = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let receiver_pin = pin(&receiver);
+        let client = local_endpoint(&host, MAC);
+        let mut tablet = local_endpoint(&receiver, TABLET);
+        tablet.set_trusted(vec![pin(&host)]).unwrap();
+        let address = tablet.local_addr().unwrap();
+        for portrait in [false, true] {
+            let panel = ReceiverScreen { portrait, ..PANEL };
+            tablet.set_screen(panel);
+            let ((), result) = tokio::join!(
+                async { tablet.next_request().await.unwrap().reply().await.unwrap() },
+                client.probe_with_screen(address, &receiver_pin),
+            );
+            assert_eq!(result.unwrap(), (TABLET, Some(panel)));
+        }
+        // The v1 client requires exactly four bytes, even from a v2 server.
+        assert_eq!(
+            exchange(&tablet, &client, &receiver_pin).await.unwrap(),
+            TABLET
+        );
+        let mut legacy = local_endpoint(&receiver, WINDOWS);
+        legacy.set_trusted(vec![pin(&host)]).unwrap();
+        let ((), result) = tokio::join!(
+            async { legacy.next_request().await.unwrap().reply().await.unwrap() },
+            client.probe_with_screen(legacy.local_addr().unwrap(), &receiver_pin),
+        );
+        assert_eq!(result.unwrap(), (WINDOWS, None));
     }
 
     #[tokio::test]
