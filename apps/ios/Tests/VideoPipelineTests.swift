@@ -2,6 +2,7 @@ import CoreVideo
 import Foundation
 import SwiftUI
 import UIKit
+import VideoToolbox
 import XCTest
 @testable import LocalDisplay
 
@@ -245,6 +246,39 @@ final class VideoPipelineTests: XCTestCase {
         XCTAssertEqual(pipeline.statistics().input, 0)
     }
 
+    func testDecoderDiscardsStaleReferencesAndRestartsWithIdenticalParameterSets() throws {
+        let decoder = MobileH264Decoder(width: 320, height: 240)
+        let faults: [OSStatus] = [kVTInvalidSessionErr, kVTVideoDecoderReferenceMissingErr,
+                                  kVTVideoDecoderBadDataErr, kVTVideoDecoderMalfunctionErr, noErr]
+        try withFixture { video, sps, pps in
+            let empty = UnsafeRawBufferPointer(start: nil, count: 0)
+            var frameID: UInt64 = 0
+            func decode(sync: Bool) throws -> MobileH264Decoder.Output {
+                frameID += 1
+                return try decoder.decode(video: video, sps: sync ? sps : empty,
+                                          pps: sync ? pps : empty, frameID: frameID)
+            }
+            guard case .frame = try decode(sync: true) else { return XCTFail("initial sync") }
+            for fault in faults {
+                guard case .dropped = try decoder.missingOutput(status: fault) else {
+                    return XCTFail("missing output should request repair")
+                }
+                guard case .waitingForParameterSets = try decode(sync: false) else {
+                    return XCTFail("stale session consumed input without parameter sets")
+                }
+                guard case .frame = try decode(sync: true) else { return XCTFail("repair sync") }
+            }
+        }
+    }
+
+    func testDecoderDoesNotRetryConfigurationOrAuthorizationFailures() {
+        let decoder = MobileH264Decoder(width: 320, height: 240)
+        for fault in [kVTVideoDecoderUnsupportedDataFormatErr, kVTVideoDecoderAuthorizationErr,
+                      kVTParameterErr, kVTAllocationFailedErr] {
+            XCTAssertThrowsError(try decoder.missingOutput(status: fault))
+        }
+    }
+
     func testDecoderPublishesNewestFrameAndCleansUpAcrossSessions() {
         let pipeline = MobileVideoPipeline()
         for session in 1...3 {
@@ -299,6 +333,13 @@ final class VideoPipelineTests: XCTestCase {
     }
 
     private func decodeFixture(with pipeline: MobileVideoPipeline, frameID: UInt64) -> Bool {
+        withFixture { video, sps, pps in
+            pipeline.decode(video: video, sps: sps, pps: pps, frameID: frameID)
+        }
+    }
+
+    private func withFixture<T>(_ body: (UnsafeRawBufferPointer, UnsafeRawBufferPointer,
+                                         UnsafeRawBufferPointer) throws -> T) rethrows -> T {
         // One 320 × 240 SDR solid-color IDR generated for this test. The AVCC slice
         // begins with its four-byte length and the parameter sets are separate.
         let sps = Data(base64Encoded: "Z0LAFdwUH7ARAAADAAEAAAMAeI8WL4A=")!
@@ -306,10 +347,10 @@ final class VideoPipelineTests: XCTestCase {
         let video = Data(base64Encoded:
             "AAAA+GWIhDoRigACAzHAAEB+OAAIIEnJycnJycnJycnJycnJycnJycnXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXg"
         )!
-        return video.withUnsafeBytes { videoBytes in
-            sps.withUnsafeBytes { spsBytes in
-                pps.withUnsafeBytes { ppsBytes in
-                    pipeline.decode(video: videoBytes, sps: spsBytes, pps: ppsBytes, frameID: frameID)
+        return try video.withUnsafeBytes { videoBytes in
+            try sps.withUnsafeBytes { spsBytes in
+                try pps.withUnsafeBytes { ppsBytes in
+                    try body(videoBytes, spsBytes, ppsBytes)
                 }
             }
         }
