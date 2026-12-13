@@ -14,7 +14,11 @@ struct LocalDisplayApp: App {
         WindowGroup {
             #if DEBUG
             if let preview = previewFromArguments {
-                ReceiverPreviewRoot(initial: preview)
+                if ProcessInfo.processInfo.arguments.contains("--preview-content-only") {
+                    ReceiverRoot(preview: preview)
+                } else {
+                    ReceiverPreviewRoot(initial: preview)
+                }
             } else {
                 ReceiverRoot()
             }
@@ -65,7 +69,7 @@ struct ReceiverRoot: View {
 
     var body: some View {
         Group {
-            if sizeClass == .regular {
+            if sizeClass == .regular && UIDevice.current.userInterfaceIdiom == .pad {
                 NavigationSplitView {
                     List(ReceiverPage.allCases, selection: $page) { page in
                         Label(page.rawValue, systemImage: page.icon).tag(page)

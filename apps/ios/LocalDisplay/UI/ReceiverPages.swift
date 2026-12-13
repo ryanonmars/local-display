@@ -1,16 +1,24 @@
 import SwiftUI
 
 struct ReceiverPageBody<Content: View>: View {
+    var centered = false
+    var columnWidth: CGFloat = 570
     @ViewBuilder var content: Content
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 22) { content }
-                .frame(maxWidth: 570, alignment: .leading)
-                .padding(.horizontal, 20)
-                .padding(.top, 12)
-                .padding(.bottom, 24)
-                .frame(maxWidth: .infinity)
+        // Measure the navigation container's usable region outside the scroll
+        // view. Only the background should extend underneath floating bars.
+        GeometryReader { viewport in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 22) { content }
+                    .frame(maxWidth: columnWidth, alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.vertical, 16)
+                    .frame(maxWidth: .infinity, minHeight: centered ? viewport.size.height : nil)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(width: viewport.size.width, height: viewport.size.height)
+            .clipped()
         }
         .background(ReceiverPalette.background.ignoresSafeArea())
     }
@@ -20,62 +28,74 @@ struct DisplaysPage: View {
     let model: ReceiverModel
     @Environment(\.openURL) private var openURL
 
+    @Environment(\.verticalSizeClass) private var heightClass
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        ReceiverPageBody {
+        let wide = heightClass == .compact && !typeSize.isAccessibilitySize
+        ReceiverPageBody(centered: true, columnWidth: wide ? 780 : 570) {
             Surface {
-                VStack(spacing: 13) {
+                let layout = wide ? AnyLayout(HStackLayout(spacing: 24)) : AnyLayout(VStackLayout(spacing: 13))
+                layout {
                     if model.status == .denied || model.status == .needsAccess {
                         Image(systemName: "wifi")
                             .font(.system(size: 38, weight: .light))
                             .foregroundStyle(ReceiverPalette.accent)
-                            .padding(.vertical, 14)
+                            .padding(14)
                             .accessibilityHidden(true)
                     } else {
-                        DeviceLinkArtwork(state: model.status == .connecting ? .working : .idle)
+                        DeviceLinkArtwork(state: model.status == .connecting ? .working : .idle, landscapeCard: wide)
+                            .frame(maxWidth: wide ? 360 : nil)
                     }
-                    ReceiverStatusBadge(title: model.status.title, color: badgeColor)
-                    Text(title)
-                        .font(.title2.weight(.semibold))
-                        .accessibilityAddTraits(.isHeader)
-                    Text(message)
-                        .font(.subheadline)
-                        .foregroundStyle(ReceiverPalette.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    if let note = model.availabilityNote, model.status == .ready {
-                        Text(note).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
+                    VStack(alignment: wide ? .leading : .center, spacing: 13) {
+                        HStack {
+                            ReceiverStatusBadge(title: model.status.title, color: badgeColor)
+                            if wide && showsAddButton {
+                                Spacer()
+                                addButton.background(ReceiverPalette.tint, in: Circle())
+                            }
+                        }
+                        Text(title)
+                            .font(.title2.weight(.semibold))
+                            .accessibilityAddTraits(.isHeader)
+                        Text(message)
+                            .font(.subheadline)
+                            .foregroundStyle(ReceiverPalette.secondary)
+                        if let note = model.availabilityNote, model.status == .ready {
+                            Text(note).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
+                        }
+                        if let notice = model.lastSessionNotice, model.status == .ready {
+                            Text(notice).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
+                        }
+                        action
                     }
-                    if let notice = model.lastSessionNotice, model.status == .ready {
-                        Text(notice).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
-                    }
-                    action
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity)
                 }
-                .multilineTextAlignment(.center)
+                .multilineTextAlignment(wide ? .leading : .center)
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 24)
+                .padding(.vertical, wide ? 32 : 24)
                 .padding(.horizontal, 20)
             }
-            if model.canPair, !model.trusted.isEmpty {
-                ReceiverSection(title: "Start on your Mac") {
-                    Surface {
-                        ReceiverRow(
-                            title: "Extend or mirror your desktop",
-                            subtitle: "Select “\(model.displayName)” in Local Display on your Mac.",
-                            icon: "laptopcomputer"
-                        ) {
-                            EmptyView()
-                        }
-                    }
-                }
+            .accessibilityElement(children: .contain)
+            .accessibilityIdentifier("receiver-readiness")
+        }
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            if !wide && showsAddButton {
+                ToolbarItem(placement: .primaryAction) { addButton }
             }
         }
-        .navigationTitle("Displays")
-        .toolbar {
-            if model.canPair, !model.trusted.isEmpty {
-                ToolbarItem(placement: .primaryAction) {
-                    Button("Add Device", systemImage: "plus", action: model.openPairing)
-                        .labelStyle(.iconOnly)
-                }
-            }
+    }
+
+    private var showsAddButton: Bool { model.canPair && !model.trusted.isEmpty }
+
+    private var addButton: some View {
+        Button(action: model.openPairing) {
+            Label("Add Device", systemImage: "plus")
+                .labelStyle(.iconOnly)
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
         }
     }
 
@@ -110,7 +130,7 @@ struct DisplaysPage: View {
         case .ready:
             model.trusted.isEmpty
                 ? "Pair with your Mac to extend or mirror its desktop wirelessly."
-                : "Keep Local Display open and start a session from a trusted Mac."
+                : "Keep this app open and select “\(model.displayName)” in Local Display on your Mac."
         case let .failed(message): message
         default: "Waiting for your Mac."
         }
@@ -142,14 +162,14 @@ struct DevicesPage: View {
     @State private var deviceToForget: ReceiverDevice?
 
     var body: some View {
-        ReceiverPageBody {
+        ReceiverPageBody(centered: model.trusted.isEmpty) {
             ReceiverSection(title: "Trusted devices") {
                 if model.trusted.isEmpty {
                     Surface {
                         ReceiverRow(
                             title: "No paired computers",
                             subtitle: "Computers you pair with will be listed here.",
-                            icon: "laptopcomputer.and.iphone"
+                            icon: "laptopcomputer"
                         ) {
                             EmptyView()
                         }
@@ -177,7 +197,7 @@ struct DevicesPage: View {
                 }
             }
         }
-        .navigationTitle("My Devices")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("Add Device", systemImage: "plus", action: model.openPairing)
@@ -201,6 +221,7 @@ struct DevicesPage: View {
 }
 
 struct ReceiverSettings: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Bindable var model: ReceiverModel
     @State private var editingName = false
     @State private var draftName = ""
@@ -214,14 +235,20 @@ struct ReceiverSettings: View {
                         draftName = model.displayName
                         editingName = true
                     } label: {
-                        ReceiverRow(title: "Device name", subtitle: nil, icon: "person.text.rectangle") {
-                            Text(model.displayName).font(.subheadline).foregroundStyle(ReceiverPalette.secondary).lineLimit(1)
+                        ReceiverRow(
+                            title: "Device name",
+                            subtitle: typeSize.isAccessibilitySize ? model.displayName : nil,
+                            icon: "person.text.rectangle"
+                        ) {
+                            if !typeSize.isAccessibilitySize {
+                                Text(model.displayName).font(.subheadline).foregroundStyle(ReceiverPalette.secondary).lineLimit(1)
+                            }
                             Image(systemName: "chevron.right").font(.caption.weight(.semibold))
                         }
                     }
                     .buttonStyle(.plain)
                     ReceiverDivider()
-                    ReceiverRow(title: "Appearance", subtitle: nil, icon: "circle.lefthalf.filled") {
+                    ReceiverRow(title: "Appearance", subtitle: nil, icon: "circle.lefthalf.filled", stackAtLargeSizes: true) {
                         Picker("Appearance", selection: $model.appearance) {
                             ForEach(ReceiverAppearance.allCases) { Text($0.rawValue).tag($0) }
                         }
@@ -267,13 +294,13 @@ struct ReceiverSettings: View {
                     }
                     .buttonStyle(.plain)
                     ReceiverDivider()
-                    ReceiverRow(title: "Version", subtitle: nil, icon: "info.circle") {
+                    ReceiverRow(title: "Version", subtitle: nil, icon: "info.circle", stackAtLargeSizes: true) {
                         Text(ReceiverModel.version).font(.footnote).monospacedDigit().foregroundStyle(ReceiverPalette.secondary)
                     }
                 }
             }
         }
-        .navigationTitle("Settings")
+        .navigationBarTitleDisplayMode(.inline)
         .alert("Device name", isPresented: $editingName) {
             TextField("Name", text: $draftName).textContentType(.nickname)
             Button("Cancel", role: .cancel) {}
