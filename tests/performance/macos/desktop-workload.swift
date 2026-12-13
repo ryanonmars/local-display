@@ -130,6 +130,10 @@ if traceUpdates {
     shutdown.setEventHandler { finish() }
     shutdown.resume()
 }
+// Change exactly once after the initial window has settled, then remain idle.
+// No recurring motion can conceal a failed final update.
+var idleStep = selected == ["static"] &&
+    ProcessInfo.processInfo.environment["LOCAL_DISPLAY_IDLE_STEP"] == "1"
 let tick: () -> Void = {
     let elapsed = ProcessInfo.processInfo.systemUptime - start
     let next = Int(elapsed / phaseSeconds)
@@ -144,6 +148,12 @@ let tick: () -> Void = {
             content.addSubview(holder)
             player.play()
         }
+    }
+    if idleStep && localTime >= 6 {
+        idleStep = false
+        report("idle_step_ns=\(DispatchTime.now().uptimeNanoseconds)")
+        text.backgroundColor = .systemIndigo
+        text.needsDisplay = true
     }
     if phase == "scroll" {
         let offset = (230 * localTime).truncatingRemainder(dividingBy: 4300)

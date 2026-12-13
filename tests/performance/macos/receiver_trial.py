@@ -269,6 +269,8 @@ def exercise(args, output, display, pid, schedule_file):
                    else [args.tools / "desktop-workload", display, str(length + 3), args.movie, workload])
             with (output / f"{i}-{style}.log").open("x") as source:
                 env = ordinary_environment() if args.untraced else None
+                if args.probe_idle_loss:
+                    env = dict(os.environ, LOCAL_DISPLAY_IDLE_STEP="1")
                 if args.document_clock:
                     env = dict(os.environ, LOCAL_DISPLAY_DOCUMENT_TAG="1",
                                LOCAL_DISPLAY_WORKLOAD_CLOCK=args.document_clock)
@@ -398,26 +400,37 @@ def untraced_summary(output, schedule_file):
                 host_environment_samples=len(env.splitlines()), resources=stats)
 
 
-def confirm_idle_repair(frames, host_log):
-    # The unchanged image, failed replay and successful replay share the same
-    # capture timestamp. Require a new presentation, never count it as motion.
+def confirm_idle_repair(frames, host_log, step_ns):
+    # Only the failed picture and its repair share a timestamp. Reject runs
+    # where the desktop changed again before repair or the wrong input failed.
     faults = [i for i, f in enumerate(frames) if "decoded_us" not in f.times]
     if len(faults) != 1 or not 0 < faults[0] < len(frames) - 1:
         raise ValueError("missing stationary intervention")
     i = faults[0]
     prior, failed, repair = frames[i-1:i+2]
     events = re.findall(r"host decoder receipt frame_id=(\d+) sync=(true|false) outcome=(\w+)", host_log)
-    if (not failed.keyframe or not repair.keyframe or prior.capture != failed.capture
+    if (not repair.keyframe or failed.capture - prior.capture < 1_000_000_000
+            or not 0 <= failed.capture - step_ns <= 250_000_000
             or repair.capture != failed.capture or "presented_us" not in prior.times
-            or "presented_us" not in repair.times or "decode_start_us" not in failed.times
+            or "decode_start_us" not in failed.times or "render_failed_us" in repair.times
             or sum(e[2] == "RequestSync" for e in events) != 1
-            or events[i:i+2] != [(str(failed.capture), "true", "RequestSync"),
+            or events[i:i+2] != [(str(failed.capture), str(failed.keyframe).lower(), "RequestSync"),
                                  (str(failed.capture), "true", "Decoded")]):
-        raise ValueError("missing stationary sync replay or presentation")
-    delay = repair.times["presented_us"] - failed.times["decode_start_us"]
-    if delay <= 0:
-        raise ValueError("invalid stationary recovery timing")
-    return dict(repair_bytes=repair.size, failure_to_draw_ms=delay/1000)
+        raise ValueError("missing stationary sync replay")
+    # An explicit zero Metal presentation timestamp occurs on some idle
+    # surfaces. Report decoded repair separately. Never substitute submission
+    # or completion time, or accept an incomplete trace as an explicit zero.
+    start = failed.times["decode_start_us"]
+    decoded = repair.times["decoded_us"]
+    shown = repair.times.get("presented_us")
+    if (decoded <= start or (shown is not None and shown < decoded)
+            or ("skipped" in repair.times) != (shown is None)
+            or (shown is None and not decoded <= repair.times.get("submit_us", -1)
+                <= repair.times.get("completion_us", -1))):
+        raise ValueError("invalid or missing stationary presentation outcome")
+    return dict(repair_bytes=repair.size, failure_to_decode_ms=(decoded-start)/1000,
+                presentation_confirmed=shown is not None,
+                failure_to_draw_ms=None if shown is None else (shown-start)/1000)
 
 
 def confirm_repair(frames, host_log, ordinal=240):
@@ -460,8 +473,6 @@ def sender_environment(args, output):
         del env["LOCAL_DISPLAY_GOP_SESSION_SECONDS"]
     if args.interval:
         env["LOCAL_DISPLAY_CAPTURE_INTERVAL"] = args.interval
-    if args.probe_idle_loss:
-        env["LOCAL_DISPLAY_TRIAL_IDLE_SYNC"] = "1"
     if args.demand:
         env["LOCAL_DISPLAY_TRIAL_DEMAND"] = "1"
     if args.receipts:
@@ -627,7 +638,10 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
         from trial_summary import receiver_hold
         print(receiver_hold(read_phone(output / "phone.csv")), flush=True)
     if args.probe_idle_loss:
-        print(confirm_idle_repair(read_phone(output / "phone.csv"), read(log)), flush=True)
+        steps = re.findall(r"idle_step_ns=(\d+)", read(output / "0-static.log"))
+        if len(steps) != 1:
+            raise RuntimeError("missing unique stationary update")
+        print(confirm_idle_repair(read_phone(output / "phone.csv"), read(log), int(steps[0])), flush=True)
     if args.probe_decoder_restart and "FRAME_PACING_TRACE decoder_restart input=240" not in read(console):
         raise RuntimeError("missing decoder restart marker")
     if args.probe_reference_loss or args.probe_decoder_restart:
@@ -721,7 +735,7 @@ def main():
     p.add_argument("--ellipse", action="store_true", help="Continuous window motion without the two-axis pause")
     p.add_argument("--document-clock", choices=["timer", "display"], help="Guarded AppKit text-scroll tags")
     p.add_argument("--probe-receiver-hold", action="store_true", help="Dedicated build only. Pause decoder worker once")
-    p.add_argument("--probe-idle-loss", action="store_true", help="Withhold a replay of a stationary desktop")
+    p.add_argument("--probe-idle-loss", action="store_true", help="Withhold the final changed desktop picture")
     p.add_argument("--probe-decoder-restart", action="store_true", help="Exercise decoder teardown in a recovery build")
     p.add_argument("--probe-reference-loss", action="store_true", help="Requires dedicated recovery build and --receipts")
     p.add_argument("--demand", action="store_true", help="Probe negotiated reference repair on measured encoders")

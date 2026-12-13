@@ -710,11 +710,6 @@ fn send_frames(
     stop: &AtomicBool,
     keyframe: &AtomicBool,
 ) {
-    // Qualification only. Ask for one replay after motion stops. A benchmark
-    // receiver rejects it so the real repair path must replay the same surface.
-    #[cfg(debug_assertions)]
-    let mut idle_probe =
-        (std::env::var("LOCAL_DISPLAY_TRIAL_IDLE_SYNC").as_deref() == Ok("1")).then(Instant::now);
     let mut send_queue_waits = 0_u64;
     let mut last_report = Instant::now();
     let mut previous = capture.metrics();
@@ -774,13 +769,7 @@ fn send_frames(
                     );
                 }
             }
-            Ok(None) => {
-                #[cfg(debug_assertions)]
-                if idle_probe.is_some_and(|start| start.elapsed() >= Duration::from_secs(5)) {
-                    idle_probe = None;
-                    capture.request_keyframe();
-                }
-            }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(%error, "native capture failed");
                 break;
