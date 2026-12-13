@@ -65,7 +65,7 @@ fn invalid() -> io::Error {
 /// Only for sinks with synchronous one-picture-per-access-unit semantics.
 /// Renderer replacement, delayed asynchronous output and network jitter are
 /// not decoder loss. Do not send dependent pictures to a cold decoder.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ReferenceChain {
     ready: bool,
     failures: u8,
@@ -94,6 +94,29 @@ impl ReferenceChain {
                 "no decoded picture after reference recovery",
             )),
         }
+    }
+}
+
+/// Sender-side mirror of the negotiated synchronous decoder. Sequence checks
+/// wire order. This guard also checks the outcome against the sent picture.
+#[derive(Default)]
+pub struct ReceiptGuard(ReferenceChain);
+
+impl ReceiptGuard {
+    /// Call once per ordered receipt, before returning the picture's credit.
+    pub fn observe(&mut self, sync: bool, outcome: Outcome) -> io::Result<()> {
+        let mut next = self.0.clone();
+        let produced = next.admit(sync).then_some(outcome == Outcome::Decoded);
+        if next.finish(produced)? != outcome {
+            return Err(invalid());
+        }
+        self.0 = next;
+        Ok(())
+    }
+
+    /// True at startup and throughout a repair, until a decoded sync picture.
+    pub fn awaiting_sync(&self) -> bool {
+        !self.0.ready
     }
 }
 
@@ -127,11 +150,57 @@ mod tests {
     }
 
     #[test]
+    fn cold_deltas_request_once_and_cannot_restore_sync() {
+        let mut guard = ReceiptGuard::default();
+        assert!(guard.awaiting_sync());
+        assert!(guard.observe(false, Outcome::Decoded).is_err());
+        assert!(guard.observe(false, Outcome::WaitingForSync).is_err());
+        guard.observe(false, Outcome::RequestSync).unwrap();
+        for _ in 0..3 {
+            guard.observe(false, Outcome::WaitingForSync).unwrap();
+        }
+        assert!(guard.observe(false, Outcome::RequestSync).is_err());
+        assert!(guard.observe(false, Outcome::Decoded).is_err());
+        assert!(guard.awaiting_sync());
+        guard.observe(true, Outcome::Decoded).unwrap();
+        assert!(!guard.awaiting_sync());
+    }
+
+    #[test]
+    fn sender_rejects_withheld_sync_and_unbounded_retries() {
+        let mut guard = ReceiptGuard::default();
+        assert!(guard.observe(true, Outcome::WaitingForSync).is_err());
+        guard.observe(true, Outcome::RequestSync).unwrap();
+        assert!(guard.observe(true, Outcome::WaitingForSync).is_err());
+        guard.observe(true, Outcome::RequestSync).unwrap();
+        guard.observe(false, Outcome::WaitingForSync).unwrap();
+        assert!(guard.observe(true, Outcome::RequestSync).is_err());
+        assert!(guard.awaiting_sync());
+    }
+
+    #[test]
+    fn successful_repair_restores_sender_retry_budget() {
+        let mut guard = ReceiptGuard::default();
+        guard.observe(true, Outcome::Decoded).unwrap();
+        for _ in 0..3 {
+            guard.observe(false, Outcome::Decoded).unwrap();
+            assert!(guard.observe(false, Outcome::WaitingForSync).is_err());
+            guard.observe(false, Outcome::RequestSync).unwrap();
+            guard.observe(false, Outcome::WaitingForSync).unwrap();
+            guard.observe(true, Outcome::RequestSync).unwrap();
+            assert!(guard.awaiting_sync());
+            guard.observe(true, Outcome::Decoded).unwrap();
+            assert!(!guard.awaiting_sync());
+        }
+    }
+
+    #[test]
     fn reversed_replayed_or_unknown_receipts_fail_closed() {
         let mut seq = Sequence::default();
         let mut buf = [0; 9];
         buf[7] = 1;
-        assert_eq!(seq.parse(buf).unwrap(), Outcome::Decoded);
+        buf[8] = 1;
+        assert_eq!(seq.parse(buf).unwrap(), Outcome::RequestSync);
         assert!(seq.parse(buf).is_err());
         buf[7] = 2;
         assert!(Sequence::default().parse(buf).is_err());
