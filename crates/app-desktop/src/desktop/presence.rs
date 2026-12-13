@@ -25,6 +25,7 @@ type Result<T = ()> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 type Pin = [u8; 32];
 type Devices = BTreeMap<Pin, AvailableDevice>;
 const RECHECK: Duration = Duration::from_secs(14);
+const ROUTE_RETRY: Duration = Duration::from_secs(2);
 const LEASE: Duration = Duration::from_secs(28);
 const REMOVED_GRACE: Duration = Duration::from_secs(6);
 const TRUST_REFRESH: Duration = Duration::from_secs(60);
@@ -399,6 +400,85 @@ mod tests {
     }
 
     #[test]
+    fn a_fresh_port_does_not_inherit_a_dead_listeners_backoff() {
+        let peer = peer();
+        let pin = peer.fingerprint();
+        let trusted = BTreeMap::from([(pin, peer)]);
+        let old = ([192, 168, 12, 5], 9876).into();
+        let new = ([192, 168, 12, 5], 9877).into();
+        let mut now = Instant::now();
+        let mut reachable = Reachability::default();
+        reachable.reconcile(&trusted, &[hint(pin, old)], now);
+        for seconds in [2, 4, 8, 16] {
+            assert_eq!(reachable.next_probe(now), Some((pin, old)));
+            reachable.set_result(pin, old, None, now);
+            reachable.reconcile(&trusted, &[hint(pin, old)], now);
+            let later = now + Duration::from_secs(seconds);
+            assert_eq!(reachable.next_deadline(true, now + TRUST_REFRESH), later);
+            if seconds < 16 {
+                now = later;
+            }
+        }
+
+        // A cached old service may coexist with the new one after foregrounding.
+        let records = [hint(pin, old), hint(pin, new)];
+        reachable.reconcile(&trusted, &records, now);
+        reachable.reconcile(&trusted, &records, now + Duration::from_secs(1));
+        assert_eq!(reachable.next_probe(now + Duration::from_secs(1)), None);
+        let due = now + Duration::from_secs(2);
+        assert_eq!(reachable.next_probe(due), Some((pin, new)));
+        assert!(reachable.devices(due).is_empty());
+        reachable.set_result(pin, new, Some(REPLY), due);
+        assert_eq!(reachable.devices(due)[&pin].addresses, [new]);
+    }
+
+    #[test]
+    fn a_late_probe_failure_cannot_delay_or_skip_a_replacement_route() {
+        let peer = peer();
+        let pin = peer.fingerprint();
+        let trusted = BTreeMap::from([(pin, peer)]);
+        let old = ([192, 168, 12, 5], 9876).into();
+        let new = ([192, 168, 12, 5], 9877).into();
+        let other = ([192, 168, 12, 6], 9877).into();
+        let now = Instant::now();
+        let mut reachable = Reachability::default();
+        reachable.reconcile(&trusted, &[hint(pin, old)], now);
+        assert_eq!(reachable.next_probe(now), Some((pin, old)));
+        for n in 0..10 {
+            let t = now + Duration::from_millis(n * 100);
+            reachable.reconcile(&trusted, &[], t);
+            reachable.reconcile(&trusted, &[hint(pin, new), hint(pin, other)], t);
+            assert_eq!(reachable.next_probe(t), None);
+        }
+        reachable.set_result(pin, old, None, now + Duration::from_secs(1));
+        assert_eq!(reachable.next_probe(now + Duration::from_secs(1)), None);
+        assert_eq!(
+            reachable.next_probe(now + Duration::from_secs(2)),
+            Some((pin, new))
+        );
+    }
+
+    #[test]
+    fn adding_a_secondary_interface_keeps_the_healthy_route_and_schedule() {
+        let peer = peer();
+        let pin = peer.fingerprint();
+        let trusted = BTreeMap::from([(pin, peer)]);
+        let healthy = ([192, 168, 12, 5], 9876).into();
+        let other = ([10, 0, 0, 2], 9876).into();
+        let now = Instant::now();
+        let mut reachable = Reachability::default();
+        reachable.reconcile(&trusted, &[hint(pin, healthy)], now);
+        assert_eq!(reachable.next_probe(now), Some((pin, healthy)));
+        reachable.set_result(pin, healthy, Some(REPLY), now);
+        reachable.reconcile(&trusted, &[hint(pin, healthy), hint(pin, other)], now);
+        assert_eq!(
+            reachable.next_deadline(true, now + TRUST_REFRESH),
+            now + RECHECK
+        );
+        assert_eq!(reachable.next_probe(now + RECHECK), Some((pin, healthy)));
+    }
+
+    #[test]
     fn a_restarted_peer_with_the_same_ip_gets_its_new_presence_port_verified() {
         let peer = peer();
         let pin = peer.fingerprint();
@@ -508,6 +588,10 @@ impl Reachability {
         for (pin, peer) in &mut self.0 {
             let candidates: Vec<_> = routes.remove(pin).into_iter().flatten().collect();
             if peer.candidates != candidates {
+                let previous = peer
+                    .candidates
+                    .get(peer.route_index)
+                    .and_then(|route| candidates.iter().position(|candidate| candidate == route));
                 if let Some((device, expires)) = &mut peer.verified
                     && !device
                         .addresses
@@ -517,9 +601,20 @@ impl Reachability {
                     *expires = (*expires).min(now + REMOVED_GRACE);
                     // Reauthenticate quickly if a recently verified device moves
                     // between interfaces during the goodbye grace period.
-                    peer.next_check = peer.next_check.min(now + Duration::from_secs(2));
+                    peer.next_check = peer.next_check.min(now + ROUTE_RETRY);
                 }
-                peer.route_index = 0;
+                // A foregrounded receiver can advertise a new port before
+                // the expired service disappears. Keep a healthy path, but
+                // don't make a new listener inherit a failed path's backoff.
+                peer.route_index = previous.unwrap_or_default();
+                if (previous.is_none() || peer.failures != 0 || peer.verified.is_none())
+                    && let Some(index) = candidates
+                        .iter()
+                        .position(|route| !peer.candidates.contains(route))
+                {
+                    peer.route_index = index;
+                    peer.next_check = peer.next_check.min(now + ROUTE_RETRY);
+                }
                 peer.candidates = candidates;
             }
         }
@@ -529,8 +624,11 @@ impl Reachability {
         let (pin, peer) = self.0.iter_mut().find(|(_, peer)| {
             !peer.candidates.is_empty() && !peer.checking && now >= peer.next_check
         })?;
-        let address = peer.candidates[peer.route_index % peer.candidates.len()];
+        let address = peer.candidates[peer.route_index];
         peer.checking = true;
+        // Bound retries even if announcements repeatedly replace the route
+        // while its previous TLS exchange is in flight.
+        peer.next_check = now + ROUTE_RETRY;
         Some((*pin, address))
     }
 
@@ -545,12 +643,14 @@ impl Reachability {
             return;
         };
         peer.checking = false;
-        if let Some(response) = response.filter(|value| value.protocol_version == VERSION)
-            && let Some(index) = peer
-                .candidates
-                .iter()
-                .position(|candidate| *candidate == route)
-        {
+        let Some(index) = peer
+            .candidates
+            .iter()
+            .position(|candidate| *candidate == route)
+        else {
+            return;
+        };
+        if let Some(response) = response.filter(|value| value.protocol_version == VERSION) {
             let os = match response.platform {
                 MachinePlatform::Mac => OperatingSystem::Mac,
                 MachinePlatform::Windows => OperatingSystem::Windows,
@@ -569,10 +669,10 @@ impl Reachability {
             peer.next_check = now + RECHECK;
             peer.route_index = index;
             peer.failures = 0;
-        } else {
+        } else if peer.route_index == index {
             peer.failures = (peer.failures + 1).min(4);
             peer.next_check = now + Duration::from_secs(1 << peer.failures);
-            peer.route_index = peer.route_index.wrapping_add(1);
+            peer.route_index = (index + 1) % peer.candidates.len();
         }
     }
 
