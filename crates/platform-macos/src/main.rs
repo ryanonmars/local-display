@@ -216,6 +216,13 @@ fn verify_placement() {
     assert_eq!(live.len(), 2);
     assert_eq!(live[0], *main);
     assert!(live[1].lease_id.is_some());
+    // The earlier physical snapshot warms the creator's Quartz mode cache.
+    // The app must still verify a newly added display's backing and rate.
+    assert_eq!((live[1].pixel_width, live[1].pixel_height), (1280, 720));
+    assert_eq!(live[1].refresh_millihertz, Some(60_000));
+    let observed = DisplayObservation::read(id).expect("read extension mode");
+    assert_eq!((observed.width, observed.height), (1280, 720));
+    assert_eq!(observed.refresh_hz(), Some(60.0));
     assert_eq!(
         move_extension(&live, main.id, 10, 10),
         Err(MoveError::NotOwned)

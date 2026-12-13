@@ -1,5 +1,6 @@
 //! A process-owned macOS virtual display with one fixed mode.
 
+use display_protocol::{REFRESH_RATES, STANDARD_RESOLUTIONS, TABLET_EXTENSIONS};
 use std::{
     error::Error,
     ffi::{c_int, c_void},
@@ -17,8 +18,12 @@ const ACTIVATION_TIMEOUT: c_int = 5;
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DisplayObservation {
     display_id: u32,
+    /// Backing pixels reported by the current Quartz mode.
     pub width: u32,
     pub height: u32,
+    /// Global desktop bounds in logical points.
+    pub logical_width: u32,
+    pub logical_height: u32,
     x: f64,
     y: f64,
     refresh_hz: f64,
@@ -29,6 +34,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         refresh_hz: u32,
+        scale: u32,
         serial: u32,
         info: *mut DisplayObservation,
         owner_out: *mut *mut c_void,
@@ -39,12 +45,19 @@ unsafe extern "C" {
 }
 
 impl DisplayObservation {
-    /// Read live display geometry. Query a fresh process for refresh rate when
-    /// this process has previously enumerated displays and sees cached modes.
+    /// Read live display geometry, including fresh mode metadata when this
+    /// process enumerated the display list before the lease was allocated.
     pub fn read(display_id: u32) -> Result<Self, VirtualDisplayError> {
         let mut info = Self::default();
         // SAFETY: The output is writable and the display ID is passed by value.
         if unsafe { display_virtual_inspect(display_id, &mut info) } {
+            if info.width == 0 {
+                let (width, height, rate) = crate::display_topology::current_mode(display_id)
+                    .ok_or(VirtualDisplayError::InvalidTopology)?;
+                info.width = width;
+                info.height = height;
+                info.refresh_hz = f64::from(rate) / 1000.;
+            }
             Ok(info)
         } else {
             Err(VirtualDisplayError::InvalidTopology)
@@ -69,22 +82,32 @@ pub struct DisplayMode {
 
 impl DisplayMode {
     // macOS persists an ICC profile per identity. Reserve 12 bits for each
-    // dimension and one for the rate, well outside the old PID-based range.
-    fn serial(self) -> u32 {
-        0x4c00_0000 | self.width << 13 | self.height << 1 | u32::from(self.refresh_hz == 60)
+    // dimension and one for the rate. Keep every original serial. WindowServer
+    // can restore the previous 1x mode over a newly requested 2x mode, so the
+    // alternate workspace gets one deterministic variant (bit 25).
+    fn serial(self, scale: u32) -> u32 {
+        let variant = u32::from(scale != self.legacy_scale());
+        0x4c00_0000
+            | variant << 25
+            | self.width << 13
+            | self.height << 1
+            | u32::from(self.refresh_hz == 60)
+    }
+
+    fn legacy_scale(self) -> u32 {
+        if matches!(self.width, 2732 | 3840) {
+            2
+        } else {
+            1
+        }
     }
 
     pub fn new(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VirtualDisplayError> {
-        if !matches!(
-            (width, height),
-            (1280, 720)
-                | (1920, 1080)
-                | (2560, 1440)
-                | (3840, 2160)
-                | (1600, 1200)
-                | (2048, 1536)
-                | (2732, 2048)
-        ) || !matches!(refresh_hz, 30 | 60)
+        if !STANDARD_RESOLUTIONS
+            .into_iter()
+            .chain(TABLET_EXTENSIONS)
+            .any(|(w, h)| (width, height) == (u32::from(w), u32::from(h)))
+            || !REFRESH_RATES.contains(&refresh_hz.saturating_mul(1000))
         {
             return Err(VirtualDisplayError::UnsupportedMode);
         }
@@ -141,7 +164,23 @@ pub struct VirtualDisplay {
 impl VirtualDisplay {
     /// Create a fresh, single-mode virtual display.
     pub fn create(width: u32, height: u32, refresh_hz: u32) -> Result<Self, VirtualDisplayError> {
+        // Keep the established behavior of legacy callers and probes.
+        let scale = DisplayMode::new(width, height, refresh_hz)?.legacy_scale();
+        Self::create_scaled(width, height, refresh_hz, scale)
+    }
+
+    /// Request a single backing mode at an explicit number of pixels per point.
+    /// A failed request never silently changes the workspace or video size.
+    pub fn create_scaled(
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+        scale: u32,
+    ) -> Result<Self, VirtualDisplayError> {
         let mode = DisplayMode::new(width, height, refresh_hz)?;
+        if !matches!(scale, 1 | 2) || matches!((width, scale), (1280, 2) | (3840, 1)) {
+            return Err(VirtualDisplayError::UnsupportedMode);
+        }
         let lease = lock_display()?;
         if LEASE_ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(VirtualDisplayError::LeaseActive);
@@ -156,7 +195,8 @@ impl VirtualDisplay {
                     mode.width,
                     mode.height,
                     mode.refresh_hz,
-                    mode.serial(),
+                    scale,
+                    mode.serial(scale),
                     &mut info,
                     &mut owner,
                 )
@@ -170,7 +210,7 @@ impl VirtualDisplay {
             status = create();
         }
         if let (0, Some(owner)) = (status, NonNull::new(owner)) {
-            crate::display_topology::register_lease(info.display_id, mode.serial());
+            crate::display_topology::register_lease(info.display_id, mode.serial(scale));
             return Ok(Self {
                 _lease: lease,
                 owner: Some(owner),
@@ -260,21 +300,17 @@ mod tests {
     #[test]
     fn bounded_distinct_mode_identities() {
         let mut seen = std::collections::HashSet::new();
-        for (w, h) in [
-            (1280, 720),
-            (1920, 1080),
-            (2560, 1440),
-            (3840, 2160),
-            (1600, 1200),
-            (2048, 1536),
-            (2732, 2048),
-        ] {
+        for (width, height) in STANDARD_RESOLUTIONS.into_iter().chain(TABLET_EXTENSIONS) {
+            let (w, h) = (u32::from(width), u32::from(height));
             for hz in [30, 60] {
                 let mode = DisplayMode::new(w, h, hz).unwrap();
-                assert!(seen.insert(mode.serial()));
-                assert_eq!(mode.serial() >> 13 & 4095, w);
-                assert_eq!(mode.serial() >> 1 & 4095, h);
-                assert_eq!(mode.serial() & 1, u32::from(hz == 60));
+                let scale = mode.legacy_scale();
+                assert!(seen.insert(mode.serial(scale)));
+                assert!(seen.insert(mode.serial(3 - scale)));
+                assert_eq!(mode.serial(scale) >> 25, 0x4c00_0000 >> 25);
+                assert_eq!(mode.serial(scale) >> 13 & 4095, w);
+                assert_eq!(mode.serial(scale) >> 1 & 4095, h);
+                assert_eq!(mode.serial(scale) & 1, u32::from(hz == 60));
             }
         }
     }

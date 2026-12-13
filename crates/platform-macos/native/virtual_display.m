@@ -108,6 +108,8 @@ typedef struct {
     uint32_t display_id;
     uint32_t width;
     uint32_t height;
+    uint32_t logical_width;
+    uint32_t logical_height;
     double x;
     double y;
     double refresh_hz;
@@ -143,8 +145,8 @@ bool display_virtual_inspect(CGDirectDisplayID display, DisplayVirtualInfo *info
         return false;
     }
     CGRect bounds = CGDisplayBounds(display);
-    size_t width = CGDisplayPixelsWide(display);
-    size_t height = CGDisplayPixelsHigh(display);
+    size_t width = 0;
+    size_t height = 0;
     double refresh_hz = 0;
     CGDisplayModeRef mode = CGDisplayCopyDisplayMode(display);
     if (mode != NULL) {
@@ -157,6 +159,8 @@ bool display_virtual_inspect(CGDirectDisplayID display, DisplayVirtualInfo *info
         .display_id = display,
         .width = (uint32_t)width,
         .height = (uint32_t)height,
+        .logical_width = (uint32_t)bounds.size.width,
+        .logical_height = (uint32_t)bounds.size.height,
         .x = bounds.origin.x,
         .y = bounds.origin.y,
         .refresh_hz = refresh_hz,
@@ -165,15 +169,15 @@ bool display_virtual_inspect(CGDirectDisplayID display, DisplayVirtualInfo *info
 }
 
 static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned height,
-                          double refresh_rate, bool hi_dpi, DisplayVirtualInfo *info) {
+                          double refresh_rate, unsigned scale, DisplayVirtualInfo *info) {
     for (unsigned attempt = 0; attempt < 100; attempt++) {
         if (display_virtual_inspect(display, info)) {
-            // CoreGraphics can cache mode objects per process. When a virtual
-            // display is added after the cache initialized, live pixel geometry
-            // still works but the creating process may not see a mode object.
-            unsigned geometry_scale = hi_dpi && info->refresh_hz == 0 ? 2 : 1;
-            if (info->width == width / geometry_scale && info->height == height / geometry_scale &&
-                (info->refresh_hz == 0 || fabs(info->refresh_hz - refresh_rate) < 0.1)) {
+            // Logical bounds remain live even when this process's mode
+            // cache predates the display. Rust verifies the missing backing
+            // metadata separately in a fresh process before streaming.
+            if (info->logical_width == width / scale && info->logical_height == height / scale &&
+                (!info->width || (info->width == width && info->height == height &&
+                                  fabs(info->refresh_hz - refresh_rate) < 0.1))) {
                 return true;
             }
         }
@@ -185,7 +189,8 @@ static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned he
     return false;
 }
 
-int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz, unsigned serial,
+int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
+                           unsigned scale, unsigned serial,
                            DisplayVirtualInfo *info, void **owner_out) {
     *owner_out = NULL;
     CGDirectDisplayID display_id = kCGNullDirectDisplay;
@@ -215,13 +220,13 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
             return display_virtual_api_unavailable;
         }
 
-        // Higher advertised densities can make WindowServer prefer a
-        // half-size desktop. At 4K, deliberately use a 2x-backed mode instead.
-        bool hi_dpi = width == 3840 || width == 2732;
+        // Virtual mode dimensions are logical points. Descriptor limits and
+        // screen capture dimensions remain physical backing pixels.
+        bool hi_dpi = scale == 2;
         double pixels_per_inch = hi_dpi ? 166.0 : 96.0;
         id<ProbeDisplayDescriptor> descriptor = [[descriptor_class alloc] init];
-        id<ProbeDisplayMode> mode = [[mode_class alloc] initWithWidth:hi_dpi ? width / 2 : width
-                                                              height:hi_dpi ? height / 2 : height
+        id<ProbeDisplayMode> mode = [[mode_class alloc] initWithWidth:width / scale
+                                                              height:height / scale
                                                          refreshRate:refresh_hz];
         id<ProbeDisplaySettings> settings = [[settings_class alloc] init];
         if (descriptor == nil || mode == nil || settings == nil) {
@@ -276,7 +281,7 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
                     has_active_list ? (active ? "yes" : "no") : "unknown");
             status = display_virtual_activation_timeout;
         } else {
-            if (wait_for_mode(display_id, width, height, refresh_hz, hi_dpi, info)) {
+            if (wait_for_mode(display_id, width, height, refresh_hz, scale, info)) {
                 *owner_out = (void *)CFBridgingRetain(display);
                 return display_virtual_ok;
             }

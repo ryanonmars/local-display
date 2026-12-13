@@ -66,13 +66,18 @@ fn rejects_unknown_virtual_display_mode_before_accessing_window_server() {
 
 #[test]
 fn position_helper_rejects_a_standalone_launch() {
-    let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
-        .arg("--local-display-position-helper")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
+    for helper in [
+        "--local-display-position-helper",
+        "--local-display-mode-helper",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+            .arg(helper)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(output.stdout.is_empty());
+    }
 }
 
 #[test]
@@ -202,4 +207,55 @@ fn decoded_frame_survives_native_session_teardown() {
     assert_eq!(frame.get_width(), 1280);
     assert_eq!(frame.get_height(), 720);
     assert_eq!(frame.get_plane_count(), 2);
+}
+
+#[test]
+fn rejects_unqualified_workspace_before_creating_a_lease() {
+    for (w, h, scale) in [
+        (2560, 1440, 0),
+        (1920, 1080, 3),
+        (1280, 720, 2),
+        (3840, 2160, 1),
+    ] {
+        assert!(matches!(
+            VirtualDisplay::create_scaled(w, h, 60, scale),
+            Err(VirtualDisplayError::UnsupportedMode)
+        ));
+    }
+}
+
+#[test]
+#[ignore = "requires a macOS desktop and creates a temporary monitor per mode"]
+fn explicit_workspace_scale_preserves_backing_and_releases_the_display() {
+    use display_protocol::{REFRESH_RATES, STANDARD_RESOLUTIONS, TABLET_EXTENSIONS};
+    let baseline = online_displays();
+    for (w, h) in STANDARD_RESOLUTIONS.into_iter().chain(TABLET_EXTENSIONS) {
+        let (w, h) = (u32::from(w), u32::from(h));
+        for rate in REFRESH_RATES {
+            let hz = rate / 1000;
+            for scale in [1, 2] {
+                if (h == 720 && scale == 2) || (h == 2160 && scale == 1) {
+                    continue;
+                }
+                let display = VirtualDisplay::create_scaled(w, h, hz, scale)
+                    .unwrap_or_else(|error| panic!("{w}x{h} at {hz} Hz {scale}x: {error}"));
+                let observed = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+                    .args(["inspect-display", &display.id().to_string()])
+                    .output()
+                    .expect("launch independent observer");
+                let report = String::from_utf8_lossy(&observed.stdout);
+                assert!(observed.status.success());
+                assert!(
+                    report.contains(&format!("{w}x{h} at {hz} Hz, mirror=no")),
+                    "{report}"
+                );
+                assert!(
+                    report.contains(&format!("Desktop bounds {}x{} pt", w / scale, h / scale)),
+                    "{report}"
+                );
+                display.close().expect("remove the display");
+                assert_eq!(online_displays(), baseline);
+            }
+        }
+    }
 }
