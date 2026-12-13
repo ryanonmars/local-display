@@ -110,6 +110,7 @@ impl std::error::Error for StreamError {}
 unsafe extern "C" {
     fn ld_process_usage(cpu_ns: *mut u64, resident_bytes: *mut u64) -> u32;
     fn ld_capture_access_available() -> bool;
+    fn ld_measured_extended_encoder(width: u32, height: u32, millihertz: u32) -> bool;
     fn ld_request_capture_access() -> bool;
     fn ld_main_display_id() -> u32;
     fn ld_media_monotonic_ns() -> u64;
@@ -145,6 +146,18 @@ struct NativeFrame {
     capture_delay_ns: u64,
     encode_ns: u64,
     keyframe: bool,
+}
+
+/// Preliminary scheduling eligibility only. The prepared encoder is checked again.
+pub fn measured_extended_encoder(mode: display_protocol::DisplayMode) -> bool {
+    // SAFETY: The backend only reads the supplied scalar mode and machine profile.
+    unsafe {
+        ld_measured_extended_encoder(
+            mode.width.into(),
+            mode.height.into(),
+            mode.refresh_millihertz,
+        )
+    }
 }
 
 pub fn capture_access_available() -> bool {

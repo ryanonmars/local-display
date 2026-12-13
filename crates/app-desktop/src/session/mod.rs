@@ -172,7 +172,16 @@ pub(crate) fn open_paired_host(
                     use display_transport::presence::{Availability, MachinePlatform, OfferReply, PresenceEndpoint};
 
                     let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
-                    let endpoint = cursor::endpoint(address, &identity, &trusted)?;
+                    // Only a pinned offer fixes the exact mode before the TLS
+                    // handshake. CLI listeners and loopback retain their policy.
+                    let endpoint = if request.kind == SessionKind::Extend
+                        && std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR").is_none()
+                        && display_platform_macos::stream::measured_extended_encoder(request.mode)
+                    {
+                        PairedEndpoint::bind_with_receipts(address, &identity, &trusted, false)?
+                    } else {
+                        cursor::endpoint(address, &identity, &trusted)?
+                    };
                     let presence = PresenceEndpoint::bind(
                         (Ipv4Addr::UNSPECIFIED, 0).into(),
                         &identity,
