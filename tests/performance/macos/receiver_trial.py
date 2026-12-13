@@ -23,7 +23,7 @@ import time
 from gop_trial import read_events, read_phone, windows
 
 MOBILE = "com.ryanpoelker.localdisplay.mobile"
-MODES = {720: 1280, 1080: 1920, 1440: 2560, 1536: 2048, 2048: 2732}
+MODES = {720: 1280, 1080: 1920, 1440: 2560, 1200: 1600, 1536: 2048, 2048: 2732}
 MIX = [("static", 20), ("scroll", 65), ("movement", 45), ("video", 145), ("tags", 85)]
 STYLES = [s for s, _ in MIX] + ["resize"]
 NEGOTIATION = re.compile(
@@ -62,7 +62,7 @@ def seam_samples(host, remote):
     raise ValueError("no unambiguous shared display edge")
 
 
-def verify_seam(display, origin, height):
+def verify_seam(display, origin, height, scale=None):
     """Independent Quartz hit test. No cursor warp, input event or screenshot."""
     class Point(ctypes.Structure):
         _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
@@ -80,7 +80,8 @@ def verify_seam(display, origin, height):
         r = cg.CGDisplayBounds(ctypes.c_uint32(d))
         return r.x, r.y, r.w, r.h
     remote = rect(display)
-    scale = 2 if height == 2048 else 1
+    if scale is None:
+        scale = 2 if height == 2048 else 1
     if remote != (*origin, MODES[height] / scale, height / scale):
         raise RuntimeError("incorrect live desktop bounds or pixel scale")
     side, pairs = seam_samples(rect(main), remote)
