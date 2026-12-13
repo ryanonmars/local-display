@@ -78,23 +78,34 @@ struct ReceiverRow<Accessory: View>: View {
     let title: String
     let subtitle: String?
     let icon: String
+    var stackAtLargeSizes = false
     @ViewBuilder var accessory: Accessory
 
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        HStack(spacing: 12) {
-            Image(systemName: icon)
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(ReceiverPalette.accent)
-                .frame(width: 36, height: 36)
-                .background(ReceiverPalette.tint, in: RoundedRectangle(cornerRadius: 9))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
-                if let subtitle {
-                    Text(subtitle).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
+        let stacked = stackAtLargeSizes && typeSize.isAccessibilitySize
+        let layout = stacked
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+            : AnyLayout(HStackLayout(spacing: 12))
+        layout {
+            HStack(spacing: 12) {
+                if !typeSize.isAccessibilitySize {
+                    Image(systemName: icon)
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(ReceiverPalette.accent)
+                        .frame(width: 36, height: 36)
+                        .background(ReceiverPalette.tint, in: RoundedRectangle(cornerRadius: 9))
+                        .accessibilityHidden(true)
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(title).font(.subheadline.weight(.semibold)).foregroundStyle(.primary)
+                    if let subtitle {
+                        Text(subtitle).font(.footnote).foregroundStyle(ReceiverPalette.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
             }
-            Spacer(minLength: 6)
             accessory
         }
         .padding(.horizontal, 14)
@@ -105,8 +116,10 @@ struct ReceiverRow<Accessory: View>: View {
 }
 
 struct ReceiverDivider: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
-        Divider().padding(.leading, 62).padding(.trailing, 14)
+        Divider().padding(.leading, typeSize.isAccessibilitySize ? 14 : 62).padding(.trailing, 14)
     }
 }
 
@@ -143,6 +156,7 @@ struct DeviceLinkArtwork: View {
 
     let state: State
     var compact = false
+    var landscapeCard = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.localDisplayPreviewReduceMotion) private var previewReduceMotion
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
@@ -157,7 +171,8 @@ struct DeviceLinkArtwork: View {
         TimelineView(.animation(minimumInterval: 1 / 24, paused: !animated)) { timeline in
             let progress = animated ? (timeline.date.timeIntervalSinceReferenceDate / 1.5).truncatingRemainder(dividingBy: 1) : nil
             Canvas { context, size in
-                let canvas = CGSize(width: 292, height: 104)
+                let canvas = CGSize(width: isTablet ? 292 : 248, height: 104)
+                let lineEnd: CGFloat = isTablet ? 197 : 185
                 let scale = min(size.width / canvas.width, size.height / canvas.height)
                 let corner = CGPoint(x: (size.width - canvas.width * scale) / 2, y: (size.height - canvas.height * scale) / 2)
                 var context = context
@@ -167,14 +182,14 @@ struct DeviceLinkArtwork: View {
                 laptop(in: context, lit: true)
                 let line = Path { path in
                     path.move(to: CGPoint(x: 140, y: 53))
-                    path.addLine(to: CGPoint(x: 197, y: 53))
+                    path.addLine(to: CGPoint(x: lineEnd, y: 53))
                 }
                 let settled = state == .paired
                 let linkColor = settled ? ReceiverPalette.success : ReceiverPalette.accent
                 context.stroke(line, with: .color(linkColor.opacity(settled ? 0.57 : 0.35)), style: StrokeStyle(lineWidth: 1.5, lineCap: .round, dash: settled ? [] : [2, 4]))
                 if let progress, progress < 0.70 {
                     let p = progress / 0.70
-                    let center = CGPoint(x: 140 + 57 * p, y: 53)
+                    let center = CGPoint(x: 140 + (lineEnd - 140) * p, y: 53)
                     let opacity = min(1, p * 6, (1 - p) * 6)
                     dot(in: context, center: center, radius: 5.5, color: ReceiverPalette.accent.opacity(0.13 * opacity))
                     dot(in: context, center: center, radius: 2.3, color: ReceiverPalette.accent.opacity(opacity))
@@ -190,22 +205,22 @@ struct DeviceLinkArtwork: View {
                 receiver(in: context, lit: settled)
             }
         }
-        .frame(height: compact ? 93 : horizontalSizeClass == .regular ? 146 : 112)
+        .frame(height: landscapeCard ? 154 : compact ? 93 : horizontalSizeClass == .regular ? 146 : 112)
         .frame(maxWidth: 390)
         .accessibilityHidden(true)
     }
 
     private func laptop(in context: GraphicsContext, lit: Bool) {
-        rounded(in: context, rect: CGRect(x: 17, y: 17, width: 111, height: 69), radius: 7, color: Color(rgb: 0x2a292d))
-        rounded(in: context, rect: CGRect(x: 18, y: 18, width: 109, height: 67), radius: 6, color: Color(rgb: 0x514742))
-        rounded(in: context, rect: CGRect(x: 21, y: 21, width: 103, height: 61), radius: 4, color: Color(rgb: 0x25272b))
-        wallpaper(in: context, rect: CGRect(x: 25, y: 25, width: 95, height: 53), radius: 2, lit: lit)
-        rounded(in: context, rect: CGRect(x: 6, y: 85, width: 133, height: 5), radius: 2.5, color: Color(rgb: 0x888184))
-        rounded(in: context, rect: CGRect(x: 53, y: 85, width: 39, height: 3), radius: 1.5, color: Color(rgb: 0x55535c))
+        rounded(in: context, rect: CGRect(x: 17, y: 12, width: 111, height: 77), radius: 7, color: Color(rgb: 0x2a292d))
+        rounded(in: context, rect: CGRect(x: 18, y: 13, width: 109, height: 75), radius: 6, color: Color(rgb: 0x514742))
+        rounded(in: context, rect: CGRect(x: 21, y: 16, width: 103, height: 69), radius: 4, color: Color(rgb: 0x25272b))
+        wallpaper(in: context, rect: CGRect(x: 25, y: 20, width: 95, height: 61), radius: 2, lit: lit)
+        rounded(in: context, rect: CGRect(x: 6, y: 88, width: 133, height: 5), radius: 2.5, color: Color(rgb: 0x888184))
+        rounded(in: context, rect: CGRect(x: 53, y: 88, width: 39, height: 3), radius: 1.5, color: Color(rgb: 0x55535c))
     }
 
     private func receiver(in context: GraphicsContext, lit: Bool) {
-        let outer = isTablet ? CGRect(x: 200, y: 25, width: 88, height: 62) : CGRect(x: 219, y: 13, width: 46, height: 81)
+        let outer = isTablet ? CGRect(x: 200, y: 25, width: 88, height: 62) : CGRect(x: 195, y: 7, width: 46, height: 90)
         let screen = outer.insetBy(dx: 4.5, dy: 4.5)
         rounded(in: context, rect: outer, radius: 8, color: Color(rgb: 0x776c69))
         rounded(in: context, rect: outer.insetBy(dx: 1, dy: 1), radius: 7, color: Color(rgb: 0x25272b))

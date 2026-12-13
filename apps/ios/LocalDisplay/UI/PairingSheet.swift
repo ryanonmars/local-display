@@ -9,7 +9,7 @@ struct PairingSheet: View {
 
     var body: some View {
         NavigationStack {
-            ReceiverPageBody {
+            ReceiverPageBody(centered: true) {
                 if let step = model.pairing {
                     switch step {
                     case .nearby: nearby
