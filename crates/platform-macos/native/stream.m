@@ -104,6 +104,17 @@ static CFStringRef measured_host_encoder(LDCaptureConfig config) {
     return measured_encoder(config, chip, NSProcessInfo.processInfo.operatingSystemVersion.majorVersion);
 }
 
+// Negotiation precedes creation of the display. Use exactly the same profile
+// as the encoder and still verify the prepared session before the first input.
+bool ld_measured_extended_encoder(uint32_t width, uint32_t height, uint32_t millihertz) {
+    if (millihertz % 1000 != 0) return false;
+    @autoreleasepool {
+        LDCaptureConfig config = {.extended_display = true, .width = width, .height = height,
+                                  .fps = millihertz / 1000};
+        return measured_host_encoder(config) != NULL;
+    }
+}
+
 // NSNumber compares @0 and @NO equal. VideoToolbox properties have exact types.
 static bool encoder_value_matches(CFTypeRef actual, CFTypeRef expected) {
     return actual && CFGetTypeID(actual) == CFGetTypeID(expected) && CFEqual(actual, expected);

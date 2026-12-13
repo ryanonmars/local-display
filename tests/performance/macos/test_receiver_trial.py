@@ -484,6 +484,18 @@ class ReceiverTrials(unittest.TestCase):
             self.assertIsNone(summary["host_locked_samples"])
             (run / "environment").write_text("console_lock=yes\nconsole_lock=unknown\n")
             self.assertEqual(runner.untraced_summary(run, schedule)["host_locked_samples"], 1)
+            candidate = log.replace("separate_cursor=false", "separate_cursor=true decoder_feedback=true")
+            candidate += ("initial_encoder=real_time: Some(false) reordering: Some(false) "
+                          "sync_frames: Some(18000) sync_seconds: Some(0)\n")
+            host.write_text(candidate)
+            self.assertTrue(runner.untraced_summary(run, schedule, True)["recovery"])
+            with self.assertRaises(ValueError):
+                runner.untraced_summary(run, schedule)
+            for bad in (log, candidate.replace("18000", "60"), candidate.replace("feedback=true", "feedback=false"),
+                        candidate + "host decoder receipt frame_id=2\n"):
+                host.write_text(bad)
+                with self.assertRaises(ValueError):
+                    runner.untraced_summary(run, schedule, True)
             for bad in (log.replace("Some(1048576)", "None"), log.replace("elapsed_secs: 20", "elapsed_secs: 5"),
                         log.replace("resident_bytes=4194304", ""), log.replace("59133", "0"),
                         log + "host wrote media frame frame_id=1\n", log + "trial_trace writer=worker\n"):

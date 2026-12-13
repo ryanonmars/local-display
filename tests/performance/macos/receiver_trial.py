@@ -362,17 +362,22 @@ def validate(output, schedule_file, require_tags=False):
     return len(frames)
 
 
-def untraced_summary(output, schedule_file):
+def untraced_summary(output, schedule_file, expect_recovery=False):
     """Validate low-frequency control reports without inventing drawable statistics."""
     from trial_summary import resources
     blocks = windows(read(schedule_file), 0)
     duration = (blocks[-1][2] - blocks[0][1]) / 1e9
     log = read(output / "host.log")
-    if (len(NEGOTIATION.findall(log)) != 1 or "separate_cursor=false" not in log
+    if (len(NEGOTIATION.findall(log)) != 1
             or any(marker in log for marker in ("trial_trace ", "host pulled encoded frame ",
                                                  "host wrote media frame ", "host decoder receipt ",
-                                                 "gop_trial ", "demand=1", "decoder_feedback=true"))):
+                                                 "gop_trial ", "demand=1"))):
         raise ValueError("unexpected session count, policy or per-frame trace")
+    if expect_recovery:
+        if "separate_cursor=true" not in log or "initial_encoder=" not in log or not demand_prepared(log):
+            raise ValueError("automatic recovery policy was not active")
+    elif "separate_cursor=false" not in log or "decoder_feedback=true" in log:
+        raise ValueError("expected ordinary legacy policy")
     settings = re.findall(r"macOS sender settings interval_percent=(\d+) send_queue_capacity=(\d+)", log)
     if len(settings) != 1:
         raise ValueError("missing or ambiguous sender settings")
@@ -393,7 +398,7 @@ def untraced_summary(output, schedule_file):
         raise ValueError("missing hardware decode or scene submission evidence")
     env = read(output / "environment")
     locks = re.findall(r"\bconsole_lock=(yes|no)\b", env)
-    return dict(seconds=round(duration, 2), receiver_last_seconds=elapsed[-1],
+    return dict(seconds=round(duration, 2), receiver_last_seconds=elapsed[-1], recovery=expect_recovery,
                 interval_percent=int(settings[0][0]), send_queue_capacity=int(settings[0][1]),
                 host_no_thermal_warning=env.count("no_thermal_warning=yes"),
                 host_locked_samples=locks.count("yes") if locks else None,
@@ -586,7 +591,8 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
                 raise RuntimeError("trial exited before negotiation, check private host.log")
             return NEGOTIATION.search(read(log))
         info = wait_for(negotiated, 42, "no negotiated extended display")
-        display = verify_display(info, before, online(), height, separate_cursor=not (args.untraced or args.embedded))
+        display = verify_display(info, before, online(), height,
+                                 separate_cursor=args.expect_recovery or not (args.untraced or args.embedded))
         with (output / "topology.log").open("x") as topo:
             sp.run(["target/debug/macos-probe", "inspect-display", display],
                    stdout=topo, stderr=topo, check=True)
@@ -614,7 +620,7 @@ def run(args, directory, cycle, height, label, console, receiver_pid=None):
     if "capture and display lease released" not in read(log):
         raise RuntimeError("host cleanup not confirmed")
     if args.untraced:
-        summary = untraced_summary(output, schedule_file)
+        summary = untraced_summary(output, schedule_file, args.expect_recovery)
         if args.verify_wifi:
             summary.update(wifi_interface=interface, wifi_socket_bytes=end_sent - sent)
         if args.verify_placement:
@@ -704,6 +710,8 @@ def main():
                    help="Trace the ordinary embedded cursor path without decoder feedback")
     p.add_argument("--untraced", action="store_true",
                    help="Use ordinary streaming defaults and 5 s control statistics without frame tracing")
+    p.add_argument("--expect-recovery", action="store_true",
+                   help="Verify automatic feedback and prepared long GOP without forcing either (--untraced)")
     p.add_argument("--already-open", action="store_true",
                    help="LAN only, no device launch. Requires a foreground ordinary receiver (--untraced)")
     p.add_argument("--label-file", type=Path, required=True, help="Existing local peer keychain label")
@@ -757,6 +765,8 @@ def main():
     try:
         check_pointer_trial(args)
         check_untraced(args)
+        if args.expect_recovery and not args.untraced:
+            p.error("--expect-recovery requires --untraced")
     except ValueError as error:
         p.error(str(error))
     if args.probe_slow_trace and (not args.trace_writer or args.probe_reference_loss or args.probe_decoder_restart

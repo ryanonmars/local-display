@@ -170,16 +170,21 @@ async fn serve_session(
     if let Some(progress) = progress {
         progress.send_replace(HostProgress::Starting);
     }
+    let feedback = connection.supports_receipts();
+    // A cursor-only peer may have matched a lower ALPN on an automatic
+    // offer. Preserve its embedded cursor unless explicitly testing it.
+    let cursor_override = std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR");
     let separate_cursor = kind == SessionKind::Extend
         && connection.supports_cursor()
+        && (feedback || cursor_override.as_deref() == Some("1".as_ref()))
         && super::cursor::available().await;
-    let feedback = connection.supports_receipts();
-    // Opt-in during physical validation. Legacy receivers never depend on
-    // return traffic or lose their regular random access points.
+    // Diagnostic overrides can hold feedback constant in regular-GOP trials.
+    // The native backend independently falls back if readback fails.
     let demand_refresh = feedback
         && kind == SessionKind::Extend
-        && cfg!(debug_assertions)
-        && std::env::var("LOCAL_DISPLAY_TRIAL_DEMAND").as_deref() == Ok("1");
+        && (cursor_override.is_none()
+            || (cfg!(debug_assertions)
+                && std::env::var("LOCAL_DISPLAY_TRIAL_DEMAND").as_deref() == Ok("1")));
     let (mut capture, ready) =
         CaptureWorker::new(kind, mode, local, separate_cursor, demand_refresh)?;
     // Keep the media stream open through native cleanup, so a graceful stop is

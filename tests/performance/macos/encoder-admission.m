@@ -252,6 +252,9 @@ static void check_prepared_encoder(void) {
     AdmissionTestCapture *automatic = [AdmissionTestCapture new];
     assert([automatic configureEncoder:config]);
     bool measured = measured_host_encoder(config) != NULL;
+    assert(ld_measured_extended_encoder(1920, 1080, 60000) == measured);
+    assert(!ld_measured_extended_encoder(1920, 1080, 60001));
+    assert(!ld_measured_extended_encoder(1280, 720, 60000));
     assert([automatic hasRealTimeHint:!measured]);
     assert([automatic hasSyncCount:60]);
     [automatic stop];
