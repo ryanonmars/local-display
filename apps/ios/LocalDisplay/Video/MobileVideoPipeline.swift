@@ -47,7 +47,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
     private let decoderLock = NSLock()
     #if LOCAL_DISPLAY_RECOVERY_BENCH
     private var previousCapture: UInt64 = 0
-    private var rejectReplay = false
+    private var rejectAfterIdle = false
     #endif
     private var frameTrace: FramePacingTrace?
     private var decoder: MobileH264Decoder?
@@ -72,7 +72,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
             }
             #if LOCAL_DISPLAY_RECOVERY_BENCH
             previousCapture = 0
-            rejectReplay = CommandLine.arguments.contains("--probe-idle-loss")
+            rejectAfterIdle = CommandLine.arguments.contains("--probe-idle-loss")
             #endif
             frameTrace = FramePacingTrace.enabled ? FramePacingTrace() : nil
             if frameTrace != nil {
@@ -100,9 +100,12 @@ final class MobileVideoPipeline: @unchecked Sendable {
                                                          keyframe: !sps.isEmpty, bytes: video.count,
                                                          decodeStart: CACurrentMediaTime()))
                     #if LOCAL_DISPLAY_RECOVERY_BENCH
-                    if frameTrace != nil, rejectReplay, hostID != 0,
-                       previousCapture == hostID, !sps.isEmpty {
-                        rejectReplay = false
+                    // Refuse the first fresh input following a real pause. The
+                    // fixture verifies this is its one and only desktop change.
+                    if frameTrace != nil, rejectAfterIdle, previousCapture > 0,
+                       hostID > previousCapture, hostID - previousCapture >= 1_000_000_000,
+                       readElapsedUs >= 5_000_000 {
+                        rejectAfterIdle = false
                         display.recordDecoderDrop()
                         print("FRAME_PACING_TRACE idle_loss input=\(frameID)")
                         return true

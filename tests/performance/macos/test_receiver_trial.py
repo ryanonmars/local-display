@@ -294,17 +294,28 @@ class ReceiverTrials(unittest.TestCase):
         self.assertIsNone(receiver_hold(rows[:-1], ordinal=2)["after_held_decode_ms"])
 
     def test_idle_repair_requires_identical_source_and_a_new_draw(self):
-        rows, _, _ = fixture([0, 17, 34], [0, 1, 2])
-        rows[1].times = {"decode_start_us": 17000}
-        log = "\n".join(f"host decoder receipt frame_id={rows[0].capture} sync=true outcome={state}"
-                        for state in ("Decoded", "RequestSync", "Decoded"))
+        rows, _, _ = fixture([0, 2000, 2034], [0, 2])
+        step = rows[1].capture - 10_000_000
+        rows[1].times.pop("decoded_us")
+        rows[1].times.pop("presented_us")
+        log = "\n".join(f"host decoder receipt frame_id={rows[min(i, 1)].capture} "
+                        f"sync={str(rows[i].keyframe).lower()} outcome={state}"
+                        for i, state in enumerate(("Decoded", "RequestSync", "Decoded")))
         with self.assertRaises(ValueError):
-            runner.confirm_idle_repair(rows, log)
-        rows[1].capture = rows[2].capture = rows[0].capture
-        self.assertGreater(runner.confirm_idle_repair(rows, log)["failure_to_draw_ms"], 0)
+            runner.confirm_idle_repair(rows, log, step)
+        rows[2].capture = rows[1].capture
+        self.assertEqual(runner.confirm_idle_repair(rows, log, step)["failure_to_draw_ms"], 44)
+        with self.assertRaises(ValueError):
+            runner.confirm_idle_repair(rows, log, step - 300_000_000)
         rows[2].times.pop("presented_us")
         with self.assertRaises(ValueError):
-            runner.confirm_idle_repair(rows, log)
+            runner.confirm_idle_repair(rows, log, step)
+
+        rows[2].times.update(skipped=1, submit_us=42_040_000, completion_us=42_044_000)
+        missing = runner.confirm_idle_repair(rows, log, step)
+        self.assertFalse(missing["presentation_confirmed"])
+        self.assertIsNone(missing["failure_to_draw_ms"])
+        self.assertEqual(missing["failure_to_decode_ms"], 37)
 
     def test_repair_probe_requires_recovery_and_a_new_draw(self):
         rows, _, _ = fixture(range(0, 170, 17), [0, 2])
