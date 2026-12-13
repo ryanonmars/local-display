@@ -10,6 +10,7 @@ pub(super) fn profile(peer: &AvailableDevice) -> Receiver {
             extra_modes: peer.screen.is_some_and(|s| s.tablet_extensions),
         },
         OperatingSystem::Ios => Target::Phone,
+        OperatingSystem::Tvos => Target::Television,
         _ => Target::Desktop,
     };
     Receiver {
@@ -19,7 +20,7 @@ pub(super) fn profile(peer: &AvailableDevice) -> Receiver {
 }
 
 fn path(pin: Option<Pin>) -> io::Result<PathBuf> {
-    let config = Config::path().map_err(io::Error::other)?;
+    let config = crate::app_profile::settings_path().map_err(io::Error::other)?;
     Ok(Choice::path(
         config.parent().ok_or(io::ErrorKind::NotFound)?,
         pin.as_ref(),

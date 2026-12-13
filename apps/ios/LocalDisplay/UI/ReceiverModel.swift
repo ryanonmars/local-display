@@ -11,6 +11,7 @@ struct ReceiverDevice: Identifiable, Equatable {
         switch platform?.lowercased() {
         case "ios", "iphone": "iphone"
         case "ipados", "ipad": "ipad"
+        case "tvos": "appletv"
         case "mac", "macos": "laptopcomputer"
         default: "desktopcomputer"
         }
@@ -22,6 +23,7 @@ struct ReceiverDevice: Identifiable, Equatable {
         case "windows": "Windows"
         case "ios", "iphone": "iOS"
         case "ipados", "ipad": "iPadOS"
+        case "tvos": "tvOS"
         default: nil
         }
     }
@@ -200,7 +202,7 @@ final class ReceiverModel {
             ? ReceiverAppearance(rawValue: defaults.string(forKey: Keys.appearance) ?? "") ?? .system
             : .system
         automaticAcceptance = preview == nil && defaults.bool(forKey: Keys.autoAccept)
-        let defaultName = UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        let defaultName = MobileEngine.defaultName
         displayName = preview == nil ? defaults.string(forKey: Keys.name) ?? defaultName : defaultName
         if let preview { loadPreview(preview) }
     }

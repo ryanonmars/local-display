@@ -169,6 +169,10 @@ impl ReceiverControl {
     }
 
     pub(super) fn connect(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if display_platform_macos::updater::status().installing {
+            return;
+        }
         if self.stop.is_some() {
             return;
         }

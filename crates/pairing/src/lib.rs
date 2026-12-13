@@ -1,7 +1,10 @@
 //! Explicit trust pins and protected local identities.
 
 mod cli;
+mod desktop_profile;
 mod storage;
+#[cfg(target_os = "tvos")]
+mod television_trust;
 
 use directories::ProjectDirs;
 use display_transport::{
@@ -18,6 +21,7 @@ use thiserror::Error;
 use zeroize::Zeroizing;
 
 pub use cli::run_cli;
+pub use desktop_profile::DesktopProfile;
 
 const IDENTITY_VERSION: &[u8; 4] = b"LDI1";
 const PIN_VERSION: &[u8; 4] = b"LDP1";
@@ -99,6 +103,7 @@ pub enum DevicePlatform {
     Windows,
     Ios,
     IpadOs,
+    Tvos,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -136,8 +141,8 @@ pub fn save_confirmed(peer: &ConfirmedPairing) -> Result<(), PairingError> {
 }
 
 fn data_dir() -> Result<PathBuf, PairingError> {
-    let project =
-        ProjectDirs::from("local", "", "Local Display").ok_or(PairingError::NoLocalDirectory)?;
+    let project = ProjectDirs::from("local", "", DesktopProfile::current().application_name())
+        .ok_or(PairingError::NoLocalDirectory)?;
     Ok(project.data_local_dir().to_owned())
 }
 
@@ -179,6 +184,8 @@ fn decode_identity(record: &[u8]) -> Result<Identity, PairingError> {
 /// Confirmed certificate pins and metadata in a per-installation data directory.
 pub struct TrustStore {
     directory: PathBuf,
+    #[cfg(target_os = "tvos")]
+    television: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -212,7 +219,19 @@ impl TrustStore {
     }
 
     fn new(directory: PathBuf) -> Self {
-        Self { directory }
+        Self {
+            directory,
+            #[cfg(target_os = "tvos")]
+            television: false,
+        }
+    }
+
+    #[cfg(target_os = "tvos")]
+    pub fn in_device_keychain() -> Self {
+        Self {
+            directory: PathBuf::new(),
+            television: true,
+        }
     }
 
     fn path(&self, label: &str) -> Result<PathBuf, PairingError> {
@@ -262,11 +281,19 @@ impl TrustStore {
             record.extend_from_slice(name.as_bytes());
         }
         record.extend_from_slice(cert);
+        #[cfg(target_os = "tvos")]
+        if self.television {
+            return television_trust::insert(label, record);
+        }
         let _lock = self.lock_for_write()?;
         write_new(&path, &record)
     }
 
     fn read(&self, label: &str) -> Result<Vec<u8>, PairingError> {
+        #[cfg(target_os = "tvos")]
+        if self.television {
+            return television_trust::get(label);
+        }
         read_limited(&self.path(label)?, MAX_PIN_BYTES)?.ok_or(PairingError::UnknownPeer)
     }
 
@@ -322,6 +349,11 @@ impl TrustStore {
     }
 
     pub fn forget_fingerprint(&self, pin: [u8; 32]) -> Result<(), PairingError> {
+        #[cfg(target_os = "tvos")]
+        if self.television {
+            let labels = self.labels_for_pin(pin)?;
+            return television_trust::remove(&labels);
+        }
         let _lock = self.lock_for_write()?;
         let labels = self.labels_for_pin(pin)?;
         if labels.is_empty() {
@@ -347,6 +379,10 @@ impl TrustStore {
     }
 
     fn metadata(&self, pin: [u8; 32]) -> Result<DeviceMetadata, PairingError> {
+        #[cfg(target_os = "tvos")]
+        if self.television {
+            return Ok(DeviceMetadata::default());
+        }
         let Some(bytes) = read_limited(&self.metadata_path(pin), MAX_METADATA_BYTES)? else {
             return Ok(DeviceMetadata::default());
         };
@@ -405,6 +441,10 @@ impl TrustStore {
     }
 
     fn labels(&self) -> Result<Vec<String>, PairingError> {
+        #[cfg(target_os = "tvos")]
+        if self.television {
+            return television_trust::labels();
+        }
         let entries = match fs::read_dir(&self.directory) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),

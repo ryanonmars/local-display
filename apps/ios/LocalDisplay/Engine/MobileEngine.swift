@@ -65,14 +65,20 @@ struct ReceiverPanel: Equatable {
     let height: UInt16
     let portrait: Bool
 
-    init?(native: CGSize, orientation: UIInterfaceOrientation) {
-        guard orientation.isPortrait || orientation.isLandscape,
-              let x = UInt16(exactly: native.width), let y = UInt16(exactly: native.height),
+    init?(native: CGSize, portrait: Bool) {
+        guard let x = UInt16(exactly: native.width), let y = UInt16(exactly: native.height),
               x > 0, y > 0 else { return nil }
         width = max(x, y)
         height = min(x, y)
-        portrait = orientation.isPortrait
+        self.portrait = portrait
     }
+
+    #if os(iOS)
+    init?(native: CGSize, orientation: UIInterfaceOrientation) {
+        guard orientation.isPortrait || orientation.isLandscape else { return nil }
+        self.init(native: native, portrait: orientation.isPortrait)
+    }
+    #endif
 }
 
 @MainActor
@@ -110,9 +116,9 @@ final class MobileEngine {
             do {
                 let name = String(bytes: name.filter { !$0.isNewline && !$0.isASCIIControl }.utf8.prefix(63), encoding: .utf8) ?? "Local Display"
                 let directory = try Self.dataDirectory()
-                let ipad = UIDevice.current.userInterfaceIdiom == .pad
-                let deviceName = name.isEmpty ? (ipad ? "iPad" : "iPhone") : name
-                bonjour.start(name: deviceName, ipad: ipad)
+                let platform = Self.platform
+                let deviceName = name.isEmpty ? Self.defaultName : name
+                bonjour.start(name: deviceName, platform: platform)
                 let metalAvailable = MTLCreateSystemDefaultDevice() != nil
                 #if targetEnvironment(simulator)
                 let canReceive = metalAvailable
@@ -120,7 +126,7 @@ final class MobileEngine {
                 let canReceive = metalAvailable && VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)
                 #endif
                 bridge = NativeHandle(
-                    video: video, path: directory.path, name: deviceName, ipad: ipad,
+                    video: video, path: directory.path, name: deviceName, ipad: platform == "ipados",
                     automatic: desiredAutomaticAcceptance, canReceive: canReceive
                 ) { [weak self] event in
                     DispatchQueue.main.async { [weak self] in
@@ -137,6 +143,22 @@ final class MobileEngine {
         }
     }
 
+    private static var platform: String {
+        #if os(tvOS)
+        "tvos"
+        #else
+        UIDevice.current.userInterfaceIdiom == .pad ? "ipados" : "ios"
+        #endif
+    }
+
+    static var defaultName: String {
+        #if os(tvOS)
+        "Apple TV"
+        #else
+        UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone"
+        #endif
+    }
+
     func stop() {
         generation &+= 1
         bonjour.stop()
@@ -151,13 +173,16 @@ final class MobileEngine {
     }
 
     func updatePanel() {
-        guard let bridge,
-              let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
-                .first(where: { $0.activationState == .foregroundActive && $0.keyWindow != nil }),
-              let panel = ReceiverPanel(
-                native: scene.screen.nativeBounds.size,
-                orientation: scene.effectiveGeometry.interfaceOrientation
-              ), panel != lastPanel else { return }
+        guard let bridge, let screen = Self.foregroundScene else { return }
+        #if os(tvOS)
+        let panel = ReceiverPanel(native: screen.screen.nativeBounds.size, portrait: false)
+        #else
+        let panel = ReceiverPanel(
+            native: screen.screen.nativeBounds.size,
+            orientation: screen.effectiveGeometry.interfaceOrientation
+        )
+        #endif
+        guard let panel, panel != lastPanel else { return }
 
         // This optional hint goes to the pinned presence endpoint only. A full
         // command mailbox must not interrupt pairing or an active session.
@@ -167,6 +192,11 @@ final class MobileEngine {
         if let bytes = try? JSONSerialization.data(withJSONObject: command), bridge.send(bytes) {
             lastPanel = panel
         }
+    }
+
+    static var foregroundScene: UIWindowScene? {
+        UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive && $0.keyWindow != nil }
     }
 
     func setAutomaticAcceptance(_ enabled: Bool) {
@@ -258,6 +288,10 @@ final class MobileEngine {
     }
 
     private static func dataDirectory() throws -> URL {
+        #if os(tvOS)
+        // The Rust engine uses the device Keychain for tvOS identity and trust.
+        return URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        #else
         var directory = try FileManager.default.url(
             for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
         ).appendingPathComponent("Local Display", isDirectory: true)
@@ -269,6 +303,7 @@ final class MobileEngine {
         resources.isExcludedFromBackup = true
         try directory.setResourceValues(resources)
         return directory
+        #endif
     }
 
     private enum StartupError: LocalizedError {

@@ -1,6 +1,6 @@
 use super::{Callbacks, video::NativeSink};
 use display_pairing::{PairedDevice, TrustStore, load_identity};
-use display_protocol::{DISPLAY_PORT, DisplayMode, SessionKind, VERSION};
+use display_protocol::{DISPLAY_PORT, DisplayMode, SessionKind, TELEVISION_RESOLUTIONS, VERSION};
 use display_receiver::{
     MOBILE_REFRESH_RATES, ReceiverProgress, Request, SessionResult, TABLET_EXTENSIONS, run_with,
     supports_standard_mobile_mode,
@@ -38,17 +38,21 @@ type Trust = BTreeMap<Pin, (PairedDevice, TrustedPeer)>;
 pub(crate) struct Config {
     pub path: PathBuf,
     pub name: String,
-    pub ipad: bool,
+    pub platform: MachinePlatform,
     pub auto_accept: bool,
     pub hardware_available: bool,
 }
 
 impl Config {
     fn supports_offer(&self, kind: SessionKind, mode: DisplayMode) -> bool {
+        if self.platform == MachinePlatform::Tvos {
+            return self.hardware_available
+                && mode.matches_presets(&TELEVISION_RESOLUTIONS, &MOBILE_REFRESH_RATES);
+        }
         // Only an explicit iPad extension can select these additional modes.
         self.hardware_available
             && (supports_standard_mobile_mode(mode)
-                || (self.ipad
+                || (self.platform == MachinePlatform::IpadOs
                     && kind == SessionKind::Extend
                     && mode.matches_presets(&TABLET_EXTENSIONS, &MOBILE_REFRESH_RATES)))
     }
@@ -179,16 +183,23 @@ async fn run_with_identity(
 ) -> SessionResult {
     let ours = fingerprint(identity.certificate_der());
     let mut auto = config.auto_accept;
-    let store = Rc::new(TrustStore::at_data_dir(&config.path));
+    let store = if config.platform == MachinePlatform::Tvos {
+        #[cfg(target_os = "tvos")]
+        {
+            Rc::new(TrustStore::in_device_keychain())
+        }
+        #[cfg(not(target_os = "tvos"))]
+        {
+            Rc::new(TrustStore::at_data_dir(&config.path))
+        }
+    } else {
+        Rc::new(TrustStore::at_data_dir(&config.path))
+    };
     let mut endpoint = PresenceEndpoint::bind(
         LOCAL.into(),
         &identity,
         Availability {
-            platform: if config.ipad {
-                MachinePlatform::IpadOs
-            } else {
-                MachinePlatform::Ios
-            },
+            platform: config.platform,
             protocol_version: VERSION,
             can_host: false,
             can_receive: config.hardware_available,
@@ -226,7 +237,7 @@ async fn run_with_identity(
                         width,
                         height,
                         portrait,
-                        tablet_extensions: config.ipad,
+                        tablet_extensions: config.platform == MachinePlatform::IpadOs,
                     });
                 }
                 Command::SetAutomatic { enabled } => auto = enabled,
@@ -541,7 +552,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tablet_modes_are_restricted_to_ipad_extension_offers() {
+    fn apple_receiver_modes_follow_the_advertised_platform() {
         for (width, height, standard, tablet) in [
             (1280, 720, true, false),
             (1920, 1080, true, false),
@@ -563,21 +574,30 @@ mod tests {
                     supports_standard_mobile_mode(mode),
                     supported_rate && standard
                 );
-                for ipad in [false, true] {
+                for platform in [
+                    MachinePlatform::Ios,
+                    MachinePlatform::IpadOs,
+                    MachinePlatform::Tvos,
+                ] {
                     let mut config = Config {
                         path: PathBuf::new(),
                         name: String::new(),
-                        ipad,
+                        platform,
                         hardware_available: true,
                         auto_accept: true,
                     };
+                    let base = if platform == MachinePlatform::Tvos {
+                        TELEVISION_RESOLUTIONS.contains(&(width, height))
+                    } else {
+                        standard
+                    };
                     assert_eq!(
                         config.supports_offer(SessionKind::Extend, mode),
-                        supported_rate && (standard || (ipad && tablet)),
+                        supported_rate && (base || (platform == MachinePlatform::IpadOs && tablet)),
                     );
                     assert_eq!(
                         config.supports_offer(SessionKind::Mirror, mode),
-                        supported_rate && standard
+                        supported_rate && base
                     );
                     config.hardware_available = false;
                     assert!(!config.supports_offer(SessionKind::Extend, mode));
@@ -693,7 +713,7 @@ mod integration {
                             Config {
                                 path: directory,
                                 name: "Test iPhone".into(),
-                                ipad: false,
+                                platform: MachinePlatform::Ios,
                                 auto_accept: false,
                                 hardware_available: true,
                             },

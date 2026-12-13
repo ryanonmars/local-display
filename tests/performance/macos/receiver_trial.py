@@ -710,7 +710,7 @@ def main():
     p.add_argument("output", type=Path)
     p.add_argument("--tools", type=Path, required=True, help="Isolated Trial.app and workload binaries")
     p.add_argument("--dev-bundle", action="store_true",
-                   help="Qualify the signed target/dev/Local Display.app in place. Quit the GUI first.")
+                   help="Qualify the signed target/dev/Local Display Dev.app in place. Quit the GUI first.")
     p.add_argument("--device", default=os.environ.get("LOCAL_DISPLAY_DEVICE"))
     p.add_argument("--embedded", action="store_true",
                    help="Trace the ordinary embedded cursor path without decoder feedback")
@@ -825,7 +825,7 @@ def main():
     output = args.output.resolve()
     if not output.is_relative_to(Path("target/dev/perf").resolve()):
         p.error("use a new output directory under target/dev/perf")
-    args.bundle = (Path("target/dev/Local Display.app").resolve() if args.dev_bundle
+    args.bundle = (Path("target/dev/Local Display Dev.app").resolve() if args.dev_bundle
                    else (args.tools / "Trial.app").resolve())
     sp.run(["codesign", "--verify", "--strict", args.bundle], check=True)
     if host_pid(args.bundle / "Contents/MacOS/display-desktop"):

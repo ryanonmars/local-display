@@ -5,6 +5,7 @@ pub mod display_topology;
 pub mod permissions;
 pub mod receiver_view;
 pub mod stream;
+pub mod updater;
 pub mod virtual_display;
 
 use core_foundation::base::TCFType;

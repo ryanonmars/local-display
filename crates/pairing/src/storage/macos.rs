@@ -13,17 +13,23 @@ use security_framework_sys::{
 };
 use zeroize::Zeroizing;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 #[link(name = "Security", kind = "framework")]
 unsafe extern "C" {
     static kSecAttrAccessible: core_foundation::string::CFStringRef;
 }
 
 const SERVICE: &str = "local.local-display.device-identity";
-const ACCOUNT: &str = "v1";
+
+fn account() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return crate::DesktopProfile::current().keychain_account();
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
+    "v1"
+}
 
 pub(crate) fn load() -> Result<Option<Zeroizing<Vec<u8>>>, PairingError> {
-    load_item(ACCOUNT)
+    load_item(account())
 }
 
 fn load_item(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PairingError> {
@@ -35,11 +41,11 @@ fn load_item(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, PairingError> 
 }
 
 pub(crate) fn create(record: &[u8]) -> Result<bool, PairingError> {
-    create_item(ACCOUNT, record)
+    create_item(account(), record)
 }
 
 fn create_item(account: &str, record: &[u8]) -> Result<bool, PairingError> {
-    // The identity is a local Keychain item. On iOS it stays on this
+    // On iOS and tvOS the identity stays on this
     // device and is available only while unlocked.
     // SAFETY: Security.framework provides these static Core Foundation strings.
     let attributes = unsafe {
@@ -56,7 +62,7 @@ fn create_item(account: &str, record: &[u8]) -> Result<bool, PairingError> {
                 CFString::wrap_under_get_rule(kSecAttrAccount),
                 CFString::new(account).as_CFType(),
             ),
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             (
                 CFString::wrap_under_get_rule(kSecAttrAccessible),
                 CFType::wrap_under_get_rule(

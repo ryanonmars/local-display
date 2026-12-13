@@ -191,6 +191,7 @@ async fn run(
             OperatingSystem::Windows => MachinePlatform::Windows,
             OperatingSystem::Ios => MachinePlatform::Ios,
             OperatingSystem::IpadOs => MachinePlatform::IpadOs,
+            OperatingSystem::Tvos => MachinePlatform::Tvos,
         },
         protocol_version: VERSION,
         can_host: os == OperatingSystem::Mac,
@@ -663,6 +664,7 @@ impl Reachability {
                 MachinePlatform::Windows => OperatingSystem::Windows,
                 MachinePlatform::Ios => OperatingSystem::Ios,
                 MachinePlatform::IpadOs => OperatingSystem::IpadOs,
+                MachinePlatform::Tvos => OperatingSystem::Tvos,
             };
             peer.verified = Some((
                 AvailableDevice {

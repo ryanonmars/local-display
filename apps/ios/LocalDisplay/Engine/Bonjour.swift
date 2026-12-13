@@ -28,10 +28,10 @@ final class Bonjour: NSObject, @preconcurrency NetServiceDelegate {
         self.permission = permission
     }
 
-    func start(name: String, ipad: Bool) {
+    func start(name: String, platform: String) {
         stop()
         self.name = name
-        platform = ipad ? "ipados" : "ios"
+        self.platform = platform
         let browser = NWBrowser(for: .bonjour(type: Self.presenceType, domain: "local."), using: .udp)
         browser.stateUpdateHandler = { [weak self, weak browser] state in
             MainActor.assumeIsolated {
@@ -167,7 +167,7 @@ final class Bonjour: NSObject, @preconcurrency NetServiceDelegate {
               let pin = txt["fp"]?.lowercased(), pin != ourPin, Self.validPin(pin),
               let name = txt["name"]?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty,
               name.utf8.count <= 63, !name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }),
-              let os = txt["os"], ["macos", "windows", "ios", "ipados"].contains(os),
+              let os = txt["os"], ["macos", "windows", "ios", "ipados", "tvos"].contains(os),
               (1...65535).contains(sender.port)
         else { return }
         // The current desktop presence and pairing endpoints bind IPv4.

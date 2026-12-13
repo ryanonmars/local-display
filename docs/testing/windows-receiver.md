@@ -1,5 +1,7 @@
 # Mac-to-Windows Wi-Fi testing
 
+Replace `MAC_LAN_IP` in the commands below with the Mac host's current LAN IPv4 address.
+
 Use the portable Windows x64 ZIP prepared for preview.4. Extract the ZIP and open `display-desktop.exe`. Use the matching signed macOS developer bundle with the same signing identity used for the Screen Recording grant. Existing device pairs carry over. The Dell Precision 3590 preview.3 result is recorded in the test log. Physical preview.4 verification is pending. [Prior test results](test-results.md#physical-mac-to-windows-wi-fi)
 
 ## Preview.4 regression test

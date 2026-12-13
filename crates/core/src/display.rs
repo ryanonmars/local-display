@@ -2,6 +2,7 @@
 //! scale belongs to the host; it is never applied to a mirror or sent to a sink.
 use display_protocol::{
     DisplayMode, REFRESH_RATES, STANDARD_RESOLUTIONS, SessionKind, TABLET_EXTENSIONS,
+    TELEVISION_RESOLUTIONS,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,6 +18,7 @@ pub enum Target {
     Desktop,
     Phone,
     Tablet { extra_modes: bool },
+    Television,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,15 +74,15 @@ impl Receiver {
     pub fn resolutions(self, kind: SessionKind) -> impl Iterator<Item = Pixels> {
         let tablet = kind == SessionKind::Extend
             && matches!(self.target, Target::Tablet { extra_modes: true });
-        let count = if self.target == Target::Desktop {
-            STANDARD_RESOLUTIONS.len()
-        } else {
-            3
+        let sizes = match self.target {
+            Target::Desktop => STANDARD_RESOLUTIONS.as_slice(),
+            Target::Television => TELEVISION_RESOLUTIONS.as_slice(),
+            Target::Phone | Target::Tablet { .. } => &STANDARD_RESOLUTIONS[..3],
         };
         TABLET_EXTENSIONS
             .into_iter()
             .filter(move |_| tablet)
-            .chain(STANDARD_RESOLUTIONS.into_iter().take(count))
+            .chain(sizes.iter().copied())
     }
 
     pub fn recommended(self, kind: SessionKind) -> Pixels {
@@ -107,7 +109,7 @@ impl Receiver {
                     .last()
                     .unwrap_or((1280, 720))
             }),
-            Target::Desktop => (1920, 1080),
+            Target::Desktop | Target::Television => (1920, 1080),
         }
     }
 

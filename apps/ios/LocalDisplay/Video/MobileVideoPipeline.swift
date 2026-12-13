@@ -52,18 +52,14 @@ final class MobileVideoPipeline: @unchecked Sendable {
     private var frameTrace: FramePacingTrace?
     private var decoder: MobileH264Decoder?
     let display = MobileVideoDisplay()
-    #if os(iOS)
     let cursor = MobileCursorDisplay()
-    #endif
     let device = MTLCreateSystemDefaultDevice()
 
     func start(width: Int, height: Int) -> Bool {
         decoderLock.withLock {
             decoder = nil
             display.finish()
-            #if os(iOS)
             cursor.finish()
-            #endif
             guard (320...4096).contains(width), (200...4096).contains(height),
                   width.isMultiple(of: 2), height.isMultiple(of: 2),
                   width * height <= 4096 * 2160, device != nil
@@ -80,9 +76,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
             }
             decoder = MobileH264Decoder(width: width, height: height)
             display.start()
-            #if os(iOS)
             cursor.start(width: width, height: height)
-            #endif
             return true
         }
     }
@@ -152,6 +146,9 @@ final class MobileVideoPipeline: @unchecked Sendable {
                     return true
                 } catch {
                     videoLogger.error("VideoToolbox receiver failed: \(String(describing: error), privacy: .public)")
+                    #if os(tvOS) && DEBUG
+                    FileHandle.standardError.write(Data("VideoToolbox receiver failed: \(error)\n".utf8))
+                    #endif
                     return false
                 }
             }
@@ -171,9 +168,7 @@ final class MobileVideoPipeline: @unchecked Sendable {
             frameTrace = nil
             decoder = nil
             display.finish()
-            #if os(iOS)
             cursor.finish()
-            #endif
         }
     }
 }
@@ -190,7 +185,9 @@ final class MobileH264Decoder {
         case unexpectedDimensions(CMVideoDimensions)
         case emptySample
         case native(OSStatus)
+        case sessionCreation(OSStatus)
         case hardwareUnavailable
+        case hardwareStatusUnavailable(OSStatus)
         case incompatiblePixelBuffer
     }
 
@@ -279,11 +276,12 @@ final class MobileH264Decoder {
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any](),
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
-        try check(VTDecompressionSessionCreate(
+        let status = VTDecompressionSessionCreate(
             allocator: kCFAllocatorDefault, formatDescription: description,
             decoderSpecification: specification, imageBufferAttributes: pixelAttributes as CFDictionary,
             outputCallback: nil, decompressionSessionOut: &session
-        ))
+        )
+        guard status == noErr else { throw Failure.sessionCreation(status) }
         guard let session else { throw Failure.hardwareUnavailable }
         // VideoToolbox defaults to real-time. Keep the hint explicit where supported.
         VTSessionSetProperty(session, key: kVTDecompressionPropertyKey_RealTime, value: kCFBooleanTrue)
@@ -336,11 +334,24 @@ final class MobileH264Decoder {
         if !checkedHardware {
             checkedHardware = true
             var value: Unmanaged<CFTypeRef>?
-            if VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
-                                     allocator: nil, valueOut: &value) == noErr {
+            let hardwareStatus = VTSessionCopyProperty(
+                session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                allocator: nil, valueOut: &value
+            )
+            if hardwareStatus == noErr {
                 hardware = value?.takeRetainedValue() as? Bool
             }
+            #if os(tvOS) && !targetEnvironment(simulator)
+            if hardwareStatus == kVTPropertyNotSupportedErr {
+                // Some Apple TVs decode successfully with RequireHardware but
+                // do not expose the optional session property.
+                hardware = true
+            }
+            #endif
             #if !targetEnvironment(simulator)
+            if hardwareStatus != noErr, hardware != true {
+                throw Failure.hardwareStatusUnavailable(hardwareStatus)
+            }
             guard hardware == true else { throw Failure.hardwareUnavailable }
             #endif
         }

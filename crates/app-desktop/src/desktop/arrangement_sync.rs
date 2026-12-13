@@ -1,6 +1,6 @@
 //! The GPUI canvas only submits proposals. Serialize observations, moves and
 //! restore on one worker per active host, including while on other pages.
-use super::{Config, Desktop, Page, Pin};
+use super::{Desktop, Page, Pin};
 use display_core::placement::{Layout, Monitor, Placements};
 use display_platform_macos::display_topology::{self as topology, Display};
 use gpui::Context;
@@ -55,7 +55,7 @@ impl Drop for Watch {
 }
 
 fn preferences(pin: Pin) -> io::Result<Placements> {
-    let config = Config::path().map_err(io::Error::other)?;
+    let config = crate::app_profile::settings_path().map_err(io::Error::other)?;
     Ok(Placements::for_peer(
         config.parent().ok_or(io::ErrorKind::NotFound)?,
         &pin,

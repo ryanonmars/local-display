@@ -42,6 +42,7 @@ pub struct DisplayMode {
 pub const STANDARD_RESOLUTIONS: [(u16, u16); 4] =
     [(1280, 720), (1920, 1080), (2560, 1440), (3840, 2160)];
 pub const TABLET_EXTENSIONS: [(u16, u16); 3] = [(1600, 1200), (2048, 1536), (2732, 2048)];
+pub const TELEVISION_RESOLUTIONS: [(u16, u16); 2] = [(1280, 720), (1920, 1080)];
 pub const REFRESH_RATES: [u32; 2] = [30_000, 60_000];
 
 impl DisplayMode {

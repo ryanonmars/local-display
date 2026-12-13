@@ -29,7 +29,7 @@ mkdir -p "$1"
 out=$(cd "$1" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 cd "$here/../../.."
-app="$PWD/target/dev/Local Display.app"
+app="$PWD/target/dev/Local Display Dev.app"
 codesign --verify --strict "$app"
 clang -O2 -Wall -Wextra -Werror -fobjc-arc -framework AppKit -framework Metal -framework QuartzCore \
   "$here/tagged-motion.m" -o "$out/tagged-motion"

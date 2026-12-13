@@ -21,6 +21,7 @@ pub enum OperatingSystem {
     Windows,
     Ios,
     IpadOs,
+    Tvos,
 }
 
 impl OperatingSystem {
@@ -34,6 +35,7 @@ impl OperatingSystem {
             Self::Windows => "Windows",
             Self::Ios => "iOS",
             Self::IpadOs => "iPadOS",
+            Self::Tvos => "tvOS",
         }
     }
 }
@@ -296,6 +298,7 @@ impl OperatingSystem {
             Self::Windows => "windows",
             Self::Ios => "ios",
             Self::IpadOs => "ipados",
+            Self::Tvos => "tvos",
         }
     }
 }
@@ -379,6 +382,7 @@ fn parse_device(record: &ResolvedService, pairing: bool) -> Option<NearbyDevice>
         "windows" => OperatingSystem::Windows,
         "ios" => OperatingSystem::Ios,
         "ipados" => OperatingSystem::IpadOs,
+        "tvos" => OperatingSystem::Tvos,
         _ => return None,
     };
     let fingerprint = if pairing {

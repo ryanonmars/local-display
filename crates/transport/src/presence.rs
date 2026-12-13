@@ -90,6 +90,7 @@ pub enum MachinePlatform {
     Windows,
     Ios,
     IpadOs,
+    Tvos,
 }
 
 /// The reply is read only after both sides prove possession of their pinned keys.
@@ -109,6 +110,7 @@ impl Availability {
             MachinePlatform::Windows => 2,
             MachinePlatform::Ios => 3,
             MachinePlatform::IpadOs => 4,
+            MachinePlatform::Tvos => 5,
         };
         let capabilities = u8::from(self.can_host) | (u8::from(self.can_receive) << 1);
         [high, low, platform, capabilities]
@@ -123,6 +125,7 @@ impl Availability {
             2 => MachinePlatform::Windows,
             3 => MachinePlatform::Ios,
             4 => MachinePlatform::IpadOs,
+            5 => MachinePlatform::Tvos,
             _ => return Err(TransportError::PresenceProtocol),
         };
         if flags & !3 != 0 || flags == 0 {
@@ -276,7 +279,7 @@ impl PresenceEndpoint {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         if matches!(
             self.availability.platform,
-            MachinePlatform::Ios | MachinePlatform::IpadOs
+            MachinePlatform::Ios | MachinePlatform::IpadOs | MachinePlatform::Tvos
         ) {
             tls.alpn_protocols.insert(0, SCREEN_ALPN.to_vec());
         }
@@ -602,6 +605,40 @@ mod tests {
             client.probe_with_screen(legacy.local_addr().unwrap(), &receiver_pin),
         );
         assert_eq!(result.unwrap(), (WINDOWS, None));
+    }
+
+    #[tokio::test]
+    async fn authenticated_television_presence_reports_panel_without_tablet_modes() {
+        let host = Identity::generate().unwrap();
+        let receiver = Identity::generate().unwrap();
+        let television = Availability {
+            platform: MachinePlatform::Tvos,
+            ..WINDOWS
+        };
+        let panel = ReceiverScreen {
+            width: 3840,
+            height: 2160,
+            portrait: false,
+            tablet_extensions: false,
+        };
+        let client = local_endpoint(&host, MAC);
+        let mut server = local_endpoint(&receiver, television);
+        server.set_trusted(vec![pin(&host)]).unwrap();
+        server.set_screen(panel);
+        let receiver_pin = pin(&receiver);
+        let address = server.local_addr().unwrap();
+        let ((), report) = tokio::join!(
+            async { server.next_request().await.unwrap().reply().await.unwrap() },
+            client.probe_with_screen(address, &receiver_pin),
+        );
+        assert_eq!(report.unwrap(), (television, Some(panel)));
+        assert!(
+            !ReceiverScreen {
+                tablet_extensions: true,
+                ..panel
+            }
+            .valid(television)
+        );
     }
 
     #[tokio::test]

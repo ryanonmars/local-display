@@ -355,6 +355,7 @@ fn fixture(view: &mut Desktop, pin: Pin, name: &str, os: OperatingSystem, online
                 OperatingSystem::Windows => DevicePlatform::Windows,
                 OperatingSystem::Ios => DevicePlatform::Ios,
                 OperatingSystem::IpadOs => DevicePlatform::IpadOs,
+                OperatingSystem::Tvos => DevicePlatform::Tvos,
             }),
         },
     );

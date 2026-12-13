@@ -14,10 +14,26 @@ fn main() {
         "native/stream.m",
         "native/permissions.m",
         "native/receiver_view.m",
+        "native/updater.m",
     ];
     println!("cargo:rerun-if-changed=native/capture_settings.h");
     println!("cargo:rerun-if-changed=native/capture_tag.h");
     let mut build = cc::Build::new();
+    println!("cargo:rerun-if-env-changed=LOCAL_DISPLAY_SPARKLE_SDK");
+    if let Some(sdk) = std::env::var_os("LOCAL_DISPLAY_SPARKLE_SDK") {
+        let sdk = std::path::PathBuf::from(sdk);
+        let headers = sdk.join("Sparkle.framework/Headers/SPUUpdater.h");
+        assert!(
+            headers.is_file(),
+            "missing Sparkle SDK at {}",
+            sdk.display()
+        );
+        println!("cargo:rerun-if-changed={}", headers.display());
+        build
+            .flag("-F")
+            .flag(&sdk)
+            .define("LD_SPARKLE_UPDATER", None);
+    }
     println!("cargo:rerun-if-env-changed=LOCAL_DISPLAY_BUILD_ENCODER_TRIAL");
     if std::env::var("PROFILE").as_deref() == Ok("debug")
         && std::env::var("LOCAL_DISPLAY_BUILD_ENCODER_TRIAL").as_deref() == Ok("1")

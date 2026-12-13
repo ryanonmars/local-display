@@ -20,7 +20,7 @@ if ! [[ "$seconds" =~ ^[1-9][0-9]{0,2}$ && "$repeats" =~ ^[1-9][0-9]?$ ]] ||
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../../.." && pwd)"
-app="$root/target/dev/Local Display.app"
+app="$root/target/dev/Local Display Dev.app"
 inspect="$root/target/debug/macos-probe"
 if [[ ! -d "$app" || ! -x "$inspect" ]]; then
     echo "Build the development bundle with scripts/build-macos-dev-app.sh first." >&2

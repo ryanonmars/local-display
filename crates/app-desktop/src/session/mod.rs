@@ -166,6 +166,7 @@ pub(crate) fn open_paired_host(
     let route = *addresses
         .first()
         .ok_or("This display is no longer available.")?;
+    let host_lease = crate::app_profile::lock_host()?;
     let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -216,6 +217,7 @@ pub(crate) fn open_paired_host(
                     }
                 })
             });
+            drop(host_lease);
             let _ = finished.send(result);
         })?;
     Ok((completion, stop))
@@ -234,6 +236,7 @@ fn loopback_worker_with_progress(
     progress: Option<watch::Sender<HostProgress>>,
 ) -> impl FnOnce(watch::Receiver<bool>, ViewSender, Arc<PaintMetrics>) -> SessionResult + Send {
     move |stop, state, paint| {
+        let _host_lease = crate::app_profile::lock_host()?;
         runtime()?.block_on(async move {
             let host_identity = Identity::generate()?;
             let receiver_identity = Identity::generate()?;
@@ -380,6 +383,7 @@ fn paired_host(args: &[OsString]) -> SessionResult {
     let identity = display_pairing::load_identity()?;
     let trusted = display_pairing::load_trusted_peer(label)?;
     let name = crate::desktop::device_name();
+    let _host_lease = crate::app_profile::lock_host()?;
     runtime()?.block_on(async {
         let endpoint = cursor::endpoint(bind, &identity, &trusted)?;
         let address = endpoint.local_addr()?;

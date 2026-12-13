@@ -10,6 +10,7 @@ members = [
     "crates/protocol",
     "crates/receiver",
     "crates/transport",
+    "crates/update",
 ]
 resolver = "3"
 
@@ -17,6 +18,10 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
+
+[workspace.metadata.release.macos]
+build = 2
+minimum-os = "12.3"
 
 [workspace.dependencies]
 directories = "6.0"

@@ -1,0 +1,25 @@
+[package]
+name = "display-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+https = ["dep:reqwest", "dep:tempfile", "dep:tokio"]
+
+[dependencies]
+ring = "0.17.14"
+semver = { version = "1.0.28", features = ["serde"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url = { version = "2.5.9", features = ["serde"] }
+reqwest = { package = "zed-reqwest", version = "=0.12.15-zed", default-features = false, features = ["rustls-tls"], optional = true }
+tempfile = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["fs"], optional = true }
+
+[dev-dependencies]
+rcgen.workspace = true
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }

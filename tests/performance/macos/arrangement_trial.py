@@ -86,7 +86,7 @@ def cycle(args, name, prior):
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--app", type=Path, default=Path("target/dev/Local Display.app"))
+    parser.add_argument("--app", type=Path, default=Path("target/dev/Local Display Dev.app"))
     parser.add_argument("--tools", type=Path, required=True)
     parser.add_argument("--height", type=int, choices=MODES, default=1440)
     args = parser.parse_args()

@@ -12,6 +12,8 @@ mod motion;
 mod pairing;
 #[cfg(any(target_os = "macos", test))]
 mod permission;
+#[cfg(windows)]
+mod portable_updates;
 mod presence;
 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
 mod receiver;
@@ -75,6 +77,8 @@ enum Dialog {
 
 struct Desktop {
     config: Config,
+    #[cfg(windows)]
+    portable_updates: Option<portable_updates::PortableUpdates>,
     page: Page,
     dialog: Option<Dialog>,
     pair_candidate: Option<Pin>,
@@ -181,6 +185,10 @@ impl Desktop {
             incoming_generation: 0,
             mode: config.default_mode,
             config,
+            #[cfg(windows)]
+            portable_updates: use_services
+                .then(portable_updates::PortableUpdates::new)
+                .flatten(),
             focus,
             modal_focus: cx.focus_handle(),
             modal_origin: None,
@@ -216,6 +224,7 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             if let Some(hosting) = this.hosting() {
                 cx.observe(&hosting, |view, _, cx| {
+                    view.sync_updater(cx);
                     if view.page == Page::Arrangement
                         && let Some(pin) = view.destination
                         && matches!(
@@ -237,6 +246,8 @@ impl Desktop {
                     view.set_theme(this.config.appearance, cx);
                 });
                 cx.observe(&receiver, |view, _, cx| {
+                    #[cfg(target_os = "macos")]
+                    view.sync_updater(cx);
                     view.record_latest_report(cx);
                     cx.notify();
                 })
@@ -246,6 +257,10 @@ impl Desktop {
             #[cfg(target_os = "macos")]
             this.observe_network(cx);
             this.start_presence(cx);
+            #[cfg(windows)]
+            if this.portable_updates.is_some() {
+                this.schedule_update_checks(cx);
+            }
         }
         this
     }
@@ -498,6 +513,7 @@ impl Desktop {
                     OperatingSystem::Windows => DevicePlatform::Windows,
                     OperatingSystem::Ios => DevicePlatform::Ios,
                     OperatingSystem::IpadOs => DevicePlatform::IpadOs,
+                    OperatingSystem::Tvos => DevicePlatform::Tvos,
                 };
                 self.trusted
                     .get(pin)
@@ -919,7 +935,8 @@ impl Desktop {
 
     fn apply_config(&mut self, candidate: Config, cx: &mut Context<Self>) -> bool {
         if self.live.is_some()
-            && let Err(error) = Config::path().and_then(|path| candidate.save(&path))
+            && let Err(error) =
+                crate::app_profile::settings_path().and_then(|path| candidate.save(&path))
         {
             self.notice = Some((error.to_string(), true));
             cx.notify();
@@ -948,6 +965,18 @@ impl Desktop {
         self.live.as_ref()?.hosting.clone()
     }
 
+    #[cfg(target_os = "macos")]
+    fn sync_updater(&self, cx: &Context<Self>) {
+        let hosting = self.hosting().is_some_and(|host| {
+            let host = host.read(cx);
+            host.busy() || host.permission_pending()
+        });
+        let receiving = self
+            .receiver()
+            .is_some_and(|receiver| receiver.read(cx).busy());
+        display_platform_macos::updater::set_display_busy(hosting || receiving);
+    }
+
     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     fn receiver(&self) -> Option<gpui::Entity<receiver::ReceiverControl>> {
         self.live.as_ref()?.receiver.clone()
@@ -968,6 +997,7 @@ fn known_platform(device: &PairedDevice) -> Option<OperatingSystem> {
         DevicePlatform::Windows => OperatingSystem::Windows,
         DevicePlatform::Ios => OperatingSystem::Ios,
         DevicePlatform::IpadOs => OperatingSystem::IpadOs,
+        DevicePlatform::Tvos => OperatingSystem::Tvos,
     })
 }
 
@@ -975,7 +1005,7 @@ fn relevant(peer: &AvailableDevice) -> bool {
     match desktop_os() {
         OperatingSystem::Mac => peer.can_receive || peer.can_host,
         OperatingSystem::Windows => peer.can_host,
-        OperatingSystem::Ios | OperatingSystem::IpadOs => false,
+        OperatingSystem::Ios | OperatingSystem::IpadOs | OperatingSystem::Tvos => false,
     }
 }
 
@@ -998,14 +1028,27 @@ fn system_name() -> String {
     #[cfg(target_os = "windows")]
     let name = std::env::var("COMPUTERNAME").ok();
 
-    name.and_then(|name| Config::new(&name).ok())
-        .map(|config| config.device_name().to_owned())
-        .unwrap_or_else(|| "Local computer".into())
+    let name = name.and_then(|name| Config::new(&name).ok());
+    let name = name.as_ref().map_or("Local computer", Config::device_name);
+    #[cfg(target_os = "macos")]
+    {
+        use display_pairing::DesktopProfile;
+
+        let suffix = match DesktopProfile::current() {
+            DesktopProfile::Normal => return name.into(),
+            DesktopProfile::Development => " (Dev)",
+            DesktopProfile::UpdateTest => " (Update Test)",
+        };
+        let name = &name[..name.floor_char_boundary(63 - suffix.len())];
+        format!("{name}{suffix}")
+    }
+    #[cfg(target_os = "windows")]
+    name.into()
 }
 
 #[cfg(target_os = "macos")]
 pub(crate) fn device_name() -> String {
-    let prefs = Config::path().and_then(|path| Config::load(&path));
+    let prefs = crate::app_profile::settings_path().and_then(|path| Config::load(&path));
     match prefs {
         Ok(Some(config)) => config.device_name().to_owned(),
         Ok(None) => system_name(),
@@ -1080,7 +1123,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     if let [flag, name] = arguments
         && flag == "--set-name"
     {
-        let path = Config::path()?;
+        let path = crate::app_profile::settings_path()?;
         let mut config = Config::load(&path)?.unwrap_or(Config::new(&system_name())?);
         config.set_device_name(name.to_str().ok_or("Device name must be valid UTF-8")?)?;
         config.save(&path)?;
@@ -1091,13 +1134,18 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
     } else {
         "Usage: display-desktop [--smoke-test | --design-preview | --set-name NAME]"
     })?;
+    #[cfg(target_os = "macos")]
+    let _instance = mode
+        .live()
+        .then(crate::app_profile::lock_instance)
+        .transpose()?;
     let design_preview = mode == Launch::Design;
     let smoke = matches!(mode, Launch::Smoke | Launch::VideoSmoke);
     let preview = matches!(mode, Launch::Video | Launch::VideoSmoke);
     let config = if design_preview {
         Config::new("MacBook Pro")?
     } else {
-        Config::path()
+        crate::app_profile::settings_path()
             .and_then(|path| Config::load(&path))
             .unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not load preferences");
@@ -1131,7 +1179,7 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(design::MIN_WINDOW_WIDTH), px(design::MIN_WINDOW_HEIGHT))),
             titlebar: Some(TitlebarOptions {
-                title: Some(if design_preview { "Local Display – Design Preview" } else { "Local Display" }.into()),
+                title: Some(if design_preview { "Local Display – Design Preview" } else { crate::app_profile::application_name() }.into()),
                 appears_transparent: cfg!(target_os = "macos"),
                 ..Default::default()
             }),
@@ -1144,6 +1192,30 @@ pub fn run(arguments: &[std::ffi::OsString]) -> Result<(), Box<dyn Error>> {
             Ok(window) => {
                 let has_handle = window.update(cx, |_, window, _| window.window_handle().is_ok());
                 result.set(has_handle.unwrap_or(false));
+                #[cfg(target_os = "macos")]
+                if mode.live() {
+                    use display_platform_macos::updater;
+                    updater::start();
+                    if updater::status().ready {
+                        let _ = window.update(cx, |_, _, cx| {
+                            cx.spawn(async move |view, cx| {
+                                let mut last = updater::status();
+                                loop {
+                                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                                    let status = updater::status();
+                                    if status != last {
+                                        last = status;
+                                        if view.update(cx, |_, cx| cx.notify()).is_err() {
+                                            break;
+                                        }
+                                    } else if view.upgrade().is_none() {
+                                        break;
+                                    }
+                                }
+                            }).detach();
+                        });
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if preview && let Err(error) = crate::preview::open(cx, presented.clone()) {
                     tracing::error!(%error, "could not open synthetic video preview");

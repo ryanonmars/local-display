@@ -117,6 +117,9 @@ impl Hosting {
     }
 
     pub(super) fn choose(&mut self, selection: SessionKind, cx: &mut Context<Self>) {
+        if display_platform_macos::updater::status().installing {
+            return;
+        }
         if self.host.is_some() {
             return;
         }
@@ -554,7 +557,7 @@ impl Render for Hosting {
                         ));
                     (
                         self.permission_label(),
-                        "Enable Local Display in Screen & System Audio Recording. If you already enabled it, quit and relaunch.",
+                        "Enable this app in Screen & System Audio Recording. If you already enabled it, quit and relaunch.",
                     )
                 }
                 Access::Relaunch => {
@@ -567,8 +570,8 @@ impl Render for Hosting {
                         |view, _, cx| view.relaunch(cx),
                     ));
                     (
-                        "Restart Local Display",
-                        "Screen Recording is enabled. Your chosen mode will be ready when you reopen Local Display.",
+                        "Restart to share your screen",
+                        "Screen Recording is enabled. Your chosen mode will be ready when the app reopens.",
                     )
                 }
                 Access::Ready

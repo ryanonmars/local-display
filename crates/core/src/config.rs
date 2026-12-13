@@ -111,8 +111,12 @@ impl Config {
     }
 
     pub fn path() -> Result<PathBuf, ConfigError> {
+        Self::path_for("Local Display")
+    }
+
+    pub fn path_for(application_name: &str) -> Result<PathBuf, ConfigError> {
         let dirs =
-            ProjectDirs::from("local", "", "Local Display").ok_or(ConfigError::NoDirectory)?;
+            ProjectDirs::from("local", "", application_name).ok_or(ConfigError::NoDirectory)?;
         Ok(dirs.config_dir().join("settings.json"))
     }
 
