@@ -16,12 +16,25 @@
 - (void)dealloc { releaseContext(context); }
 @end
 
+@interface LDBrowseWatch : NSObject {
+@public
+    nw_browser_t browser;
+    id wakeObserver;
+    id screenWakeObserver;
+}
+@end
+
+@implementation LDBrowseWatch
+@end
+
 void *ld_observe_browse_policy(void *context, void (*report)(void *, int32_t, bool),
+                               void (*woke)(void *),
                                void (*releaseContext)(void *)) {
     @autoreleasepool {
         LDBrowseSink *sink = [LDBrowseSink new];
         sink->context = context;
         sink->releaseContext = releaseContext;
+        LDBrowseWatch *watch = [LDBrowseWatch new];
         if (@available(macOS 15.0, *)) {
             nw_browse_descriptor_t service = nw_browse_descriptor_create_bonjour_service(
                 "_ldpresence._udp", "local.");
@@ -44,15 +57,28 @@ void *ld_observe_browse_policy(void *context, void (*report)(void *, int32_t, bo
                 }
             });
             nw_browser_start(browser);
-            return (__bridge_retained void *)browser;
+            watch->browser = browser;
         }
-        return NULL;
+        NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+        NSNotificationCenter *notifications = workspace.notificationCenter;
+        void (^afterWake)(NSNotification *) = ^(NSNotification *notification) {
+            (void)notification;
+            woke(sink->context);
+        };
+        watch->wakeObserver = [notifications addObserverForName:NSWorkspaceDidWakeNotification
+            object:workspace queue:NSOperationQueue.mainQueue usingBlock:afterWake];
+        watch->screenWakeObserver = [notifications addObserverForName:NSWorkspaceScreensDidWakeNotification
+            object:workspace queue:NSOperationQueue.mainQueue usingBlock:afterWake];
+        return (__bridge_retained void *)watch;
     }
 }
 
 void ld_cancel_browse_policy(void *handle) {
-    nw_browser_t browser = (__bridge_transfer nw_browser_t)handle;
-    nw_browser_cancel(browser);
+    LDBrowseWatch *watch = (__bridge_transfer LDBrowseWatch *)handle;
+    NSNotificationCenter *notifications = NSWorkspace.sharedWorkspace.notificationCenter;
+    [notifications removeObserver:watch->wakeObserver];
+    [notifications removeObserver:watch->screenWakeObserver];
+    if (watch->browser) nw_browser_cancel(watch->browser);
 }
 
 bool ld_open_network_settings(void) {

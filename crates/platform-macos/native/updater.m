@@ -28,8 +28,19 @@ static SPUStandardUpdaterController *controller;
 static bool busy;
 static bool installing;
 static bool preview;
+static bool backgroundCheckDeferred;
 static void (^resumeInstallation)(void);
 static NSString *const previewPreference = @"LocalDisplayPreviewUpdates";
+
+static void checkAfterSession(void) {
+    SPUUpdater *updater = controller.updater;
+    if (!backgroundCheckDeferred || busy || installing || !updater.canCheckForUpdates ||
+        updater.sessionInProgress || !updater.automaticallyChecksForUpdates) {
+        return;
+    }
+    backgroundCheckDeferred = false;
+    [updater checkForUpdatesInBackground];
+}
 
 @interface LDUpdateDelegate : NSObject <SPUUpdaterDelegate>
 @end
@@ -45,7 +56,11 @@ static NSString *const previewPreference = @"LocalDisplayPreviewUpdates";
 
 - (BOOL)updater:(SPUUpdater *)updater mayPerformUpdateCheck:(SPUUpdateCheck)check error:(NSError **)error {
     if (!busy && !installing) {
+        backgroundCheckDeferred = false;
         return YES;
+    }
+    if (busy && check == SPUUpdateCheckUpdatesInBackground && updater.automaticallyChecksForUpdates) {
+        backgroundCheckDeferred = true;
     }
     if (error != NULL) {
         *error = [NSError errorWithDomain:@"LocalDisplayUpdater" code:1 userInfo:@{
@@ -71,6 +86,9 @@ static NSString *const previewPreference = @"LocalDisplayPreviewUpdates";
     error:(NSError *)error {
     resumeInstallation = nil;
     installing = false;
+    if (backgroundCheckDeferred && !busy) {
+        dispatch_async(dispatch_get_main_queue(), ^{ checkAfterSession(); });
+    }
 }
 @end
 
@@ -155,23 +173,34 @@ void ld_update_check(void) {
 
 void ld_update_set_optional(bool automatic) {
     controller.updater.automaticallyChecksForUpdates = automatic;
+    if (!automatic) backgroundCheckDeferred = false;
 }
 
 void ld_update_set_preview(bool enabled) {
     if (controller == nil || preview == enabled) return;
     preview = enabled;
     [NSUserDefaults.standardUserDefaults setBool:enabled forKey:previewPreference];
-    [controller.updater resetUpdateCycleAfterShortDelay];
+    if (controller.updater.automaticallyChecksForUpdates) {
+        [controller.updater resetUpdateCycleAfterShortDelay];
+    }
 }
 
 void ld_update_display_busy(bool value) {
+    bool becameIdle = busy && !value;
     busy = value;
-    if (!value && resumeInstallation != nil) {
-        void (^resume)(void) = resumeInstallation;
-        resumeInstallation = nil;
-        // Let GPUI finish releasing capture and presentation windows first.
-        dispatch_async(dispatch_get_main_queue(), resume);
-    }
+    if (!becameIdle) return;
+
+    // Let GPUI finish releasing capture and presentation windows first.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (busy) return;
+        if (resumeInstallation != nil) {
+            void (^resume)(void) = resumeInstallation;
+            resumeInstallation = nil;
+            resume();
+        } else {
+            checkAfterSession();
+        }
+    });
 }
 #else
 void ld_update_start(void) {}

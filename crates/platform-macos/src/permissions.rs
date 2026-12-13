@@ -7,6 +7,7 @@ unsafe extern "C" {
     fn ld_observe_browse_policy(
         context: *mut c_void,
         report: unsafe extern "C" fn(*mut c_void, i32, bool),
+        woke: unsafe extern "C" fn(*mut c_void),
         release: unsafe extern "C" fn(*mut c_void),
     ) -> *mut c_void;
     fn ld_cancel_browse_policy(handle: *mut c_void);
@@ -25,6 +26,7 @@ pub enum BrowseEvent {
     Blocked,
     Ready,
     Stopped,
+    Woke,
 }
 
 impl BrowseEvent {
@@ -49,19 +51,27 @@ impl BrowseWatch {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| notify(event)));
             }
         }
+        unsafe extern "C" fn woke<F: Fn(BrowseEvent)>(ctx: *mut c_void) {
+            // SAFETY: The native notification closure retains the sink and its Box.
+            let notify = unsafe { &*ctx.cast::<F>() };
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                notify(BrowseEvent::Woke)
+            }));
+        }
         unsafe extern "C" fn release<F>(ctx: *mut c_void) {
             // SAFETY: Called exactly once when the last reference to the sink goes away.
             unsafe { drop(Box::from_raw(ctx.cast::<F>())) };
         }
         let ctx = Box::into_raw(Box::new(notify)).cast();
         // SAFETY: Native code takes ownership even on browser creation failure.
-        NonNull::new(unsafe { ld_observe_browse_policy(ctx, report::<F>, release::<F>) }).map(Self)
+        NonNull::new(unsafe { ld_observe_browse_policy(ctx, report::<F>, woke::<F>, release::<F>) })
+            .map(Self)
     }
 }
 
 impl Drop for BrowseWatch {
     fn drop(&mut self) {
-        // SAFETY: Consume the one retained native browser handle.
+        // SAFETY: Consume the one retained native observer handle.
         unsafe { ld_cancel_browse_policy(self.0.as_ptr()) };
     }
 }

@@ -291,12 +291,23 @@ impl Desktop {
         };
         live.browse_watch = Some(cx.spawn(async move |view, cx| {
             let _watch = watch;
+            let mut last_wake: Option<Instant> = None;
             while changes.changed().await.is_ok() {
                 let Some(event) = *changes.borrow_and_update() else {
                     continue;
                 };
                 let result = view.update(cx, |view, cx| {
                     let Some(live) = &mut view.live else { return };
+                    if event == BrowseEvent::Woke {
+                        if !live.network.blocked()
+                            && last_wake.is_none_or(|wake| wake.elapsed() >= Duration::from_secs(1))
+                            && let Some(presence) = &live.presence
+                        {
+                            last_wake = Some(Instant::now());
+                            presence.restart_discovery();
+                        }
+                        return;
+                    }
                     live.browse_retry = event == BrowseEvent::Stopped;
                     if live.browse_retry {
                         tracing::warn!("Bonjour status monitor stopped. Will retry on activation");
