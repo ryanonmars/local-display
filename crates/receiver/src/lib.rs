@@ -8,7 +8,7 @@ use display_protocol::{
 };
 use display_transport::{
     PairedEndpoint, PeerConnection,
-    feedback::{ReferenceChain, Sequence},
+    feedback::{Outcome, ReferenceChain, Sequence},
     video::{VideoFrame, read_frame},
 };
 use statistics::{
@@ -162,11 +162,19 @@ pub async fn run_with<S: Sink>(
         let attempt = match connection {
             Ok((connection, route)) => {
                 preferred = route;
-                let connected_at = Instant::now();
-                let result =
-                    receive_session(&connection, request, &mut stop, &mut status, &mut start).await;
+                let mut first_picture = None;
+                let result = receive_session(
+                    &connection,
+                    request,
+                    &mut stop,
+                    &mut status,
+                    &mut start,
+                    &mut first_picture,
+                )
+                .await;
                 connection.close();
-                if connected_at.elapsed() > Duration::from_secs(10) {
+                // Handshake and first-picture timeouts must exhaust the retry budget.
+                if first_picture.is_some_and(|t| t.elapsed() > Duration::from_secs(10)) {
                     retries = 0;
                 }
                 result
@@ -226,6 +234,7 @@ async fn receive_session<S: Sink>(
     stop: &mut watch::Receiver<bool>,
     status: &mut impl FnMut(ReceiverProgress),
     start: &mut impl FnMut(DisplayMode) -> SessionResult<S>,
+    first_picture: &mut Option<Instant>,
 ) -> SessionResult<End> {
     let (mut control_out, mut control_in, reply) = tokio::select! {
         biased;
@@ -318,18 +327,22 @@ async fn receive_session<S: Sink>(
     let mut control_output = ControlOutput::default();
     let stopped_by_peer = {
         let (sample, mut outgoing) = watch::channel(None);
+        // One serialized writer keeps a legacy repair request from ever
+        // interrupting a partially written statistics message.
+        let legacy_repair = tokio::sync::Notify::new();
+        let mut repair_by = None;
         let reports = async {
             loop {
-                outgoing.changed().await?;
-                let statistics = *outgoing.borrow_and_update();
-                if let Some(statistics) = statistics
-                    && let Err(error) = control_output
-                        .send(
-                            &mut control_out,
-                            &Control::ReceiverStatistics { statistics },
-                        )
-                        .await
-                {
+                let message = tokio::select! {
+                    biased;
+                    _ = legacy_repair.notified() => Control::RequestKeyframe {},
+                    result = outgoing.changed(), if negotiated => {
+                        result?;
+                        let Some(statistics) = *outgoing.borrow_and_update() else { continue };
+                        Control::ReceiverStatistics { statistics }
+                    }
+                };
+                if let Err(error) = control_output.send(&mut control_out, &message).await {
                     break Err(error);
                 }
             }
@@ -347,7 +360,10 @@ async fn receive_session<S: Sink>(
                         break 'media true;
                     }
                     result = &mut cursor => { result?; break 'media false; }
-                    result = &mut reports, if negotiated => { result?; break 'media false; }
+                    result = &mut reports, if negotiated || S::SYNCHRONOUS_OUTPUT => { result?; break 'media false; }
+                    _ = async { tokio::time::sleep_until(repair_by.unwrap()).await }, if repair_by.is_some() => {
+                        return Err("decoder synchronization timed out".into());
+                    }
                     _ = tick.tick() => {
                         let report = metrics.report(connection);
                         let present = sink.report(&report);
@@ -375,6 +391,9 @@ async fn receive_session<S: Sink>(
                         let Some(activity) = sink.poll()? else {
                             break 'media false;
                         };
+                        if activity.decoded > 0 {
+                            first_picture.get_or_insert_with(Instant::now);
+                        }
                         metrics.note_activity(activity);
                     }
                     result = &mut reading => break result?,
@@ -389,7 +408,9 @@ async fn receive_session<S: Sink>(
                     timeout(CONTROL_TIMEOUT, sequence.write(out, chain.finish(None)?)).await??;
                     continue;
                 }
-            } else if !started && !frame.keyframe {
+            } else if !frame.keyframe
+                && (!started || (S::SYNCHRONOUS_OUTPUT && !chain.admit(false)))
+            {
                 continue;
             }
             started = true;
@@ -409,9 +430,22 @@ async fn receive_session<S: Sink>(
                     "receiver handled media frame"
                 );
             }
-            if let Some(out) = &mut receipts {
+            if activity.decoded > 0 {
+                first_picture.get_or_insert_with(Instant::now);
+            }
+            if S::SYNCHRONOUS_OUTPUT {
                 let outcome = chain.finish(Some(activity.decoded != 0))?;
-                timeout(CONTROL_TIMEOUT, sequence.write(out, outcome)).await??;
+                if let Some(out) = &mut receipts {
+                    timeout(CONTROL_TIMEOUT, sequence.write(out, outcome)).await??;
+                } else if outcome == Outcome::RequestSync {
+                    // The final update on a stationary desktop may have failed.
+                    // Do not rely on new motion producing a periodic keyframe.
+                    repair_by
+                        .get_or_insert_with(|| tokio::time::Instant::now() + CONTROL_TIMEOUT * 2);
+                    legacy_repair.notify_one();
+                } else {
+                    repair_by = None;
+                }
             }
             metrics.note_activity(activity);
         }
@@ -674,8 +708,16 @@ mod tests {
 
     #[tokio::test]
     async fn sync_request_skips_dependents_and_resumes_over_the_same_pinned_connection() {
-        use display_transport::feedback::Outcome;
-        let (host, receiver) = media_endpoints(true);
+        exercise_repair(true).await;
+    }
+
+    #[tokio::test]
+    async fn legacy_sync_sink_requests_one_repair_without_a_new_source_frame() {
+        exercise_repair(false).await;
+    }
+
+    async fn exercise_repair(receipts: bool) {
+        let (host, receiver) = media_endpoints(receipts);
         let addr = host.local_addr().unwrap();
         let routes = [addr];
         let mode = DisplayMode {
@@ -708,6 +750,13 @@ mod tests {
                 .unwrap();
             let mut media = session.open_video().await.unwrap();
             for (keyframe, content) in [(true, 0), (false, 1), (false, 2), (true, 3)] {
+                if !receipts && content == 1 {
+                    // No new update until the receiver asks for the stationary image.
+                    assert_eq!(
+                        read_control(&mut input).await.unwrap(),
+                        Control::RequestKeyframe {}
+                    );
+                }
                 write_frame(
                     &mut media,
                     &VideoFrame {
@@ -721,15 +770,26 @@ mod tests {
                 .await
                 .unwrap();
             }
-            let mut input = session.accept_video().await.unwrap();
-            let mut seq = Sequence::default();
-            for expected in [
-                Outcome::RequestSync,
-                Outcome::WaitingForSync,
-                Outcome::WaitingForSync,
-                Outcome::Decoded,
-            ] {
-                assert_eq!(seq.read(&mut input).await.unwrap(), expected);
+            if receipts {
+                let mut input = session.accept_video().await.unwrap();
+                let mut seq = Sequence::default();
+                for expected in [
+                    Outcome::RequestSync,
+                    Outcome::WaitingForSync,
+                    Outcome::WaitingForSync,
+                    Outcome::Decoded,
+                ] {
+                    assert_eq!(seq.read(&mut input).await.unwrap(), expected);
+                }
+            } else {
+                while decoded.get() < 2 {
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    timeout(Duration::from_millis(25), read_control(&mut input))
+                        .await
+                        .is_err()
+                );
             }
             write_control(&mut out, &Control::Stopped {}).await.unwrap();
             out.finish().unwrap();
