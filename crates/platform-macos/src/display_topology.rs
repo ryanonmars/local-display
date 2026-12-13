@@ -2,6 +2,7 @@
 
 mod mover;
 mod placement;
+pub(crate) use mover::current_mode;
 pub use mover::run_move_helper;
 pub use placement::{MoveError, generation, move_extension, snapshot};
 pub(crate) use placement::{register_lease, retire_lease};
@@ -80,6 +81,14 @@ fn read_displays(lease: Option<&placement::Lease>) -> Option<Vec<Display>> {
     {
         for (entry, display) in entries.iter().zip(&mut displays) {
             display.lease_id = lease.editable_generation(entry);
+            if display.lease_id.is_some()
+                && display.pixel_width == 0
+                && let Some((width, height, rate)) = current_mode(display.id)
+            {
+                display.pixel_width = width;
+                display.pixel_height = height;
+                display.refresh_millihertz = Some(rate);
+            }
         }
     }
     Some(displays)
