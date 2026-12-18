@@ -5,6 +5,8 @@ mod cursor;
 #[cfg(target_os = "macos")]
 mod host;
 #[cfg(target_os = "macos")]
+mod input;
+#[cfg(target_os = "macos")]
 mod lifecycle_check;
 mod receive;
 #[cfg(target_os = "macos")]
@@ -149,6 +151,7 @@ pub(crate) fn open_paired_host(
     request: Request,
     scale: Option<u32>,
     progress: watch::Sender<HostProgress>,
+    authorization: watch::Receiver<bool>,
 ) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
     if scale.is_some() && (request.kind != SessionKind::Extend || !matches!(scale, Some(1 | 2))) {
         return Err("Only extended displays support a desktop scale of 1× or 2×.".into());
@@ -166,6 +169,11 @@ pub(crate) fn open_paired_host(
     let route = *addresses
         .first()
         .ok_or("This display is no longer available.")?;
+    let input = input::Authorization {
+        label: label.to_owned(),
+        pin: expected,
+        enabled: authorization,
+    };
     let host_lease = crate::app_profile::lock_host()?;
     let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
@@ -183,7 +191,9 @@ pub(crate) fn open_paired_host(
                         && std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR").is_none()
                         && display_platform_macos::stream::measured_extended_encoder(request.mode)
                     {
-                        PairedEndpoint::bind_with_receipts(address, &identity, &trusted, false)?
+                        PairedEndpoint::bind_with_input(address, &identity, &trusted, true,false)?
+                    } else if std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR").is_none() {
+                        PairedEndpoint::bind_with_input(address, &identity, &trusted, false,false)?
                     } else {
                         cursor::endpoint(address, &identity, &trusted)?
                     };
@@ -208,7 +218,7 @@ pub(crate) fn open_paired_host(
                     match reply {
                         OfferReply::Accepted => {
                             progress.send_replace(HostProgress::Starting);
-                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, scale, &progress).await
+                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, scale, &progress,&input).await
                         }
                         OfferReply::Declined => Err("The other computer declined this display request.".into()),
                         OfferReply::Busy => Err("The other computer is busy. Finish its current activity and try again.".into()),
@@ -322,7 +332,15 @@ fn trial_offer(args: &[OsString]) -> SessionResult {
     } else {
         vec![parse_address(route)?]
     };
-    let (mut done, stop) = open_paired_host(label, expected, &routes, request, scale, progress)?;
+    let (mut done, stop) = open_paired_host(
+        label,
+        expected,
+        &routes,
+        request,
+        scale,
+        progress,
+        watch::channel(false).1,
+    )?;
     if let Some(store) = std::env::var_os("LOCAL_DISPLAY_TRIAL_LAYOUT") {
         std::thread::Builder::new()
             .name("placement-trial".into())

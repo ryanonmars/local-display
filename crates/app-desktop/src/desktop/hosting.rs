@@ -1,17 +1,18 @@
 use super::{
-    Palette,
+    PairedDevice, Palette, Pin,
     design::{self, Button},
     permission::{Access, Onboarding, Preferences},
     receiver::PeerSession,
 };
 use display_core::display::{Choice, Receiver};
 use display_platform_macos::{
+    input,
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
     stream::{capture_access_available, request_capture_access},
 };
 use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Render, Window, div, prelude::*};
-use std::net::SocketAddr;
+use std::{collections::BTreeMap, net::SocketAddr};
 use tokio::sync::watch;
 
 pub(super) struct RemoteReceiver {
@@ -37,9 +38,36 @@ impl RemoteReceiver {
     }
 }
 
+// A live switch belongs to one outgoing session only. Publish false before
+// closing so even a worker already reading the watch value sees revocation.
+struct InputGrant {
+    pin: Pin,
+    allowed: watch::Sender<bool>,
+}
+
+impl InputGrant {
+    fn set(&self, pin: Pin, allowed: bool) {
+        if pin == self.pin {
+            self.allowed.send_if_modified(|current| {
+                let changed = *current != allowed;
+                *current = allowed;
+                changed
+            });
+        }
+    }
+}
+
+impl Drop for InputGrant {
+    fn drop(&mut self) {
+        self.allowed.send_replace(false);
+    }
+}
+
 pub(super) struct Hosting {
     onboarding: Onboarding,
     host: Option<watch::Sender<bool>>,
+    input: Option<InputGrant>,
+    pub(super) accessibility: bool,
     receiver: Option<RemoteReceiver>,
     restart: Option<Choice>,
     notice: Option<String>,
@@ -59,6 +87,7 @@ impl Hosting {
         .detach();
         cx.on_app_quit(|view, _| {
             view.restart = None;
+            view.input = None;
             if let Some(host) = &view.host {
                 host.send_replace(true);
             }
@@ -70,6 +99,8 @@ impl Hosting {
         Self {
             onboarding: Onboarding::new(prefs, capture_access_available()),
             host: None,
+            input: None,
+            accessibility: input::available(),
             receiver: None,
             restart: None,
             notice: None,
@@ -103,6 +134,7 @@ impl Hosting {
     }
 
     fn check(&mut self, cx: &mut Context<Self>) {
+        self.accessibility = input::available();
         let before = self.onboarding.prefs;
         let available = capture_access_available();
         self.onboarding.check(available);
@@ -110,6 +142,7 @@ impl Hosting {
             self.persist();
         }
         if !available && let Some(host) = &self.host {
+            self.input = None;
             host.send_replace(true);
             self.notice = Some("Screen Recording was turned off. The session is stopping.".into());
         }
@@ -185,6 +218,11 @@ impl Hosting {
             return;
         }
         let (send, mut progress) = watch::channel(crate::session::HostProgress::Waiting);
+        let (input, authorization) = watch::channel(
+            self.receiver
+                .as_ref()
+                .is_some_and(|peer| display_pairing::remote_input_allowed(&peer.label, peer.pin)),
+        );
         let session = match &self.receiver {
             Some(receiver) => crate::session::open_paired_host(
                 &receiver.label,
@@ -200,6 +238,7 @@ impl Hosting {
                     .workspace
                     .map(|w| w.scale),
                 send,
+                authorization,
             ),
             None => crate::session::open_local_host(
                 cx,
@@ -213,6 +252,10 @@ impl Hosting {
         match session {
             Ok((completion, stop)) => {
                 self.host = Some(stop);
+                self.input = self.receiver.as_ref().map(|peer| InputGrant {
+                    pin: peer.pin,
+                    allowed: input,
+                });
                 self.session = Some(crate::session::HostProgress::Waiting);
                 self.generation = self.generation.wrapping_add(1);
                 let generation = self.generation;
@@ -233,6 +276,13 @@ impl Hosting {
                                     {
                                         peer.remember();
                                     }
+                                    if view
+                                        .input
+                                        .as_ref()
+                                        .is_some_and(|grant| *grant.allowed.borrow())
+                                    {
+                                        view.accessibility = input::available();
+                                    }
                                     view.session = Some(state);
                                     cx.notify();
                                 }
@@ -252,6 +302,7 @@ impl Hosting {
                     let result = completion.await;
                     let _ = view.update(cx, |view, cx| {
                         view.host = None;
+                        view.input = None;
                         view.session = None;
                         let restart = view.restart.take();
                         match result {
@@ -316,6 +367,7 @@ impl Hosting {
     }
 
     pub(super) fn clear_receiver(&mut self, cx: &mut Context<Self>) {
+        self.input = None;
         if let Some(stop) = &self.host {
             stop.send_replace(true);
         }
@@ -331,6 +383,55 @@ impl Hosting {
             .is_some_and(|receiver| receiver.pin == forgotten)
         {
             self.clear_receiver(cx);
+        }
+    }
+
+    pub(super) fn set_remote_input(&self, pin: Pin, allowed: bool) {
+        if let Some(input) = &self.input {
+            input.set(pin, allowed);
+        }
+    }
+
+    pub(super) fn request_input_access(&mut self, cx: &mut Context<Self>) {
+        self.accessibility = input::available() || input::request_access();
+        cx.notify();
+        if !self.accessibility {
+            // The prompt can finish after window activation, including when
+            // System Settings is already open on another display.
+            cx.spawn(async move |view, cx| {
+                for _ in 0..30 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_secs(1))
+                        .await;
+                    let waiting = view.update(cx, |view, cx| {
+                        if view.accessibility {
+                            return false;
+                        }
+                        if input::available() {
+                            view.accessibility = true;
+                            cx.notify();
+                        }
+                        !view.accessibility
+                    });
+                    if !matches!(waiting, Ok(true)) {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn recheck_trust(
+        &mut self,
+        trusted: &BTreeMap<Pin, PairedDevice>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(peer) = &self.receiver else { return };
+        match trusted.get(&peer.pin) {
+            None => self.clear_receiver(cx),
+            Some(device) if !device.remote_input => self.set_remote_input(peer.pin, false),
+            Some(_) => {}
         }
     }
 
@@ -450,6 +551,7 @@ impl Hosting {
 
     fn stop(&mut self, cx: &mut Context<Self>) {
         self.restart = None;
+        self.input = None;
         if let Some(stop) = &self.host {
             stop.send_replace(true);
             self.notice = Some("Disconnecting…".into());
@@ -626,5 +728,31 @@ impl Render for Hosting {
         section.when_some(self.notice.clone(), |section, notice| {
             section.child(design::notification(notice, p.warning, p))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_changes_are_scoped_to_the_selected_session_and_revoke_on_drop() {
+        let (allowed, mut receiver) = watch::channel(false);
+        let grant = InputGrant {
+            pin: [1; 32],
+            allowed,
+        };
+        grant.set([2; 32], true);
+        assert!(!*receiver.borrow_and_update());
+        grant.set([1; 32], true);
+        assert!(*receiver.borrow_and_update());
+        grant.set([2; 32], false);
+        assert!(*receiver.borrow_and_update());
+        grant.set([1; 32], false);
+        assert!(!*receiver.borrow_and_update());
+        grant.set([1; 32], true);
+        drop(grant);
+        assert!(!*receiver.borrow());
+        assert!(receiver.has_changed().is_err());
     }
 }

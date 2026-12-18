@@ -5,8 +5,14 @@ struct FullscreenReceiver: View {
     @State private var controlsVisible = true
     @State private var controlSequence = 0
     @State private var statisticsVisible = false
+    @State private var inputVisible = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.localDisplayPreviewReduceMotion) private var previewReduceMotion
+
+    private var touchBinding: TouchSurface.Binding? {
+        guard !statisticsVisible, !inputVisible, let settings = model.inputSettings else { return nil }
+        return TouchSurface.Binding(settings: settings, send: model.sendInput, controls: toggleControls)
+    }
 
     var body: some View {
         ZStack {
@@ -15,17 +21,17 @@ struct FullscreenReceiver: View {
                 previewContent(mirrored: preview == .mirrored)
                     .ignoresSafeArea()
             } else if model.preview == nil {
-                MobileReceiverView(pipeline: model.video)
+                MobileReceiverView(pipeline: model.video, input: touchBinding)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
             }
             if model.status != .connected {
                 phaseCard
+            } else if model.inputSettings == nil {
+                Color.clear.ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { toggleControls() }
             }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            if model.status == .connected { toggleControls() }
         }
         .overlay(alignment: .top) {
             if controlsVisible || model.status != .connected { controls }
@@ -35,7 +41,7 @@ struct FullscreenReceiver: View {
         .preferredColorScheme(.dark)
         .interactiveDismissDisabled()
         .task(id: controlSequence) {
-            guard controlsVisible, model.status == .connected, !statisticsVisible, model.preview == nil else { return }
+            guard controlsVisible, model.status == .connected, !statisticsVisible, !inputVisible, model.preview == nil else { return }
             do {
                 try await Task.sleep(for: .seconds(4))
                 changeControls(false)
@@ -43,7 +49,12 @@ struct FullscreenReceiver: View {
                 // A fresh tap or leaving the receiver cancels this timer.
             }
         }
+        .onChange(of: model.inputAvailable) { _, _ in
+            changeControls(true)
+            controlSequence += 1
+        }
         .onChange(of: model.status) { _, _ in
+            inputVisible = false
             changeControls(true)
             controlSequence += 1
         }
@@ -94,11 +105,28 @@ struct FullscreenReceiver: View {
             }
             Text(model.session?.host ?? "Local Display").font(.headline).lineLimit(1)
             Text(model.session?.details ?? model.status.title).font(.caption).foregroundStyle(ReceiverPalette.secondary)
+            if model.inputSettings != nil {
+                Text("Hold two fingers still, then lift for controls.")
+                    .font(.caption).foregroundStyle(ReceiverPalette.secondary)
+            }
         }
     }
 
     private var actionButtons: some View {
         HStack(spacing: 6) {
+            Button("Input Mode", systemImage: model.inputAvailable ? model.inputMode.icon : InputMode.disabled.icon) {
+                controlSequence += 1
+                inputVisible = true
+            }
+            .accessibilityValue(model.inputAvailable ? model.inputMode.rawValue : "View only")
+            .labelStyle(.iconOnly)
+            .buttonStyle(.bordered)
+            .disabled(model.status != .connected)
+            .popover(isPresented: $inputVisible) {
+                InputPicker(model: model)
+                    .presentationCompactAdaptation(.popover)
+                    .onDisappear { controlSequence += 1 }
+            }
             Button("Statistics", systemImage: "waveform.path.ecg") {
                 controlSequence += 1
                 statisticsVisible = true
@@ -150,6 +178,61 @@ struct FullscreenReceiver: View {
     private func changeControls(_ visible: Bool) {
         withAnimation(reduceMotion || previewReduceMotion ? nil : .easeInOut(duration: 0.16)) {
             controlsVisible = visible
+        }
+    }
+}
+
+private struct InputPicker: View {
+    @Bindable var model: ReceiverModel
+
+    var body: some View {
+        ViewThatFits(in: .vertical) {
+            options
+            ScrollView { options }
+        }
+        .frame(width: 280)
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Input Mode").font(.headline)
+            ForEach(InputMode.allCases, id: \.self) { mode in
+                Button {
+                    model.inputMode = mode
+                } label: {
+                    HStack {
+                        Label(mode.rawValue, systemImage: mode.icon)
+                        Spacer()
+                        if model.inputMode == mode { Image(systemName: "checkmark") }
+                    }
+                    .frame(minHeight: 36)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(model.inputMode == mode ? .isSelected : [])
+            }
+            Divider()
+            Text(hint)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            if model.inputMode == .trackpad {
+                Text("Pointer sensitivity").font(.subheadline)
+                Slider(value: $model.sensitivity, in: 0.5...4, step: 0.25)
+                    .accessibilityLabel("Pointer sensitivity")
+            }
+        }
+        .padding()
+    }
+
+    private var hint: String {
+        if !model.inputAvailable {
+            return "View only. To use touch, enable remote input for this device on a compatible Mac."
+        }
+        switch model.inputMode {
+        case .direct: return "Tap to click under your finger. Drag to select. Slide two fingers to scroll or tap with two to right-click."
+        case .trackpad: return "Slide one finger to move the pointer. Tap anywhere on the desktop to click where the pointer is. Hold, then slide to drag. Slide two fingers to scroll or tap with two to right-click."
+        case .disabled: return "Tap anywhere to show or hide controls."
         }
     }
 }

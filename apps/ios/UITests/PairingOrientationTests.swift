@@ -52,6 +52,20 @@ final class ReceiverLayoutTests: XCTestCase {
         #endif
     }
 
+    func testFullscreenInputPickerInViewOnlyPreview() {
+        let app = launch("Extended desktop")
+        let picker = app.buttons["Input Mode"].firstMatch
+        XCTAssertTrue(picker.waitForExistence(timeout: 8))
+        picker.tap()
+        let trackpad = app.buttons["Trackpad"].firstMatch
+        XCTAssertTrue(trackpad.waitForExistence(timeout: 4))
+        trackpad.tap()
+        XCTAssertTrue(app.sliders["Pointer sensitivity"].firstMatch.waitForExistence(timeout: 4))
+        app.buttons["Disabled"].firstMatch.tap()
+        XCTAssertFalse(app.sliders["Pointer sensitivity"].firstMatch.exists)
+        XCTAssertTrue(app.buttons["Direct Touch"].firstMatch.exists)
+    }
+
     func testReadinessFitsUsableViewport() {
         let device = XCUIDevice.shared
         defer { device.orientation = .portrait }

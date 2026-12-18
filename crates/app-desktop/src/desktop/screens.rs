@@ -1,4 +1,6 @@
 mod display_settings;
+#[cfg(target_os = "macos")]
+mod input;
 mod pair_view;
 mod preview;
 mod session_rows;
@@ -898,6 +900,10 @@ impl Desktop {
         }
         let name = device.name.clone();
         let online = self.available.contains_key(&pin);
+        #[cfg(target_os = "macos")]
+        let input = self.remote_input_row(pin, p, cx);
+        #[cfg(not(target_os = "macos"))]
+        let input: Option<Div> = None;
         panel(p)
             .child(
                 self.device_row(&device.name, known_platform(device), "Trusted device", p)
@@ -911,6 +917,7 @@ impl Desktop {
                 "Local Display verifies this device’s saved identity before connecting.",
                 p,
             ))
+            .children(input)
             .child(
                 div()
                     .flex()

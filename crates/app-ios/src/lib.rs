@@ -56,6 +56,7 @@ pub struct LDReceiver {
     commands: mpsc::Sender<mobile::Command>,
     shutdown: watch::Sender<bool>,
     worker: thread::JoinHandle<()>,
+    pointer: display_transport::input::Source,
 }
 
 /// # Safety
@@ -96,9 +97,11 @@ pub unsafe extern "C" fn ld_receiver_create(
     };
     let (commands, input) = mpsc::channel(12);
     let (shutdown, close) = watch::channel(false);
+    let pointer = display_transport::input::Source::default();
+    let source = pointer.clone();
     let Ok(worker) = thread::Builder::new()
         .name("local-display-receiver".into())
-        .spawn(move || run_worker(config, callbacks, input, close))
+        .spawn(move || run_worker(config, callbacks, input, close, source))
     else {
         return std::ptr::null_mut();
     };
@@ -106,6 +109,7 @@ pub unsafe extern "C" fn ld_receiver_create(
         commands,
         shutdown,
         worker,
+        pointer,
     }))
 }
 
@@ -114,6 +118,7 @@ fn run_worker(
     callbacks: Callbacks,
     input: mpsc::Receiver<mobile::Command>,
     close: watch::Receiver<bool>,
+    pointer: display_transport::input::Source,
 ) {
     struct OwnedCallbacks(Callbacks);
 
@@ -126,8 +131,10 @@ fn run_worker(
     let callbacks = OwnedCallbacks(callbacks);
     let run = || -> SessionResult {
         let runtime = Builder::new_current_thread().enable_all().build()?;
-        tokio::task::LocalSet::new()
-            .block_on(&runtime, mobile::run(config, callbacks.0, input, close))
+        tokio::task::LocalSet::new().block_on(
+            &runtime,
+            mobile::run(config, callbacks.0, input, close, pointer),
+        )
     };
     if let Err(error) = run() {
         callbacks.0.emit(serde_json::json!({
@@ -168,4 +175,24 @@ pub unsafe extern "C" fn ld_receiver_destroy(receiver: *mut LDReceiver) {
     let receiver = unsafe { Box::from_raw(receiver) };
     receiver.shutdown.send_replace(true);
     let _ = receiver.worker.join();
+}
+
+/// # Safety
+/// The receiver handle must remain alive for the duration of this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ld_mobile_input(
+    receiver: *mut LDReceiver,
+    id: u64,
+    kind: u8,
+    position: u8,
+    x: f32,
+    y: f32,
+    clicks: u8,
+) {
+    // SAFETY: the UI serializes handle use with teardown.
+    if let Some(receiver) = unsafe { receiver.as_ref() } {
+        let event = display_protocol::input::Event::parse(kind, position, x, y, clicks)
+            .unwrap_or(display_protocol::input::Event::Reset);
+        receiver.pointer.submit(id, event);
+    }
 }

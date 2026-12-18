@@ -74,6 +74,11 @@ impl Desktop {
             }
             None => "These settings are remembered for this display.",
         };
+        let controls = self.display_controls(false, p, cx);
+        #[cfg(target_os = "macos")]
+        let controls = controls
+            .into_iter()
+            .chain(self.remote_input_row(pin, p, cx));
         panel(p)
             .gap_2()
             .child(title(if current.is_some() {
@@ -100,10 +105,7 @@ impl Desktop {
                 };
                 form.child(detail(label, p))
             })
-            .child(design::grouped_surface(
-                self.display_controls(false, p, cx),
-                p,
-            ))
+            .child(design::grouped_surface(controls, p))
             .child(
                 div()
                     .text_size(px(13.))

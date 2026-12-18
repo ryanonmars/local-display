@@ -150,6 +150,66 @@ fn nickname_and_platform_persist_without_changing_the_legacy_pin() {
 }
 
 #[test]
+fn input_grants_require_an_explicit_choice_for_the_exact_trusted_identity() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    let first = Identity::generate().unwrap();
+    let pin = fingerprint(first.certificate_der());
+    let second = Identity::generate().unwrap();
+    let other = fingerprint(second.certificate_der());
+    assert!(matches!(
+        trust.set_remote_input(pin, true),
+        Err(PairingError::UnknownPeer)
+    ));
+    trust.add("a", first.certificate_der(), pin).unwrap();
+    trust.add("b", second.certificate_der(), other).unwrap();
+    let original = trust.read("a").unwrap();
+    fs::write(
+        trust.metadata_path(pin),
+        br#"{"name":"Tablet","platform":"ipad_os"}"#,
+    )
+    .unwrap();
+    assert!(!trust.remote_input_allowed("a", pin));
+    assert_eq!(trust.fingerprints().unwrap()[&pin].name, "Tablet");
+    trust.set_remote_input(pin, true).unwrap();
+    trust.rename_fingerprint(pin, "Office").unwrap();
+    trust.record_platform(pin, DevicePlatform::Ios).unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    assert!(trust.fingerprints().unwrap()[&pin].remote_input);
+    assert!(trust.remote_input_allowed("a", pin));
+    assert!(!trust.remote_input_allowed("b", pin));
+    assert!(!trust.remote_input_allowed("b", other));
+    assert_eq!(trust.read("a").unwrap(), original);
+    trust.set_remote_input(pin, false).unwrap();
+    assert!(!trust.remote_input_allowed("a", pin));
+    assert_eq!(trust.fingerprints().unwrap()[&pin].name, "Office");
+}
+
+#[test]
+fn invalid_metadata_and_repairing_never_restore_an_input_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let trust = TrustStore::new(directory.path().to_owned());
+    let identity = Identity::generate().unwrap();
+    let cert = identity.certificate_der();
+    let pin = fingerprint(cert);
+    trust.add("phone", cert, pin).unwrap();
+    trust.set_remote_input(pin, true).unwrap();
+    let saved = fs::read(trust.metadata_path(pin)).unwrap();
+    fs::write(trust.metadata_path(pin), br#"{"remote_input":1}"#).unwrap();
+    assert!(!trust.remote_input_allowed("phone", pin));
+    trust.set_remote_input(pin, true).unwrap();
+    trust.forget_fingerprint(pin).unwrap();
+    assert!(!trust.metadata_path(pin).exists());
+    fs::write(trust.metadata_path(pin), saved).unwrap();
+    assert!(!trust.remote_input_allowed("phone", pin));
+    trust.add("phone", cert, pin).unwrap();
+    assert!(!trust.remote_input_allowed("phone", pin));
+    trust.set_remote_input(pin, true).unwrap();
+    trust.forget("phone").unwrap();
+    assert!(!trust.remote_input_allowed("phone", pin));
+}
+
+#[test]
 fn retired_receiver_is_hidden_without_touching_other_pins() {
     let directory = tempfile::tempdir().unwrap();
     let trust = TrustStore::new(directory.path().to_owned());

@@ -6,6 +6,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub mod h264;
+pub mod input;
 mod statistics;
 pub use statistics::{
     HostStatistics, PathStatistics, Presentation, ReceiverStatistics, SessionStatistics,

@@ -351,6 +351,15 @@ impl Desktop {
                 move |view, _, cx| view.stop_peer(pin, cx),
             )),
         };
+        #[cfg(target_os = "macos")]
+        let input = if !self.receive_session && matches!(session, Connected { .. } | Interrupted) {
+            self.remote_input_row(pin, p, cx)
+                .map(|row| row.mx_3().py_2().border_t_1().border_color(p.border))
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let input: Option<Div> = None;
         display_card(p)
             .child(self.display_card_art(
                 pin,
@@ -419,6 +428,7 @@ impl Desktop {
                     })
                     .child(actions),
             )
+            .children(input)
             .when_some(
                 match session {
                     Connected { statistics, .. } if self.show_statistics => Some(statistics),

@@ -5,15 +5,19 @@ import SwiftUI
 
 struct MobileReceiverView: UIViewRepresentable {
     let pipeline: MobileVideoPipeline
+    var input: TouchSurface.Binding? = nil
 
     func makeUIView(context: Context) -> MTKView {
         let view = PlaybackSurface(frame: .zero, device: pipeline.device)
         view.bind(pipeline)
+        view.touchSurface.configure(input)
         return view
     }
 
     func updateUIView(_ view: MTKView, context: Context) {
-        (view as? PlaybackSurface)?.bind(pipeline)
+        guard let view = view as? PlaybackSurface else { return }
+        view.bind(pipeline)
+        view.touchSurface.configure(input)
     }
 
     static func dismantleUIView(_ view: MTKView, coordinator: ()) {
@@ -89,6 +93,21 @@ struct LinkSample {
 
 @MainActor
 private final class PlaybackSurface: MTKView {
+    let touchSurface = TouchSurface()
+
+    private lazy var pencilHover: UIHoverGestureRecognizer = {
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(hovered(_:)))
+        hover.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.pencil.rawValue)]
+        hover.cancelsTouchesInView = false
+        return hover
+    }()
+
+    @objc private func hovered(_ hover: UIHoverGestureRecognizer) {
+        guard hover.state == .began || hover.state == .changed, hover.zOffset > 0,
+              window?.windowScene?.activationState == .foregroundActive else { return }
+        touchSurface.hover(hover.location(in: self))
+    }
+
     var pipeline: MobileVideoPipeline?
     private var renderer: MobileMetalRenderer?
     private let surface = UUID()
@@ -153,6 +172,8 @@ private final class PlaybackSurface: MTKView {
         guard self.pipeline !== pipeline else { return }
         unbind()
         self.pipeline = pipeline
+        isMultipleTouchEnabled = true
+        if pencilHover.view == nil { addGestureRecognizer(pencilHover) }
         isPaused = true
         enableSetNeedsDisplay = true
         autoResizeDrawable = true
@@ -195,7 +216,25 @@ private final class PlaybackSurface: MTKView {
     static let immediateDraw = CommandLine.arguments.contains("--immediate-draw")
     #endif
 
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchSurface.handle(touches, phase: .began, view: self)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchSurface.handle(touches, phase: .moved, view: self)
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchSurface.handle(touches, phase: .ended, view: self)
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        touchSurface.handle(touches, phase: nil, view: self)
+    }
+
     func unbind() {
+        touchSurface.update(nil)
+        touchSurface.configure(nil)
         endRefresh()
         pipeline?.display.detach(surface)
         pipeline?.cursor.detach(surface)
@@ -223,11 +262,13 @@ private final class PlaybackSurface: MTKView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        if let viewport = touchSurface.viewport, viewport.bounds != bounds { touchSurface.update(nil) }
         cursorOverlay?.update(window == nil ? nil : cursorState, in: bounds)
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
+        if window == nil { touchSurface.update(nil) }
         cursorOverlay?.update(window == nil ? nil : cursorState, in: bounds)
         if window != nil { setNeedsDisplay() } else { endRefresh() }
     }
@@ -296,6 +337,7 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
     }
 
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
+        (view as? PlaybackSurface)?.touchSurface.update(nil)
         repaint = true
         view.setNeedsDisplay()
     }
@@ -335,10 +377,8 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         }
 
         repaint = false
-        var scale = MobileReceiverView.aspectScale(
-            video: CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)),
-            drawable: view.drawableSize
-        )
+        let size = CGSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
+        var scale = MobileReceiverView.aspectScale(video: size, drawable: view.drawableSize)
         var conversion = ColorConversion(buffer: buffer)
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&scale, length: MemoryLayout.size(ofValue: scale), index: 0)
@@ -383,6 +423,9 @@ private final class MobileMetalRenderer: NSObject, MTKViewDelegate {
         trace?.submitting(id, at: CACurrentMediaTime(), captureState: view.traitCollection.sceneCaptureState.rawValue,
                           drawStart: drawStart, acquireStart: acquireStart, acquired: acquired)
         command.commit()
+        (view as? PlaybackSurface)?.touchSurface.update(
+            TouchViewport(bounds: view.bounds, video: size, drawable: view.drawableSize, generation: drawing.generation)
+        )
     }
 
     private func plane(_ format: MTLPixelFormat, in buffer: CVPixelBuffer, plane index: Int) -> CVMetalTexture? {

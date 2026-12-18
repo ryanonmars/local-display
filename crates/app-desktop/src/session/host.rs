@@ -62,7 +62,8 @@ pub async fn serve_with_progress(
 // Only encoded pixels and frame rate are negotiated on the wire. Desktop
 // points are a property of the host workspace, not a receiver video mode.
 #[derive(Clone, Copy)]
-struct OfferedMode {
+struct OfferedMode<'a> {
+    input: &'a super::input::Authorization,
     video: DisplayMode,
     scale: Option<u32>,
 }
@@ -74,6 +75,7 @@ pub async fn serve_with_mode(
     mode: DisplayMode,
     scale: Option<u32>,
     progress: &watch::Sender<HostProgress>,
+    input: &super::input::Authorization,
 ) -> SessionResult {
     serve_allowed(
         endpoint,
@@ -81,7 +83,11 @@ pub async fn serve_with_mode(
         allowed,
         false,
         Some(progress),
-        Some(OfferedMode { video: mode, scale }),
+        Some(OfferedMode {
+            video: mode,
+            scale,
+            input,
+        }),
     )
     .await
 }
@@ -92,7 +98,7 @@ async fn serve_allowed(
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
-    expected_mode: Option<OfferedMode>,
+    expected_mode: Option<OfferedMode<'_>>,
 ) -> SessionResult {
     tracing::info!(address = %endpoint.local_addr()?, "host is ready for its paired receiver");
     let mut deadline = tokio::time::Instant::now() + INVITATION_TIMEOUT;
@@ -166,7 +172,7 @@ async fn serve_session(
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
-    expected_mode: Option<OfferedMode>,
+    expected_mode: Option<OfferedMode<'_>>,
 ) -> SessionResult<bool> {
     let (mut control_out, mut control_in) = tokio::select! {
         _ = wait_for_stop(stop) => return Ok(false),
@@ -202,9 +208,13 @@ async fn serve_session(
     // A cursor-only peer may have matched a lower ALPN on an automatic
     // offer. Preserve its embedded cursor unless explicitly testing it.
     let cursor_override = std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR");
-    let separate_cursor = kind == SessionKind::Extend
-        && connection.supports_cursor()
-        && (feedback || cursor_override.as_deref() == Some("1".as_ref()))
+    // Mirror feedback must survive a stalled video frame. Only the new
+    // input-capable Mirror protocol has agreed to the independent cursor.
+    let separate_cursor = connection.supports_cursor()
+        && match kind {
+            SessionKind::Extend => feedback || cursor_override.as_deref() == Some("1".as_ref()),
+            SessionKind::Mirror => connection.supports_input(),
+        }
         && super::cursor::available().await;
     // Diagnostic overrides can hold feedback constant in regular-GOP trials.
     // The native backend independently falls back if readback fails.
@@ -265,6 +275,9 @@ async fn serve_session(
                 statistics: Arc::new(SessionStatistics::default()),
             });
         }
+        // The input guard lives strictly inside this accepted display lease.
+        // Joining it precedes capture and virtual display teardown.
+        let _input=expected_mode.and_then(|offer|offer.input.start(connection,display_id,mode));
         let negotiated = connection.supports_session_statistics();
         let keyframe = capture.keyframe.clone();
         let latest_receiver = Cell::new(None::<ReceiverStatistics>);
@@ -511,7 +524,7 @@ async fn serve_session(
             result = acknowledgements, if feedback => { result?; false },
             result = transmission => { result?; false },
             result = statistics => { result?; false },
-            result = super::cursor::send(connection, display_id, cursor_stream.as_mut()) => { result?; false },
+            result = super::cursor::send(connection, display_id, cursor_stream.as_mut(), (kind == SessionKind::Mirror).then_some(mode)) => { result?; false },
         };
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(graceful)
     }

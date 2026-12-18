@@ -393,6 +393,10 @@ final class MobileVideoDisplay: @unchecked Sendable {
     private var surface: UUID?
     private var wake: (@Sendable () -> Void)?
 
+    var activeGeneration: UInt64? {
+        lock.withLock { active ? generation : nil }
+    }
+
     func start() {
         lock.withLock {
             generation &+= 1

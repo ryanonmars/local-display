@@ -121,6 +121,11 @@ pub trait Sink: Sized {
     /// Asynchronous decoders must not infer loss from delayed output.
     const SYNCHRONOUS_OUTPUT: bool = false;
 
+    fn input_source(&self) -> Option<display_transport::input::Source> {
+        None
+    }
+    fn input_changed(&mut self, _grant: display_protocol::input::Grant) {}
+
     fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
         None
     }
@@ -297,6 +302,9 @@ async fn receive_session<S: Sink>(
         }
     };
     status(ReceiverProgress::Connected(mode));
+    let mut pointer = sink
+        .input_source()
+        .and_then(|source| display_transport::input::Worker::receiver(connection, source));
     let listener = sink.cursor_listener();
     if separate_cursor && listener.is_none() {
         return Err("cursor sink unavailable".into());
@@ -363,6 +371,14 @@ async fn receive_session<S: Sink>(
                             );
                         })?;
                         break 'media true;
+                    }
+                    grant = async {
+                        let (_,changes)=pointer.as_mut()?;
+                        changes.changed().await.ok()?;
+                        Some(*changes.borrow_and_update())
+                    }, if pointer.is_some() => {
+                        if grant.is_none(){ pointer.take(); }
+                        sink.input_changed(grant.unwrap_or(display_protocol::input::Grant::OFF));
                     }
                     result = &mut cursor => { result?; break 'media false; }
                     result = &mut reports, if negotiated || S::SYNCHRONOUS_OUTPUT => { result?; break 'media false; }
@@ -462,6 +478,7 @@ async fn receive_session<S: Sink>(
             metrics.note_activity(activity);
         }
     };
+    drop(pointer);
     drop(sink);
     if stopped_by_peer {
         Ok(End::Stopped)

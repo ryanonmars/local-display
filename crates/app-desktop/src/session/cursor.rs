@@ -80,14 +80,38 @@ impl HideRetries {
     }
 }
 
+// Cursor v1 uses fractions of the whole image. Mirror may have padding
+// inside that image, in addition to the receiver's outer letterboxing.
+#[derive(Clone, Copy)]
+struct CursorRect([f32; 4]);
+
+impl CursorRect {
+    const FULL: Self = Self([0., 0., 1., 1.]);
+
+    fn position(self, (x, y): (u16, u16)) -> (u16, u16) {
+        let [left, top, w, h] = self.0;
+        let axis = |start: f32, span: f32, value: u16| {
+            (start * f32::from(u16::MAX) + span * f32::from(value)).round() as u16
+        };
+        (axis(left, w, x), axis(top, h, y))
+    }
+
+    fn geometry(self, [width, height, x, y]: [f32; 4]) -> [f32; 4] {
+        let [_, _, w, h] = self.0;
+        [width * w, height * h, x * w, y * h]
+    }
+}
+
 pub(super) async fn send(
     peer: &PeerConnection,
     display: u32,
     stream: Option<&mut SendStream>,
+    mirror: Option<display_protocol::DisplayMode>,
 ) -> SessionResult {
     let Some(stream) = stream else {
         return std::future::pending().await;
     };
+    let rect = Cell::new(CursorRect::FULL);
     let revision = Cell::new(0_u32);
     let entry = Cell::new(0_u64);
     let shape_entry = Cell::new(None);
@@ -126,7 +150,7 @@ pub(super) async fn send(
             }
             inside.set(location.is_some());
             let visible = location.is_some() && shape_entry.get() == Some(entry.get());
-            let (x, y) = location.unwrap_or_default();
+            let (x, y) = rect.get().position(location.unwrap_or_default());
             let state = (revision.get(), visible, x, y);
             if hide_retries.sample(visible)
                 || last != Some(state)
@@ -176,12 +200,24 @@ pub(super) async fn send(
                 continue;
             }
             let generation = entry.get();
-            let Some(image) = sample_shape(display, true).await else {
+            let Some(mut image) = sample_shape(display, true).await else {
                 shape_entry.set(None);
                 continue;
             };
             if !inside.get() || entry.get() != generation {
                 continue;
+            }
+            if let Some(mode) = mirror {
+                let Some(content) = display_platform_macos::input::content_rect(
+                    display,
+                    mode.width.into(),
+                    mode.height.into(),
+                ) else {
+                    shape_entry.set(None);
+                    continue;
+                };
+                rect.set(CursorRect(content));
+                image.geometry = rect.get().geometry(image.geometry);
             }
             if previous.as_ref() != Some(&image) {
                 let next = revision
@@ -218,7 +254,19 @@ pub(super) async fn send(
 
 #[cfg(test)]
 mod tests {
-    use super::HideRetries;
+    use super::{CursorRect, HideRetries};
+
+    #[test]
+    fn mirror_padding_aligns_position_shape_and_hotspot() {
+        let rect = CursorRect([0.125, 0., 0.75, 1.]);
+        assert_eq!(rect.position((0, 0)), (8192, 0));
+        assert_eq!(rect.position((65535, 65535)), (57343, 65535));
+        assert_eq!(
+            rect.geometry([0.25, 0.25, 0.125, 0.125]),
+            [0.1875, 0.25, 0.09375, 0.125]
+        );
+        assert_eq!(CursorRect::FULL.position((33, 65000)), (33, 65000));
+    }
 
     #[test]
     fn exit_retries_are_bounded_and_cancelled_by_reentry() {

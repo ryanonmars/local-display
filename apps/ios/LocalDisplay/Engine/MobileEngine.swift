@@ -28,6 +28,20 @@ struct EngineEvent: Decodable, Sendable {
     var session_kind: String?
     var trusted: [Device]?
     var id: UInt64?
+    var x: Double?
+    var y: Double?
+    var width: Double?
+    var height: Double?
+
+    var inputContent: CGRect? {
+        if x == nil, y == nil, width == nil, height == nil {
+            return CGRect(x: 0, y: 0, width: 1, height: 1)
+        }
+        guard let x, let y, let width, let height,
+              x >= 0, y >= 0, width > 0, height > 0, x + width <= 1.000001, y + height <= 1.000001
+        else { return nil }
+        return CGRect(x: x, y: y, width: width, height: height)
+    }
     var port: UInt16?
     var receiving_available: Bool?
     var statistics: JSONValue?
@@ -220,6 +234,10 @@ final class MobileEngine {
         send(["command": "forget", "pin": pin])
     }
 
+    func sendInput(_ id: UInt64, _ event: PointerEvent) {
+        bridge?.sendInput(id, event)
+    }
+
     func disconnect() {
         send(["command": "disconnect"])
     }
@@ -372,6 +390,14 @@ private final class NativeHandle: @unchecked Sendable {
         }
         self.context = context
         self.handle = handle
+    }
+
+    func sendInput(_ id: UInt64, _ event: PointerEvent) {
+        lock.withLock {
+            guard !closed else { return }
+            ld_mobile_input(handle, id, event.kind.rawValue, event.position.rawValue,
+                            Float(event.point.x), Float(event.point.y), event.clicks)
+        }
     }
 
     func send(_ bytes: Data) -> Bool {

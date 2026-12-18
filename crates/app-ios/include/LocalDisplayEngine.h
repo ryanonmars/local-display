@@ -40,6 +40,10 @@ LDReceiver *ld_receiver_create(const char *path, const char *name, bool ipad,
                                LDCallbacks callbacks);
 // A bounded command queue. Returns false on malformed input or a closed/busy worker.
 bool ld_receiver_command(LDReceiver *receiver, const uint8_t *json, size_t count);
+// id is the current nonzero input grant. Kinds: cancel, move, left down/up,
+// right down/up, scroll. Position: current, absolute fraction, relative delta.
+void ld_mobile_input(LDReceiver *receiver, uint64_t id, uint8_t kind, uint8_t position,
+                     float x, float y, uint8_t clicks);
 // Stops work and waits for the worker and all callbacks. Call off the UI thread.
 void ld_receiver_destroy(LDReceiver *receiver);
 

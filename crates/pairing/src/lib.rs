@@ -111,10 +111,22 @@ pub struct PairedDevice {
     pub label: String,
     pub name: String,
     pub platform: Option<DevicePlatform>,
+    pub remote_input: bool,
 }
 
 pub fn trusted_fingerprints() -> Result<BTreeMap<[u8; 32], PairedDevice>, PairingError> {
     TrustStore::user()?.fingerprints()
+}
+
+/// Local host opt-in, separate from accepting a display invitation.
+pub fn set_remote_input(pin: [u8; 32], allowed: bool) -> Result<(), PairingError> {
+    TrustStore::user()?.set_remote_input(pin, allowed)
+}
+
+/// Recheck both the session's exact pin and its grant. A label can be reused
+/// after revocation. Missing, malformed or unreadable records never grant input.
+pub fn remote_input_allowed(label: &str, pin: [u8; 32]) -> bool {
+    TrustStore::user().is_ok_and(|store| store.remote_input_allowed(label, pin))
 }
 
 /// Give a trusted identity a local nickname without changing its certificate or CLI label.
@@ -190,6 +202,8 @@ pub struct TrustStore {
 struct DeviceMetadata {
     name: Option<String>,
     platform: Option<DevicePlatform>,
+    #[serde(default)]
+    remote_input: bool,
 }
 
 impl TrustStore {
@@ -268,6 +282,11 @@ impl TrustStore {
         }
         record.extend_from_slice(cert);
         let _lock = self.lock_for_write()?;
+        // A crash between removing the last pin and deleting its metadata
+        // must not let a future pairing inherit a previous input grant.
+        if self.labels_for_pin(expected)?.is_empty() {
+            self.remove_metadata(expected)?;
+        }
         write_new(&path, &record)
     }
 
@@ -386,6 +405,17 @@ impl TrustStore {
         self.update_metadata(pin, |metadata| metadata.platform = Some(platform))
     }
 
+    fn set_remote_input(&self, pin: [u8; 32], allowed: bool) -> Result<(), PairingError> {
+        self.update_metadata(pin, |metadata| metadata.remote_input = allowed)
+    }
+
+    fn remote_input_allowed(&self, label: &str, pin: [u8; 32]) -> bool {
+        self.get(label).is_ok_and(|peer| peer.fingerprint() == pin)
+            && self.metadata(pin).is_ok_and(|metadata| {
+                metadata.remote_input && metadata.platform != Some(DevicePlatform::Retired)
+            })
+    }
+
     fn update_metadata(
         &self,
         pin: [u8; 32],
@@ -395,10 +425,16 @@ impl TrustStore {
         if self.labels_for_pin(pin)?.is_empty() {
             return Err(PairingError::UnknownPeer);
         }
-        let previous = self.metadata(pin).unwrap_or_default();
-        let mut metadata = previous.clone();
+        // An unreadable file may still contain valid preferences. Repair
+        // malformed records on explicit edits, but propagate storage errors.
+        let previous = match self.metadata(pin) {
+            Ok(metadata) => Some(metadata),
+            Err(error @ PairingError::Io(_)) => return Err(error),
+            Err(_) => None,
+        };
+        let mut metadata = previous.clone().unwrap_or_default();
         edit(&mut metadata);
-        if metadata != previous {
+        if Some(&metadata) != previous.as_ref() {
             let mut staged = tempfile::NamedTempFile::new_in(&self.directory)?;
             serde_json::to_writer(staged.as_file_mut(), &metadata)?;
             staged.as_file().sync_all()?;
@@ -451,6 +487,7 @@ impl TrustStore {
                         label,
                         name: metadata.name.unwrap_or(name),
                         platform: metadata.platform,
+                        remote_input: metadata.remote_input,
                     },
                 ))
             })

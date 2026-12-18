@@ -508,6 +508,10 @@ impl Desktop {
                 tracing::warn!(%error, "could not read trusted devices");
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(host) = self.hosting() {
+            host.update(cx, |host, cx| host.recheck_trust(&self.trusted, cx));
+        }
         if self
             .incoming
             .as_ref()

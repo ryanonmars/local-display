@@ -6,7 +6,9 @@ use display_receiver::{
     supports_standard_mobile_mode,
 };
 use display_transport::{
-    Identity, PairedEndpoint, TrustedPeer, fingerprint, is_local_route,
+    Identity, PairedEndpoint, TrustedPeer, fingerprint,
+    input::Source,
+    is_local_route,
     pairing::{self, APPROVAL_TIME, IncomingPairing},
     presence::{
         Availability, DisplayOffer, MachinePlatform, OfferReply, PresenceEndpoint, ReceiverScreen,
@@ -159,6 +161,7 @@ pub(crate) async fn run(
     callbacks: Callbacks,
     commands: mpsc::Receiver<Command>,
     close: watch::Receiver<bool>,
+    pointer: Source,
 ) -> SessionResult {
     run_with_identity(
         config,
@@ -166,6 +169,7 @@ pub(crate) async fn run(
         commands,
         close,
         Rc::new(load_identity()?),
+        pointer,
     )
     .await
 }
@@ -176,6 +180,7 @@ async fn run_with_identity(
     mut commands: mpsc::Receiver<Command>,
     mut close: watch::Receiver<bool>,
     identity: Rc<Identity>,
+    pointer: Source,
 ) -> SessionResult {
     let ours = fingerprint(identity.certificate_der());
     let mut auto = config.auto_accept;
@@ -262,7 +267,7 @@ async fn run_with_identity(
                     if pending.as_ref().is_some_and(|(current, _)| *current == id) {
                         let (_, incoming) = pending.take().expect("confirmed pending");
                         if approve {
-                            session = accept(incoming, &identity, &trust, callbacks);
+                            session = accept(incoming, &identity, &trust, callbacks,pointer.clone());
                         } else {
                             let _ = incoming.decision.send(OfferReply::Declined);
                             callbacks.emit(json!({"kind": "offer_ended", "id": id}));
@@ -315,7 +320,7 @@ async fn run_with_identity(
                     let _ = incoming.decision.send(OfferReply::Unsupported);
                 } else if let Some((device, _)) = trust.get(&incoming.offer.pin) {
                     if auto {
-                        session = accept(incoming, &identity, &trust, callbacks);
+                        session = accept(incoming, &identity, &trust, callbacks,pointer.clone());
                     } else {
                         let id = next_id(&ids);
                         callbacks.emit(json!({"kind": "offer", "id": id, "name": device.name,
@@ -355,6 +360,7 @@ fn accept(
     identity: &Identity,
     trust: &Trust,
     callbacks: Callbacks,
+    pointer: Source,
 ) -> Option<Session> {
     let offer = incoming.offer;
     let Some((device, peer)) = trust.get(&offer.pin) else {
@@ -363,7 +369,7 @@ fn accept(
     };
     let endpoint = if callbacks.cursor_shape.is_some() && callbacks.cursor_position.is_some() {
         let full_credit = std::env::var("LOCAL_DISPLAY_TRIAL_FULL_CREDIT").as_deref() == Ok("1");
-        PairedEndpoint::bind_with_receipts(LOCAL.into(), identity, peer, full_credit)
+        PairedEndpoint::bind_with_input(LOCAL.into(), identity, peer, true, full_credit)
     } else {
         PairedEndpoint::bind(LOCAL.into(), identity, peer)
     };
@@ -397,6 +403,14 @@ fn accept(
                 } = state
                 {
                     let mut details = json!(statistics.as_ref());
+                    let timing = pointer.take_timing();
+                    if timing.samples != 0 {
+                        details["input_enqueue_to_quic_write"] = json!({
+                            "count":timing.samples,
+                            "mean_us":timing.total.as_micros() as u64/timing.samples,
+                            "max_us":timing.maximum.as_micros() as u64,
+                        });
+                    }
                     if let Some(sample) = arrival {
                         details["frame_read_intervals"] = json!({
                             "count": sample.count, "omitted": sample.omitted,
@@ -422,7 +436,7 @@ fn accept(
                 callbacks.emit(json!({"kind": kind, "name": name, "mode": offer.mode,
                     "session_kind": offer.kind}));
             },
-            |mode| NativeSink::start(callbacks, mode),
+            |mode| NativeSink::start(callbacks, mode, pointer.clone()),
         )
         .await;
         if let Err(error) = outcome {
@@ -698,6 +712,7 @@ mod integration {
                             commands,
                             close,
                             local,
+                            Source::default(),
                         )
                         .await
                     }

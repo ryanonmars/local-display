@@ -2,6 +2,7 @@
 
 pub mod cursor;
 pub mod display_topology;
+pub mod input;
 pub mod permissions;
 pub mod receiver_view;
 pub mod stream;

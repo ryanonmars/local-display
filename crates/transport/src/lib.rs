@@ -5,6 +5,7 @@
 
 pub mod cursor;
 pub mod feedback;
+pub mod input;
 #[cfg(feature = "media-probe")]
 pub mod media_probe;
 pub mod pairing;
@@ -34,6 +35,8 @@ const ALPN: &[u8] = b"local-display/1";
 const STATISTICS_ALPN: &[u8] = b"local-display/1+stats";
 const CURSOR_ALPN: &[u8] = b"local-display/1+stats+cursor1";
 const RECEIPT_ALPN: &[u8] = b"local-display/1+stats+cursor1+decode1";
+const INPUT_ALPN: &[u8] = b"local-display/1+stats+cursor1+input1";
+const FEEDBACK_INPUT_ALPN: &[u8] = b"local-display/1+stats+cursor1+decode1+input1";
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 pub struct Identity {
@@ -162,6 +165,40 @@ impl PairedEndpoint {
         Self::bind_media(local, identity, peer, full_credit, true)
     }
 
+    /// Offer pointer input separately for each media policy. A mirror or
+    /// legacy encoder must never acquire decoder feedback as a side effect.
+    pub fn bind_with_input(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        receipts: bool,
+        full_credit: bool,
+    ) -> Result<Self, TransportError> {
+        if !receipts {
+            return Self::media_protocols(
+                local,
+                identity,
+                peer,
+                full_credit,
+                &[INPUT_ALPN, STATISTICS_ALPN, ALPN],
+            );
+        }
+        Self::media_protocols(
+            local,
+            identity,
+            peer,
+            full_credit,
+            &[
+                FEEDBACK_INPUT_ALPN,
+                RECEIPT_ALPN,
+                CURSOR_ALPN,
+                INPUT_ALPN,
+                STATISTICS_ALPN,
+                ALPN,
+            ],
+        )
+    }
+
     fn bind_media(
         local: SocketAddr,
         identity: &Identity,
@@ -170,21 +207,31 @@ impl PairedEndpoint {
         receipts: bool,
     ) -> Result<Self, TransportError> {
         let protocols = [RECEIPT_ALPN, CURSOR_ALPN, STATISTICS_ALPN, ALPN];
-        Self::bind_with_transport(
+        Self::media_protocols(
             local,
             identity,
             peer,
+            full_credit,
             &protocols[usize::from(!receipts)..],
-            |transport| {
-                if full_credit {
-                    transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
-                }
-                transport
-                    .max_concurrent_uni_streams(2_u8.into())
-                    .datagram_receive_buffer_size(Some(64))
-                    .datagram_send_buffer_size(64);
-            },
         )
+    }
+
+    fn media_protocols(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+        full_credit: bool,
+        protocols: &[&[u8]],
+    ) -> Result<Self, TransportError> {
+        Self::bind_with_transport(local, identity, peer, protocols, |transport| {
+            if full_credit {
+                transport.stream_receive_window(VarInt::from_u32(1024 * 1024));
+            }
+            transport
+                .max_concurrent_uni_streams(2_u8.into())
+                .datagram_receive_buffer_size(Some(64))
+                .datagram_send_buffer_size(64);
+        })
     }
 
     fn bind_protocol(
@@ -328,15 +375,22 @@ impl PeerConnection {
     }
 
     pub fn supports_session_statistics(&self) -> bool {
-        self.negotiated(STATISTICS_ALPN) || self.negotiated(CURSOR_ALPN) || self.supports_receipts()
+        self.negotiated(INPUT_ALPN)
+            || self.negotiated(STATISTICS_ALPN)
+            || self.negotiated(CURSOR_ALPN)
+            || self.supports_receipts()
     }
 
     pub fn supports_receipts(&self) -> bool {
-        self.negotiated(RECEIPT_ALPN)
+        self.negotiated(RECEIPT_ALPN) || self.negotiated(FEEDBACK_INPUT_ALPN)
+    }
+
+    pub fn supports_input(&self) -> bool {
+        self.negotiated(INPUT_ALPN) || self.negotiated(FEEDBACK_INPUT_ALPN)
     }
 
     pub fn supports_cursor(&self) -> bool {
-        (self.negotiated(CURSOR_ALPN) || self.supports_receipts())
+        (self.negotiated(CURSOR_ALPN) || self.negotiated(INPUT_ALPN) || self.supports_receipts())
             && self.0.max_datagram_size().is_some_and(|size| size >= 17)
     }
 

@@ -159,6 +159,44 @@ final class ReceiverModel {
     var lastSessionNotice: String?
     @ObservationIgnored private(set) lazy var video = MobileVideoPipeline()
 
+    var inputMode: InputMode {
+        didSet {
+            defaults?.set(inputMode.rawValue, forKey: Keys.inputMode)
+            if inputMode != oldValue { cancelInput() }
+        }
+    }
+    var sensitivity: Double {
+        didSet { defaults?.set(sensitivity, forKey: Keys.sensitivity) }
+    }
+    private var inputID: UInt64 = 0
+    private var inputGeneration: UInt64 = 0
+    private var contentRect = CGRect.zero
+    @ObservationIgnored private var touchDelays = MobileLatencySamples()
+
+    var inputAvailable: Bool { status == .connected && inputID != 0 }
+
+    var inputSettings: InputSettings? {
+        guard inputAvailable, foreground, inputMode != .disabled else { return nil }
+        return InputSettings(id: inputID, content: contentRect, mode: inputMode,
+                             sensitivity: sensitivity, generation: inputGeneration)
+    }
+
+    func sendInput(_ id: UInt64, _ event: PointerEvent, _ time: TimeInterval?) {
+        guard id == inputSettings?.id else { return }
+        engine?.sendInput(id, event)
+        if let time, event.kind != .reset { touchDelays.append(seconds: CACurrentMediaTime() - time) }
+    }
+
+    private func cancelInput() {
+        if inputID != 0 { engine?.sendInput(inputID, PointerEvent(kind: .reset)) }
+    }
+
+    private func stopInput() {
+        cancelInput()
+        inputID = 0
+        contentRect = .zero
+    }
+
     var appearance: ReceiverAppearance {
         didSet { defaults?.set(appearance.rawValue, forKey: Keys.appearance) }
     }
@@ -176,7 +214,7 @@ final class ReceiverModel {
     private static let logPresentationBenchmark = CommandLine.arguments.contains("--log-presentation-benchmark")
     @ObservationIgnored private let defaults: UserDefaults?
     @ObservationIgnored private var engine: MobileEngine?
-    @ObservationIgnored private var foreground = false
+    private var foreground = false
     @ObservationIgnored private var engineRunning = false
     @ObservationIgnored private var engineReady = false
     @ObservationIgnored private var localNetworkReady = false
@@ -185,6 +223,8 @@ final class ReceiverModel {
     private var mostRecentDetailsJSON: JSONValue?
 
     private enum Keys {
+        static let inputMode = "localdisplay.inputMode"
+        static let sensitivity = "localdisplay.pointerSensitivity"
         static let onboarding = "localdisplay.localNetworkOnboarding"
         static let appearance = "localdisplay.appearance"
         static let autoAccept = "localdisplay.autoAccept"
@@ -194,6 +234,9 @@ final class ReceiverModel {
     init(preview: ReceiverPreview? = nil, defaults: UserDefaults = .standard) {
         self.preview = preview
         self.defaults = preview == nil ? defaults : nil
+        inputMode = preview == nil ? InputMode(rawValue: defaults.string(forKey: Keys.inputMode) ?? "") ?? .direct : .direct
+        let speed = preview == nil ? defaults.double(forKey: Keys.sensitivity) : 0
+        sensitivity = (0.5...4).contains(speed) ? speed : 1.75
         hasStarted = preview == nil && defaults.bool(forKey: Keys.onboarding)
         status = hasStarted ? .starting : .needsAccess
         appearance = preview == nil
@@ -255,6 +298,7 @@ final class ReceiverModel {
                 engine?.setAutomaticAcceptance(automaticAcceptance)
             }
         case .inactive:
+            cancelInput()
             if engineRunning { engine?.setAutomaticAcceptance(false) }
         case .background:
             stopEngine()
@@ -376,6 +420,7 @@ final class ReceiverModel {
         if preview != nil {
             endSession()
         } else {
+            stopInput()
             status = .disconnecting
             engine?.disconnect()
         }
@@ -403,6 +448,7 @@ final class ReceiverModel {
     }
 
     private func stopEngine() {
+        stopInput()
         engineRunning = false
         engineReady = false
         localNetworkReady = false
@@ -414,6 +460,7 @@ final class ReceiverModel {
     }
 
     private func endSession() {
+        stopInput()
         if status.isShowingSession { lastSessionNotice = "Display session ended." }
         offer = nil
         session = nil
@@ -436,6 +483,7 @@ final class ReceiverModel {
             localNetworkReady = true
             if engineReady, status == .starting || status == .denied { status = .ready }
         case "permission_denied":
+            stopInput()
             localNetworkReady = false
             closePairing()
             status = .denied
@@ -463,14 +511,30 @@ final class ReceiverModel {
             offer = IncomingOffer(id: id, session: sessionDetails(event))
         case "offer_ended":
             if offer?.id == event.id { offer = nil }
+        case "input":
+            stopInput()
+            if status == .connecting || status == .connected,
+               let id = event.id, id != 0, let content = event.inputContent {
+                inputID = id
+                // Reconnect can issue a new grant before the first new drawable.
+                // Reject contacts against the previous session's last picture.
+                inputGeneration = video.display.activeGeneration ?? 0
+                contentRect = content
+                touchDelays = MobileLatencySamples()
+            }
         case "connecting":
+            if status != .connecting { stopInput() }
             closePairing()
             offer = nil
             session = sessionDetails(event)
             statistics = nil
             lastSessionNotice = nil
             status = .connecting
+        case "disconnecting":
+            stopInput()
+            status = .disconnecting
         case "reconnecting":
+            stopInput()
             status = .interrupted
         case "connected":
             if event.name != nil || event.mode != nil { session = sessionDetails(event) }
@@ -482,6 +546,11 @@ final class ReceiverModel {
                     details["sampled_video_offer_to_drawable"] = .object(
                         video.display.presentationDiagnostics().mapValues { .number(Double($0)) }
                     )
+                    if inputID != 0 {
+                        details["touch_sample_to_input_handoff"] = .object(
+                            touchDelays.report().mapValues { .number(Double($0)) }
+                        )
+                    }
                     if let cursor = video.cursor.diagnostics() {
                         details["cursor_position_callback_to_layer_update"] = .object(
                             cursor.mapValues { .number(Double($0)) }
@@ -489,7 +558,8 @@ final class ReceiverModel {
                     }
                     sessionDetailsJSON = .object(details)
                     if Self.logPresentationBenchmark {
-                        let keys = ["sampled_video_offer_to_drawable", "cursor_position_callback_to_layer_update"]
+                        let keys = ["sampled_video_offer_to_drawable", "cursor_position_callback_to_layer_update",
+                                    "touch_sample_to_input_handoff", "input_enqueue_to_quic_write"]
                         let metrics = details.filter { keys.contains($0.key) }
                         if let data = try? JSONEncoder().encode(metrics) {
                             print("LOCAL_DISPLAY_PRESENTATION_REPORT " + String(decoding: data, as: UTF8.self))

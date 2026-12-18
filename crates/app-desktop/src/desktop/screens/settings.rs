@@ -139,6 +139,7 @@ impl Desktop {
                             p,
                         )),
                 )])
+                .chain([self.accessibility_row(p, cx)])
         };
 
         let settings = div()

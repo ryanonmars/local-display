@@ -350,6 +350,7 @@ fn fixture(view: &mut Desktop, pin: Pin, name: &str, os: OperatingSystem, online
         PairedDevice {
             label: name.to_owned(),
             name: name.to_owned(),
+            remote_input: false,
             platform: Some(match os {
                 OperatingSystem::Mac => DevicePlatform::Mac,
                 OperatingSystem::Windows => DevicePlatform::Windows,

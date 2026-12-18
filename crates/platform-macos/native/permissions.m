@@ -120,16 +120,24 @@ int32_t ld_presence_diagnostic(void) {
 
 static CFStringRef const onboarding_key = CFSTR("HostScreenRecordingOnboarding");
 
-bool ld_open_screen_recording_settings(void) {
+static bool open_privacy_settings(NSString *section) {
     @autoreleasepool {
         NSString *pane = @"x-apple.systempreferences:com.apple.preference.security";
         if (@available(macOS 13, *)) {
             pane = @"x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension";
         }
-        NSURL *direct = [NSURL URLWithString:[pane stringByAppendingString:@"?Privacy_ScreenCapture"]];
+        NSURL *direct = [NSURL URLWithString:[pane stringByAppendingString:section]];
         return [NSWorkspace.sharedWorkspace openURL:direct] ||
                [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:pane]];
     }
+}
+
+bool ld_open_screen_recording_settings(void) {
+    return open_privacy_settings(@"?Privacy_ScreenCapture");
+}
+
+bool ld_open_accessibility_settings(void) {
+    return open_privacy_settings(@"?Privacy_Accessibility");
 }
 
 uint32_t ld_load_host_onboarding(void) {

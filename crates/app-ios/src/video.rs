@@ -20,10 +20,15 @@ pub(crate) struct NativeSink {
     activity: VideoStatistics,
     report: VideoStatistics,
     frame_id: u64,
+    pointer: display_transport::input::Source,
 }
 
 impl NativeSink {
-    pub(crate) fn start(callbacks: Callbacks, mode: DisplayMode) -> SessionResult<Self> {
+    pub(crate) fn start(
+        callbacks: Callbacks,
+        mode: DisplayMode,
+        pointer: display_transport::input::Source,
+    ) -> SessionResult<Self> {
         if !(callbacks.start_video)(callbacks.context, mode.width, mode.height) {
             return Err("The native video surface could not start.".into());
         }
@@ -32,6 +37,7 @@ impl NativeSink {
             activity: VideoStatistics::default(),
             report: VideoStatistics::default(),
             frame_id: 0,
+            pointer,
         })
     }
 
@@ -47,6 +53,14 @@ impl NativeSink {
 
 impl Sink for NativeSink {
     const SYNCHRONOUS_OUTPUT: bool = true;
+
+    fn input_source(&self) -> Option<display_transport::input::Source> {
+        Some(self.pointer.clone())
+    }
+    fn input_changed(&mut self, grant: display_protocol::input::Grant) {
+        let [x, y, width, height] = grant.rect;
+        self.callbacks.emit(serde_json::json!({"kind":"input","id":grant.id,"x":x,"y":y,"width":width,"height":height}));
+    }
 
     fn cursor_listener(&self) -> Option<Box<dyn FnMut(display_transport::cursor::Event)>> {
         use display_transport::cursor::Event;
@@ -129,6 +143,7 @@ impl Sink for NativeSink {
 
 impl Drop for NativeSink {
     fn drop(&mut self) {
+        self.input_changed(display_protocol::input::Grant::OFF);
         (self.callbacks.finish_video)(self.callbacks.context);
     }
 }
