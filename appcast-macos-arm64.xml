@@ -1,8 +1,29 @@
-<?xml version="1.0" standalone="yes"?><!-- sparkle-sign-warning:
+<?xml version="1.0" standalone="yes"?>
+<!-- sparkle-sign-warning:
 IMPORTANT: This file was signed by Sparkle. Any modifications to this file requires re-signing this file with generate_appcast or sign_update! The signed signature will be embedded at the end of this file.
---><rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
+-->
+<rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" version="2.0">
     <channel>
         <title>Local Display</title>
+        <item>
+            <title>0.1.1</title>
+            <pubDate>Thu, 17 Dec 2026 20:09:44 -0500</pubDate>
+            <sparkle:version>4</sparkle:version>
+            <sparkle:shortVersionString>0.1.1</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.3</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Local Display 0.1.1 (build 4) adds optional touch control for Apple Silicon Macs running macOS 12.3 or later.
+
+- **Direct Touch** clicks where you tap. **Trackpad** moves the pointer as you slide your finger and clicks at the pointer when you tap.
+- Use two fingers to scroll or tap with two fingers to right-click. Hold two fingers still for half a second, then lift to show the controls.
+- Mirror uses a separate pointer to improve cursor responsiveness.
+
+Touch control requires the compatible iPhone or iPad receiver (0.1.0 build 6, currently in internal testing). In **My Devices** on the Mac, select the paired device and choose **Allow** under **Remote input**. Grant Accessibility access to Local Display in System Settings. During a session, tap the hand icon on the receiver to choose a mode.
+
+Remote input is off by default. Permission lasts across sessions for that device. Choose **Disable** to revoke it and keep sharing the display.
+]]></description>
+            <enclosure url="https://github.com/ryanonmars/local-display/releases/download/v0.1.1/local-display-v0.1.1-macos-arm64.zip" length="8674096" type="application/octet-stream" sparkle:edSignature="MncYSmCbSlOxFkXwSGK8wKxN2kXwAo815iRVWJBH0tTAO5/x6KuZCxTJvXXBxF8ilN937TtsiNGdyYbjtdcwAA=="/>
+        </item>
         <item>
             <title>0.1.0</title>
             <pubDate>Sun, 13 Dec 2026 15:12:44 -0500</pubDate>
@@ -17,10 +38,11 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
 - This direct build keeps the existing macOS application identity and supports optional signed software updates.
 - Apple TV remains in development. Windows remains a receiver preview.
 ]]></description>
-            <enclosure url="https://github.com/ryanonmars/local-display/releases/download/v0.1.0/local-display-v0.1.0-macos-arm64.zip" length="8639900" type="application/octet-stream" sparkle:edSignature="9cqjSm87s1i3iA4B8smtYpXJmr5JiOAyJTGzcXn9jefAtZa9WP62tQR+mJ20zGKvjtxWEiL5gK2jxbDQrz2wBg=="></enclosure>
+            <enclosure url="https://github.com/ryanonmars/local-display/releases/download/v0.1.0/local-display-v0.1.0-macos-arm64.zip" length="8639900" type="application/octet-stream" sparkle:edSignature="9cqjSm87s1i3iA4B8smtYpXJmr5JiOAyJTGzcXn9jefAtZa9WP62tQR+mJ20zGKvjtxWEiL5gK2jxbDQrz2wBg=="/>
         </item>
     </channel>
-</rss><!-- sparkle-signatures:
-edSignature: g4iaIpQX5JWpMDmqmg0yN2IcXzG0LmkHlNp02Dgv+2z4xlc02YivFJ4jGpyG6UTs/0hdx1VMgbkeKQKi6RsRDg==
-length: 1705
+</rss>
+<!-- sparkle-signatures:
+edSignature: 0YVKhQ13/Kx1+zIC02mDIZgQN2IUiYZJGuPjrjlRfSfecjiuuFkPsd5xEtekfuJyK+Mwo6c2Malm+BBJ0HbgCQ==
+length: 3427
 -->
