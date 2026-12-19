@@ -1217,7 +1217,7 @@ dependencies = [
 
 [[package]]
 name = "display-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "directories",
  "display-protocol",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "display-desktop"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "core-video",
  "directories",
@@ -1257,7 +1257,7 @@ dependencies = [
 
 [[package]]
 name = "display-discovery"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "display-protocol",
  "mdns-sd",
@@ -1266,7 +1266,7 @@ dependencies = [
 
 [[package]]
 name = "display-ios"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "display-pairing",
  "display-protocol",
@@ -1281,7 +1281,7 @@ dependencies = [
 
 [[package]]
 name = "display-pairing"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "core-foundation 0.10.0",
  "directories",
@@ -1309,14 +1309,14 @@ dependencies = [
 
 [[package]]
 name = "display-platform-windows"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "display-protocol"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1326,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "display-receiver"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "display-protocol",
  "display-transport",
@@ -1336,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "display-transport"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "display-protocol",
  "quinn",
@@ -1350,7 +1350,7 @@ dependencies = [
 
 [[package]]
 name = "display-update"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "rcgen",
  "ring",
