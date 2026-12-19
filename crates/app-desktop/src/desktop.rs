@@ -34,7 +34,7 @@ use presence::{AvailableDevice, IncomingOffer, PairingDiscovery, Presence};
 use raw_window_handle::HasWindowHandle;
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     rc::Rc,
     time::{Duration, Instant},
@@ -89,7 +89,6 @@ struct Desktop {
     display_watch: Option<arrangement_sync::Watch>,
     kind: SessionKind,
     modes: modes::Editor,
-    receive_session: bool,
     incoming: Option<(DisplayOffer, tokio::sync::oneshot::Sender<OfferReply>)>,
     incoming_generation: u64,
     mode: DisplayMode,
@@ -103,8 +102,8 @@ struct Desktop {
     select_all: bool,
     notice: Option<(String, bool)>,
     advanced: bool,
-    show_statistics: bool,
-    show_stat_details: bool,
+    show_statistics: BTreeSet<Pin>,
+    show_stat_details: BTreeSet<Pin>,
     latest_report: Option<String>,
     live: Option<Live>,
     preview: Option<design_preview::Preview>,
@@ -180,7 +179,6 @@ impl Desktop {
             display_watch: None,
             kind: config.default_kind,
             modes: modes::Editor::new(&config, use_services),
-            receive_session: cfg!(windows),
             incoming: None,
             incoming_generation: 0,
             mode: config.default_mode,
@@ -199,8 +197,8 @@ impl Desktop {
             select_all: false,
             notice: None,
             advanced: false,
-            show_statistics: false,
-            show_stat_details: false,
+            show_statistics: BTreeSet::new(),
+            show_stat_details: BTreeSet::new(),
             latest_report: None,
             live: None,
             preview: preview.then(design_preview::Preview::default),
@@ -225,15 +223,6 @@ impl Desktop {
             if let Some(hosting) = this.hosting() {
                 cx.observe(&hosting, |view, _, cx| {
                     view.sync_updater(cx);
-                    if view.page == Page::Arrangement
-                        && let Some(pin) = view.destination
-                        && matches!(
-                            view.peer_session(pin, cx),
-                            Some(receiver::PeerSession::Failed(_))
-                        )
-                    {
-                        view.page = Page::Displays;
-                    }
                     view.sync_displays(cx);
                     view.record_latest_report(cx);
                     cx.notify();
@@ -479,12 +468,11 @@ impl Desktop {
         if answer.send(OfferReply::Accepted).is_err() {
             receiver.update(cx, |view, cx| view.stop_peer(offer.pin, cx));
         }
-        self.receive_session = true;
         self.kind = offer.kind;
         self.mode = offer.mode;
         self.destination = Some(offer.pin);
-        self.show_statistics = false;
-        self.show_stat_details = false;
+        self.show_statistics.remove(&offer.pin);
+        self.show_stat_details.remove(&offer.pin);
         self.notice = None;
         if self.page == Page::Arrangement {
             self.arrangement.cancel_interaction();
@@ -740,21 +728,29 @@ impl Desktop {
         snapshot: Vec<display_platform_macos::display_topology::Display>,
         cx: &mut Context<Self>,
     ) {
-        let captured = self
-            .hosting()
-            .and_then(|host| host.read(cx).captured_display());
-        let active = self
-            .hosting()
-            .and_then(|host| host.read(cx).active_extension());
-        let remote_name = active
-            .map(|(_, pin)| pin)
-            .and_then(|pin| self.trusted.get(&pin))
-            .map_or("Local Display", |device| &device.name);
-        let displays =
-            Self::canvas_displays(snapshot, captured, active.map(|(id, _)| id), remote_name);
+        let host = self.hosting();
+        let captured: Vec<_> = host
+            .as_ref()
+            .into_iter()
+            .flat_map(|host| host.read(cx).captured_displays())
+            .collect();
+        let active: BTreeMap<_, _> = host
+            .as_ref()
+            .into_iter()
+            .flat_map(|host| host.read(cx).active_extensions())
+            .map(|(id, pin)| {
+                (
+                    id,
+                    self.trusted.get(&pin).map_or("Local Display", |d| &d.name),
+                )
+            })
+            .collect();
+        let displays = Self::canvas_displays(snapshot, &captured, &active);
         if self.arrangement.update_production(
             displays,
-            captured.is_some_and(|(kind, _, _)| kind == SessionKind::Mirror),
+            captured
+                .iter()
+                .any(|(kind, _, _)| *kind == SessionKind::Mirror),
         ) {
             cx.notify();
         }
@@ -763,16 +759,16 @@ impl Desktop {
     #[cfg(target_os = "macos")]
     fn canvas_displays(
         snapshot: Vec<display_platform_macos::display_topology::Display>,
-        captured: Option<(SessionKind, DisplayMode, u32)>,
-        active: Option<u32>,
-        remote_name: &str,
+        captured: &[(SessionKind, DisplayMode, u32)],
+        active: &BTreeMap<u32, &str>,
     ) -> Vec<arrangement::Screen> {
         snapshot
             .into_iter()
             .map(|display| {
-                let mode = captured.and_then(|(kind, mode, id)| {
+                let mode = captured.iter().find_map(|&(kind, mode, id)| {
                     (kind == SessionKind::Extend && id == display.id).then_some(mode)
                 });
+                let active_name = active.get(&display.id);
                 let remote = mode.is_some();
                 let dimensions = (display.pixel_width, display.pixel_height);
                 let (pixel_width, pixel_height) = mode
@@ -780,9 +776,9 @@ impl Desktop {
                     .map_or(dimensions, |mode| (mode.width.into(), mode.height.into()));
                 arrangement::Screen {
                     id: display.id,
-                    lease_id: display.lease_id.filter(|_| active == Some(display.id)),
+                    lease_id: display.lease_id.filter(|_| active_name.is_some()),
                     name: if remote {
-                        remote_name.to_owned()
+                        active_name.unwrap_or(&"Local Display").to_string()
                     } else {
                         display.name
                     },
@@ -802,14 +798,11 @@ impl Desktop {
     }
 
     fn connect(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        if self.session_busy(cx) {
+        if !self.can_connect_peer(pin, cx) {
             return;
         }
-        if let Some(previous) = self.destination.filter(|previous| *previous != pin) {
-            self.dismiss_peer_error(previous, cx);
-        }
-        self.show_statistics = false;
-        self.show_stat_details = false;
+        self.show_statistics.remove(&pin);
+        self.show_stat_details.remove(&pin);
         if let Some(preview) = &mut self.preview {
             preview.session = Some(design_preview::Session::Connecting);
             self.destination = Some(pin);
@@ -839,7 +832,7 @@ impl Desktop {
             if !available.can_receive {
                 return;
             }
-            let Some(hosting) = self.hosting().filter(|view| !view.read(cx).busy()) else {
+            let Some(hosting) = self.hosting() else {
                 return;
             };
             let profile = modes::profile(available);
@@ -850,11 +843,10 @@ impl Desktop {
                 return;
             }
             hosting.update(cx, |host, cx| {
-                host.set_receiver(
+                host.choose_remote(
                     hosting::RemoteReceiver {
                         pin,
                         label: trusted.label.clone(),
-                        name: trusted.name.clone(),
                         addresses: available.addresses.clone(),
                         profile,
                         choice: self.modes.draft,
@@ -862,7 +854,6 @@ impl Desktop {
                     },
                     cx,
                 );
-                host.choose(self.kind, cx);
             });
             self.dialog = None;
             self.destination = Some(pin);
@@ -940,6 +931,8 @@ impl Desktop {
         }
         self.available.remove(&pin);
         self.trusted.remove(&pin);
+        self.show_statistics.remove(&pin);
+        self.show_stat_details.remove(&pin);
         if self.destination == Some(pin) {
             self.destination = None;
         }

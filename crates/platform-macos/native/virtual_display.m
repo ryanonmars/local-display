@@ -189,8 +189,38 @@ static bool wait_for_mode(CGDirectDisplayID display, unsigned width, unsigned he
     return false;
 }
 
+// Keep the original serial on single-display hosts. For overlapping leases
+// of one mode, reuse a bounded set of descriptors so macOS can keep its ICC
+// profiles without accumulating a new profile on every connection.
+static bool available_serial(unsigned base_serial, unsigned *serial_out) {
+    CGDirectDisplayID ids[64];
+    uint32_t count = 0;
+    if (CGGetOnlineDisplayList(64, ids, &count) != kCGErrorSuccess || count == 64) {
+        return false;
+    }
+    const unsigned mode_mask = 0x03ffffff;
+    uint64_t used = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (CGDisplayVendorNumber(ids[i]) != 0xF405 || CGDisplayModelNumber(ids[i]) != 1) {
+            continue;
+        }
+        unsigned serial = CGDisplaySerialNumber(ids[i]);
+        if ((serial & mode_mask) == (base_serial & mode_mask)) {
+            used |= UINT64_C(1) << (serial >> 26);
+        }
+    }
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned slot = ((base_serial >> 26) + i) % 64;
+        if ((used & (UINT64_C(1) << slot)) == 0) {
+            *serial_out = (slot << 26) | (base_serial & mode_mask);
+            return true;
+        }
+    }
+    return false;
+}
+
 int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
-                           unsigned scale, unsigned serial,
+                           unsigned scale, unsigned base_serial, unsigned *serial_out,
                            DisplayVirtualInfo *info, void **owner_out) {
     *owner_out = NULL;
     CGDirectDisplayID display_id = kCGNullDirectDisplay;
@@ -235,17 +265,9 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
         [descriptor setName:@"Local Display"];
         [descriptor setVendorID:0xF405];
         [descriptor setProductID:1];
-        // Do not bind a second lease to a display still registered with
-        // WindowServer (including an unconfirmed teardown in another process).
-        CGDirectDisplayID ids[64];
-        uint32_t count = 0;
-        if (CGGetOnlineDisplayList(64, ids, &count) != kCGErrorSuccess || count == 64) {
+        unsigned serial;
+        if (!available_serial(base_serial, &serial)) {
             return display_virtual_topology_invalid;
-        }
-        for (uint32_t i = 0; i < count; ++i) {
-            if (CGDisplayVendorNumber(ids[i]) == 0xF405 && CGDisplayModelNumber(ids[i]) == 1) {
-                return display_virtual_topology_invalid;
-            }
         }
         if (has_serial_num) {
             [descriptor setSerialNum:serial];
@@ -283,6 +305,7 @@ int display_virtual_create(unsigned width, unsigned height, unsigned refresh_hz,
         } else {
             if (wait_for_mode(display_id, width, height, refresh_hz, scale, info)) {
                 *owner_out = (void *)CFBridgingRetain(display);
+                *serial_out = serial;
                 return display_virtual_ok;
             }
             status = display_virtual_topology_invalid;

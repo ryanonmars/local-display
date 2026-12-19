@@ -25,6 +25,25 @@ impl Desktop {
             .is_some_and(|receiver| receiver.read(cx).busy())
     }
 
+    pub(in crate::desktop) fn can_connect_peer(&self, pin: Pin, cx: &Context<Self>) -> bool {
+        if !self.can_share_with(pin) {
+            return false;
+        }
+        if self.preview.is_some() {
+            return !self.session_busy(cx);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(host) = self.hosting() {
+            return self.incoming.is_none()
+                && !display_platform_macos::updater::status().installing
+                && !self
+                    .receiver()
+                    .is_some_and(|receiver| receiver.read(cx).busy())
+                && host.read(cx).can_start_peer(pin);
+        }
+        false
+    }
+
     pub(in crate::desktop) fn peer_session(
         &self,
         pin: Pin,
@@ -67,8 +86,8 @@ impl Desktop {
     }
 
     fn stop_peer(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        self.show_statistics = false;
-        self.show_stat_details = false;
+        self.show_statistics.remove(&pin);
+        self.show_stat_details.remove(&pin);
         if let Some(preview) = &mut self.preview {
             preview.playback = preview.playback.wrapping_add(1);
             preview.session = Some(design_preview::Session::Disconnecting);
@@ -120,19 +139,19 @@ impl Desktop {
     }
 
     pub(super) fn open_connection(&mut self, pin: Pin, cx: &mut Context<Self>) {
-        if self.session_busy(cx) || !self.can_share_with(pin) {
+        if !self.can_connect_peer(pin, cx) {
             return;
         }
         self.dismiss_peer_error(pin, cx);
         self.modes
             .open(&self.available[&pin], pin, self.live.is_some());
-        self.receive_session = false;
         self.dialog = Some(Dialog::Connect(pin));
         cx.notify();
     }
 
     fn can_share_with(&self, pin: Pin) -> bool {
         (cfg!(target_os = "macos") || self.preview.is_some())
+            && self.trusted.contains_key(&pin)
             && self
                 .available
                 .get(&pin)
@@ -202,20 +221,14 @@ impl Desktop {
             )
     }
 
-    pub(super) fn available_display_card(
-        &self,
-        pin: Pin,
-        p: Palette,
-        busy: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    pub(super) fn available_display_card(&self, pin: Pin, p: Palette, cx: &Context<Self>) -> Div {
         let Some(device) = self.trusted.get(&pin) else {
             return div();
         };
         display_card(p)
             .child(self.display_card_art(pin, device, p, motion::Phase::Idle, false, None))
             .child(
-                card_footer(p)
+                card_footer(p, true)
                     .child(
                         div()
                             .flex_1()
@@ -229,7 +242,7 @@ impl Desktop {
                                 p,
                             )),
                     )
-                    .when(!busy && self.can_share_with(pin), |footer| {
+                    .when(self.can_connect_peer(pin, cx), |footer| {
                         footer.child(button(
                             device_id("connect", pin),
                             "Connect…",
@@ -248,6 +261,7 @@ impl Desktop {
         session: PeerSession,
         p: Palette,
         motion_enabled: bool,
+        compact: bool,
         cx: &Context<Self>,
     ) -> Div {
         use PeerSession::*;
@@ -255,6 +269,21 @@ impl Desktop {
         let Some(device) = self.trusted.get(&pin) else {
             return div();
         };
+        let local_is_host = match &session {
+            Connected { local_is_host, .. } => *local_is_host,
+            _ => !self
+                .receiver()
+                .is_some_and(|receiver| receiver.read(cx).peer_session(pin).is_some()),
+        };
+        #[cfg(target_os = "macos")]
+        let link = self
+            .hosting()
+            .and_then(|host| host.read(cx).connection_type(pin))
+            .unwrap_or("Local network");
+        #[cfg(not(target_os = "macos"))]
+        let link = "Local network";
+        let show_statistics = self.show_statistics.contains(&pin);
+        let show_details = self.show_stat_details.contains(&pin);
         let (label, copy, color, phase) = match &session {
             #[cfg(target_os = "macos")]
             Waiting => (
@@ -265,11 +294,7 @@ impl Desktop {
             ),
             Connecting => (
                 "Connecting",
-                if self.kind == SessionKind::Extend {
-                    "Preparing the extended display.".into()
-                } else {
-                    "Preparing display mirroring.".into()
-                },
+                "Preparing the display.".into(),
                 p.accent,
                 Phase::Connecting,
             ),
@@ -318,28 +343,25 @@ impl Desktop {
             Disconnecting => actions,
             Failed(_) => actions
                 .child(button(
-                    "dismiss-peer-error",
+                    device_id("dismiss-peer-error", pin),
                     "Dismiss",
                     p,
                     Button::Quiet,
                     cx,
                     move |view, _, cx| view.dismiss_peer_error(pin, cx),
                 ))
-                .when(
-                    !self.receive_session && self.can_share_with(pin),
-                    |actions| {
-                        actions.child(button(
-                            "retry-peer",
-                            "Retry…",
-                            p,
-                            Button::Secondary,
-                            cx,
-                            move |view, _, cx| view.open_connection(pin, cx),
-                        ))
-                    },
-                ),
+                .when(self.can_connect_peer(pin, cx), |actions| {
+                    actions.child(button(
+                        device_id("retry-peer", pin),
+                        "Retry…",
+                        p,
+                        Button::Secondary,
+                        cx,
+                        move |view, _, cx| view.open_connection(pin, cx),
+                    ))
+                }),
             _ => actions.child(button(
-                "stop-peer",
+                device_id("stop-peer", pin),
                 if matches!(session, Connected { .. }) {
                     "Disconnect"
                 } else {
@@ -352,7 +374,7 @@ impl Desktop {
             )),
         };
         #[cfg(target_os = "macos")]
-        let input = if !self.receive_session && matches!(session, Connected { .. } | Interrupted) {
+        let input = if local_is_host && matches!(session, Connected { .. } | Interrupted) {
             self.remote_input_row(pin, p, cx)
                 .map(|row| row.mx_3().py_2().border_t_1().border_color(p.border))
         } else {
@@ -360,21 +382,43 @@ impl Desktop {
         };
         #[cfg(not(target_os = "macos"))]
         let input: Option<Div> = None;
+        #[cfg(target_os = "macos")]
+        let settings = self
+            .hosting()
+            .and_then(|host| host.read(cx).displayed(pin))
+            .map(|_| {
+                button(
+                    device_id("display-settings", pin),
+                    "Display Settings…",
+                    p,
+                    Button::Quiet,
+                    cx,
+                    move |view, _, cx| view.open_display_settings(pin, cx),
+                )
+                .min_h(px(27.))
+            });
+        #[cfg(not(target_os = "macos"))]
+        let settings: Option<Div> = None;
         display_card(p)
-            .child(self.display_card_art(
-                pin,
-                device,
-                p,
-                phase,
-                motion_enabled,
-                Some(!self.receive_session),
-            ))
+            .when(!compact, |card| {
+                card.child(self.display_card_art(
+                    pin,
+                    device,
+                    p,
+                    phase,
+                    motion_enabled,
+                    Some(local_is_host),
+                ))
+            })
             .child(
-                card_footer(p)
+                card_footer(p, !compact)
                     .child(
                         div()
                             .min_w_0()
                             .flex_1()
+                            .when(compact, |info| {
+                                info.child(heading(device.name.clone()).truncate())
+                            })
                             .child(
                                 div()
                                     .flex()
@@ -382,26 +426,36 @@ impl Desktop {
                                     .gap_2()
                                     .child(status(label, color))
                                     .when(matches!(session, Connected { .. }), |row| {
-                                        row.child(detail("Local network", p).truncate())
+                                        row.child(detail(link, p).truncate())
                                     }),
                             )
                             .child(detail(copy, p))
                             .when(
-                                !self.receive_session && matches!(session, Connected { .. }),
+                                local_is_host && matches!(session, Connected { .. }),
                                 |summary| {
                                     summary.child(
-                                        div().flex().child(on_activate(
-                                            control("arrange-connected-displays", p, Button::Quiet)
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap_2()
+                                            .children(settings)
+                                            .child(on_activate(
+                                                control(
+                                                    device_id("arrange-connected-displays", pin),
+                                                    p,
+                                                    Button::Quiet,
+                                                )
                                                 .min_h(px(27.))
                                                 .px_0()
                                                 .mt_1()
                                                 .child(icon("arrangement", p.accent, 15.))
                                                 .child("Arrange Displays"),
-                                            cx,
-                                            |view, window, cx| {
-                                                view.navigate(Page::Arrangement, window, cx)
-                                            },
-                                        )),
+                                                cx,
+                                                |view, window, cx| {
+                                                    view.navigate(Page::Arrangement, window, cx)
+                                                },
+                                            )),
                                     )
                                 },
                             ),
@@ -409,8 +463,8 @@ impl Desktop {
                     .when(matches!(session, Connected { .. }), |row| {
                         row.child(
                             button(
-                                "stats-toggle",
-                                if self.show_statistics {
+                                device_id("stats-toggle", pin),
+                                if show_statistics {
                                     "Hide stats"
                                 } else {
                                     "Stats"
@@ -418,8 +472,10 @@ impl Desktop {
                                 p,
                                 Button::Quiet,
                                 cx,
-                                |view, _, cx| {
-                                    view.show_statistics = !view.show_statistics;
+                                move |view, _, cx| {
+                                    if !view.show_statistics.remove(&pin) {
+                                        view.show_statistics.insert(pin);
+                                    }
                                     cx.notify();
                                 },
                             )
@@ -431,7 +487,7 @@ impl Desktop {
             .children(input)
             .when_some(
                 match session {
-                    Connected { statistics, .. } if self.show_statistics => Some(statistics),
+                    Connected { statistics, .. } if show_statistics => Some(statistics),
                     _ => None,
                 },
                 |row, statistics| {
@@ -458,8 +514,8 @@ impl Desktop {
                                             .flex()
                                             .gap_2()
                                             .child(button(
-                                                "show-session-details",
-                                                if self.show_stat_details {
+                                                device_id("show-session-details", pin),
+                                                if show_details {
                                                     "Hide details"
                                                 } else {
                                                     "Details"
@@ -467,22 +523,23 @@ impl Desktop {
                                                 p,
                                                 Button::Quiet,
                                                 cx,
-                                                |view, _, cx| {
-                                                    view.show_stat_details =
-                                                        !view.show_stat_details;
+                                                move |view, _, cx| {
+                                                    if !view.show_stat_details.remove(&pin) {
+                                                        view.show_stat_details.insert(pin);
+                                                    }
                                                     cx.notify();
                                                 },
                                             ))
                                             .child(button(
-                                                "copy-session-statistics",
+                                                device_id("copy-session-statistics", pin),
                                                 "Copy report",
                                                 p,
                                                 Button::Quiet,
                                                 cx,
-                                                |view, _, cx| view.copy_report(cx),
+                                                move |view, _, cx| view.copy_peer_report(pin, cx),
                                             )),
                                     )
-                                    .when(self.show_stat_details, |panel| {
+                                    .when(show_details, |panel| {
                                         panel.children(
                                             crate::desktop::statistics::metric_groups(statistics)
                                                 .into_iter()
@@ -497,7 +554,7 @@ impl Desktop {
                         );
                     row.child(motion::reveal(
                         panel,
-                        "peer-stats",
+                        device_id("peer-stats", pin),
                         motion_enabled,
                         motion::EXPAND,
                     ))
@@ -534,7 +591,7 @@ fn display_card(p: Palette) -> Div {
         .bg(p.surface)
 }
 
-fn card_footer(p: Palette) -> Div {
+fn card_footer(p: Palette, divider: bool) -> Div {
     div()
         .flex()
         .items_center()
@@ -542,8 +599,7 @@ fn card_footer(p: Palette) -> Div {
         .gap_2()
         .px_3()
         .py_2()
-        .border_t_1()
-        .border_color(p.border)
+        .when(divider, |footer| footer.border_t_1().border_color(p.border))
 }
 
 pub(super) fn device_id(prefix: &str, pin: Pin) -> gpui::SharedString {

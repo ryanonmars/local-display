@@ -14,6 +14,7 @@ use display_receiver::statistics::{
 use display_transport::{
     PairedEndpoint, PeerConnection, SendStream, TransportError,
     feedback::{Outcome, ReceiptGuard, Sequence},
+    media_listener::MediaReceiver,
     video::{FrameWriteProgress, VideoFrame, write_frame, write_frame_with_progress},
 };
 use std::{
@@ -56,7 +57,15 @@ pub async fn serve_with_progress(
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
 ) -> SessionResult {
-    serve_allowed(endpoint, stop, allowed, local, progress, None).await
+    serve_allowed(
+        Incoming::Endpoint(endpoint),
+        stop,
+        allowed,
+        local,
+        progress,
+        None,
+    )
+    .await
 }
 
 // Only encoded pixels and frame rate are negotiated on the wire. Desktop
@@ -69,7 +78,7 @@ struct OfferedMode<'a> {
 }
 
 pub async fn serve_with_mode(
-    endpoint: PairedEndpoint,
+    receiver: &mut MediaReceiver,
     stop: watch::Receiver<bool>,
     allowed: SessionKind,
     mode: DisplayMode,
@@ -78,7 +87,7 @@ pub async fn serve_with_mode(
     input: &super::input::Authorization,
 ) -> SessionResult {
     serve_allowed(
-        endpoint,
+        Incoming::Registered(receiver),
         stop,
         allowed,
         false,
@@ -92,15 +101,36 @@ pub async fn serve_with_mode(
     .await
 }
 
+enum Incoming<'a> {
+    Endpoint(PairedEndpoint),
+    Registered(&'a mut MediaReceiver),
+}
+
+impl Incoming<'_> {
+    fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
+        match self {
+            Self::Endpoint(endpoint) => endpoint.local_addr(),
+            Self::Registered(receiver) => Ok(receiver.local_addr()),
+        }
+    }
+
+    async fn accept(&mut self) -> Result<PeerConnection, TransportError> {
+        match self {
+            Self::Endpoint(endpoint) => endpoint.accept().await,
+            Self::Registered(receiver) => receiver.accept().await,
+        }
+    }
+}
+
 async fn serve_allowed(
-    endpoint: PairedEndpoint,
+    mut incoming: Incoming<'_>,
     mut stop: watch::Receiver<bool>,
     allowed: SessionKind,
     local: bool,
     progress: Option<&watch::Sender<HostProgress>>,
     expected_mode: Option<OfferedMode<'_>>,
 ) -> SessionResult {
-    tracing::info!(address = %endpoint.local_addr()?, "host is ready for its paired receiver");
+    tracing::info!(address = %incoming.local_addr()?, "host is ready for its paired receiver");
     let mut deadline = tokio::time::Instant::now() + INVITATION_TIMEOUT;
     loop {
         let connection = tokio::select! {
@@ -109,7 +139,7 @@ async fn serve_allowed(
             _ = tokio::time::sleep_until(deadline), if expected_mode.is_some() => {
                 return Err("The receiver did not open a display connection in time.".into());
             }
-            incoming = endpoint.accept() => match incoming {
+            connection = incoming.accept() => match connection {
                 Ok(connection) => connection,
                 Err(TransportError::Timeout(_)) => continue,
                 Err(TransportError::Closed) => return Err("host endpoint closed".into()),
@@ -226,6 +256,13 @@ async fn serve_session(
     let scale = expected_mode.and_then(|m| m.scale);
     let (mut capture, ready) =
         CaptureWorker::new(kind, mode, scale, local, separate_cursor, demand_refresh)?;
+    let link = if local {
+        "This Mac"
+    } else {
+        connection
+            .local_ip()
+            .map_or("Local network", display_platform_macos::connection_type)
+    };
     // Keep the media stream open through native cleanup, so a graceful stop is
     // visible on the control stream before the receiver sees the media end.
     let mut media = None;
@@ -272,6 +309,7 @@ async fn serve_session(
                 kind,
                 mode,
                 display_id,
+                link,
                 statistics: Arc::new(SessionStatistics::default()),
             });
         }
@@ -497,6 +535,7 @@ async fn serve_session(
                         kind,
                         mode,
                         display_id,
+                        link,
                         statistics: Arc::new(statistics),
                     });
                 }

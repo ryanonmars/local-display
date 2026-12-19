@@ -42,11 +42,11 @@ pub(crate) fn probe_placement(
     let (key, initial, lease) = layout(&before, id).ok_or("unowned extension")?;
     let store = Placements::for_peer(&dir, &pin);
     let saved = store.lookup(&key).map_err(|_| "invalid store")?;
-    let mut observer = Observer {
-        store: SessionStore(Arc::new(Mutex::new(Some(store)))),
-        ..Default::default()
-    };
-    let mut report = observer.poll(Some(id), None);
+    let store = SessionStore::new(Ok(store));
+    let owner = (id, pin);
+    let active = BTreeMap::from([(owner, store.clone())]);
+    let mut observer = Observer::default();
+    let mut report = observer.poll(&active, None);
     let check = |report: &Report, target: Origin| {
         if report.finished.as_ref().is_some_and(Option::is_some)
             || layout(&report.snapshot, id) != Some((key.clone(), target, lease))
@@ -84,9 +84,8 @@ pub(crate) fn probe_placement(
         canvas.update_production(
             Desktop::canvas_displays(
                 report.snapshot.clone(),
-                Some((SessionKind::Extend, mode, id)),
-                Some(id),
-                "Test display",
+                &[(SessionKind::Extend, mode, id)],
+                &BTreeMap::from([(id, "Test display")]),
             ),
             false,
         );
@@ -94,9 +93,9 @@ pub(crate) fn probe_placement(
             .probe_drag(id, x + dx, y + dy)
             .ok_or("drag refused")?;
         report = observer.poll(
-            Some(id),
+            &active,
             Some(Proposal {
-                id,
+                owner,
                 origin,
                 expected: report.snapshot,
             }),
@@ -113,9 +112,9 @@ pub(crate) fn probe_placement(
     topology::move_extension(&report.snapshot, id, external.0, external.1)
         .map_err(|_| "external edit failed")?;
     thread::sleep(Duration::from_millis(350));
-    let observed = observer.poll(Some(id), None);
+    let observed = observer.poll(&active, None);
     check(&observed, external)?;
-    if observer.store.with(|store| store.lookup(&key)).ok() != Some(Some(external)) {
+    if store.with(|store| store.lookup(&key)).ok() != Some(Some(external)) {
         return Err("external origin was not saved");
     }
     tracing::info!(

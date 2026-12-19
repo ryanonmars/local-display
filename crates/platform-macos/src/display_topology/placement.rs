@@ -1,5 +1,6 @@
 use super::{Display, NativeDisplay, read_displays};
 use std::{
+    collections::BTreeMap,
     fmt,
     sync::{
         Mutex, MutexGuard,
@@ -9,7 +10,7 @@ use std::{
 
 // Keep the native owner on the creating thread. Serialize topology writes and
 // final release here even if a drag or a saved placement is still in flight.
-static LEASE: Mutex<Option<Lease>> = Mutex::new(None);
+static LEASES: Mutex<BTreeMap<u32, Lease>> = Mutex::new(BTreeMap::new());
 static LEASE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(super) struct Lease {
@@ -37,34 +38,55 @@ impl Lease {
     }
 }
 
-fn lease_lock() -> MutexGuard<'static, Option<Lease>> {
-    LEASE.lock().unwrap_or_else(|error| error.into_inner())
+fn lease_lock() -> MutexGuard<'static, BTreeMap<u32, Lease>> {
+    LEASES.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-pub(crate) fn register_lease(id: u32, serial: u32) {
-    let mut lease = lease_lock();
-    *lease = Some(Lease {
-        id,
-        serial,
-        generation: LEASE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
-        undo: None,
-    });
-}
-
-pub(crate) fn retire_lease(id: u32) {
-    let mut lock = lease_lock();
-    let Some(mut lease) = lock.take() else {
-        return;
+pub(crate) fn create_lease<T, E>(
+    create: impl FnOnce() -> Result<(u32, u32, T), E>,
+) -> Result<T, E> {
+    let mut leases = lease_lock();
+    let before = (!leases.is_empty())
+        .then(|| read_displays(&leases))
+        .flatten();
+    let (id, serial, value) = match create() {
+        Ok(lease) => lease,
+        Err(error) => {
+            preserve_origins(&leases, before, None);
+            return Err(error);
+        }
     };
-    LEASE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    leases.insert(
+        id,
+        Lease {
+            id,
+            serial,
+            generation: LEASE_GENERATION.fetch_add(1, Ordering::Relaxed) + 1,
+            undo: None,
+        },
+    );
+    preserve_origins(&leases, before, Some(id));
+    Ok(value)
+}
+
+pub(crate) fn retire_lease<T>(id: u32, release: impl FnOnce() -> T) -> T {
+    let mut leases = lease_lock();
+    let before = (leases.len() > 1).then(|| read_displays(&leases)).flatten();
     // Never undo an external change or move another monitor while releasing.
     // Release the virtual owner even if WindowServer rejects restoration.
-    if lease.id == id
-        && let Some(Undo { origin, applied }) = lease.undo.take()
-        && let Err(error) = apply(&lease, &applied, origin)
+    if leases.len() == 1
+        && let Some(lease) = leases.get(&id)
+        && let Some(Undo { origin, applied }) = &lease.undo
+        && let Err(error) = apply(&leases, lease, applied, *origin)
+        && error != MoveError::Changed
     {
         eprintln!("Skipped restoring the temporary display position. {error}");
     }
+    leases.remove(&id);
+    LEASE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    let result = release();
+    preserve_origins(&leases, before, None);
+    result
 }
 
 unsafe extern "C" {
@@ -83,7 +105,7 @@ pub fn generation() -> Option<u64> {
 
 /// Read on a worker to keep WindowServer calls off the UI thread.
 pub fn snapshot() -> Option<Vec<Display>> {
-    read_displays(lease_lock().as_ref())
+    read_displays(&lease_lock())
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -123,16 +145,13 @@ pub fn move_extension(
     x: i32,
     y: i32,
 ) -> Result<Vec<Display>, MoveError> {
-    let mut lock = lease_lock();
-    let lease = lock
-        .as_mut()
-        .filter(|l| l.id == id)
-        .ok_or(MoveError::NotOwned)?;
+    let mut leases = lease_lock();
+    let lease = leases.get(&id).ok_or(MoveError::NotOwned)?;
     let index = expected
         .iter()
         .position(|d| d.id == id && d.lease_id == Some(lease.generation))
         .ok_or(MoveError::NotOwned)?;
-    let placement = apply(lease, expected, (x, y))?;
+    let placement = apply(&leases, lease, expected, (x, y))?;
     // On a user-initiated move after a change in System Settings the new
     // baseline is the external layout, never one from a previous topology.
     let origin = lease
@@ -143,7 +162,7 @@ pub fn move_extension(
             (expected[index].x as i32, expected[index].y as i32),
             |undo| undo.origin,
         );
-    lease.undo = (origin != (x, y)).then(|| Undo {
+    leases.get_mut(&id).expect("held lease lock").undo = (origin != (x, y)).then(|| Undo {
         origin,
         applied: placement.clone(),
     });
@@ -151,30 +170,104 @@ pub fn move_extension(
 }
 
 fn apply(
+    leases: &BTreeMap<u32, Lease>,
     lease: &Lease,
     expected: &[Display],
     (x, y): (i32, i32),
 ) -> Result<Vec<Display>, MoveError> {
-    let mut requested = read_displays(Some(lease)).ok_or(MoveError::Changed)?;
-    if requested != expected {
-        return Err(MoveError::Changed);
-    }
+    let mut requested = expected.to_vec();
     let moving = requested
         .iter_mut()
         .find(|d| d.id == lease.id && d.lease_id == Some(lease.generation))
         .ok_or(MoveError::NotOwned)?;
-    if (moving.x, moving.y) == (x as f32, y as f32) {
+    (moving.x, moving.y) = (x as f32, y as f32);
+    apply_origins(leases, expected, requested)
+}
+
+fn apply_origins(
+    leases: &BTreeMap<u32, Lease>,
+    expected: &[Display],
+    requested: Vec<Display>,
+) -> Result<Vec<Display>, MoveError> {
+    if !read_displays(leases).is_some_and(|live| live == expected) {
+        return Err(MoveError::Changed);
+    }
+    let mut origins = Vec::new();
+    for (previous, display) in expected.iter().zip(&requested) {
+        if (previous.x, previous.y) == (display.x, display.y) {
+            continue;
+        }
+        let lease = leases
+            .get(&display.id)
+            .filter(|lease| display.lease_id == Some(lease.generation))
+            .ok_or(MoveError::NotOwned)?;
+        origins.push(super::mover::Origin {
+            id: display.id,
+            serial: lease.serial,
+            x: display.x as i32,
+            y: display.y as i32,
+        });
+    }
+    if origins.is_empty() {
         return Ok(requested);
     }
-    (moving.x, moving.y) = (x as f32, y as f32);
     if !connected(&requested) {
         return Err(MoveError::InvalidLayout);
     }
-    super::mover::request(lease.id, lease.serial, x, y, expected)?;
+    super::mover::request(&origins, expected)?;
     // Quartz can silently normalize gaps and adjust unspecified origins.
-    read_displays(Some(lease))
+    read_displays(leases)
         .filter(|live| *live == requested)
         .ok_or(MoveError::Unconfirmed)
+}
+
+fn preserve_origins(
+    leases: &BTreeMap<u32, Lease>,
+    before: Option<Vec<Display>>,
+    added: Option<u32>,
+) {
+    let Some(before) = before else { return };
+    let Some(live) = read_displays(leases) else {
+        return;
+    };
+    let mut requested = live.clone();
+    for display in &mut requested {
+        if display.lease_id.is_some()
+            && let Some(previous) = before.iter().find(|previous| {
+                display.id == previous.id
+                    && display.lease_id == previous.lease_id
+                    && (display.width, display.height) == (previous.width, previous.height)
+            })
+        {
+            (display.x, display.y) = (previous.x, previous.y);
+        }
+    }
+    if live == requested {
+        return;
+    }
+    if !connected(&requested) {
+        // Quartz can insert a newcomer between two existing displays. Put
+        // the newcomer on a free edge to give the existing ones their space.
+        // After removal, leave Quartz's valid arrangement if an old origin
+        // requires a screen that has already been removed.
+        let Some(new) = added.and_then(|id| requested.iter().position(|d| d.id == id)) else {
+            return;
+        };
+        let Some(rightmost) = requested
+            .iter()
+            .filter(|d| d.id != requested[new].id)
+            .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
+        else {
+            return;
+        };
+        (requested[new].x, requested[new].y) = (rightmost.x + rightmost.width, rightmost.y);
+        if !connected(&requested) {
+            return;
+        }
+    }
+    if let Err(error) = apply_origins(leases, &live, requested) {
+        eprintln!("Could not preserve existing display positions. {error}");
+    }
 }
 
 // Check every rectangle independently of UI hit testing or saved preferences.

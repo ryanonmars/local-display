@@ -4,6 +4,7 @@ use super::{
     permission::{Access, Onboarding, Preferences},
     receiver::PeerSession,
 };
+use crate::session::HostProgress;
 use display_core::display::{Choice, Receiver};
 use display_platform_macos::{
     input,
@@ -18,7 +19,6 @@ use tokio::sync::watch;
 pub(super) struct RemoteReceiver {
     pub pin: [u8; 32],
     pub label: String,
-    pub name: String,
     pub addresses: Vec<SocketAddr>,
     pub profile: Receiver,
     pub choice: Choice,
@@ -38,43 +38,78 @@ impl RemoteReceiver {
     }
 }
 
-// A live switch belongs to one outgoing session only. Publish false before
-// closing so even a worker already reading the watch value sees revocation.
-struct InputGrant {
-    pin: Pin,
-    allowed: watch::Sender<bool>,
-}
-
-impl InputGrant {
-    fn set(&self, pin: Pin, allowed: bool) {
-        if pin == self.pin {
-            self.allowed.send_if_modified(|current| {
-                let changed = *current != allowed;
-                *current = allowed;
-                changed
-            });
-        }
-    }
-}
+// Revoke authorization before signaling stop, including during trust removal.
+struct InputGrant(watch::Sender<bool>);
 
 impl Drop for InputGrant {
     fn drop(&mut self) {
-        self.allowed.send_replace(false);
+        self.0.send_replace(false);
     }
+}
+
+struct HostedDisplay {
+    receiver: Option<RemoteReceiver>,
+    stop: watch::Sender<bool>,
+    input: Option<InputGrant>,
+    progress: HostProgress,
+    generation: u64,
+    restart: Option<Choice>,
+}
+
+impl HostedDisplay {
+    fn stop(&mut self) {
+        self.restart = None;
+        self.input = None;
+        self.stop.send_replace(true);
+    }
+
+    fn forget(&mut self) {
+        self.stop();
+        self.receiver = None;
+    }
+
+    fn captured(&self) -> Option<(SessionKind, DisplayMode, u32)> {
+        match self.progress {
+            HostProgress::Active {
+                kind,
+                mode,
+                display_id,
+                ..
+            } => Some((kind, mode, display_id)),
+            _ => None,
+        }
+    }
+
+    fn active(&self) -> Option<(SessionKind, DisplayMode, u32)> {
+        if *self.stop.borrow() {
+            return None;
+        }
+        self.captured()
+    }
+}
+
+type Sessions = BTreeMap<Option<Pin>, HostedDisplay>;
+
+fn current_session(
+    sessions: &mut Sessions,
+    key: Option<Pin>,
+    generation: u64,
+) -> Option<&mut HostedDisplay> {
+    sessions
+        .get_mut(&key)
+        .filter(|session| session.generation == generation)
 }
 
 pub(super) struct Hosting {
     onboarding: Onboarding,
-    host: Option<watch::Sender<bool>>,
-    input: Option<InputGrant>,
+    sessions: Sessions,
+    failures: BTreeMap<Pin, String>,
     pub(super) accessibility: bool,
-    receiver: Option<RemoteReceiver>,
-    restart: Option<Choice>,
+    pending_receiver: Option<RemoteReceiver>,
     notice: Option<String>,
-    session: Option<crate::session::HostProgress>,
     generation: u64,
     theme: display_core::config::Appearance,
-    local_mode: display_protocol::DisplayMode,
+    local_mode: DisplayMode,
 }
 
 impl Hosting {
@@ -86,10 +121,8 @@ impl Hosting {
         })
         .detach();
         cx.on_app_quit(|view, _| {
-            view.restart = None;
-            view.input = None;
-            if let Some(host) = &view.host {
-                host.send_replace(true);
+            for session in view.sessions.values_mut() {
+                session.stop();
             }
             async {}
         })
@@ -98,13 +131,11 @@ impl Hosting {
         let prefs = Preferences::from_bits(load_host_onboarding());
         Self {
             onboarding: Onboarding::new(prefs, capture_access_available()),
-            host: None,
-            input: None,
+            sessions: BTreeMap::new(),
+            failures: BTreeMap::new(),
             accessibility: input::available(),
-            receiver: None,
-            restart: None,
+            pending_receiver: None,
             notice: None,
-            session: None,
             generation: 0,
             theme: Default::default(),
             local_mode: display_core::config::Config::new("Local Display")
@@ -113,14 +144,18 @@ impl Hosting {
         }
     }
 
-    pub(super) fn set_receiver(&mut self, receiver: RemoteReceiver, cx: &mut Context<Self>) {
-        if self.host.is_none() {
-            self.receiver = Some(receiver);
-            if self.onboarding.prefs.pending.is_some() {
-                self.onboarding.prefs.pending_remote = true;
-                self.persist();
-            }
-            cx.notify();
+    pub(super) fn choose_remote(&mut self, receiver: RemoteReceiver, cx: &mut Context<Self>) {
+        if !self.can_start_peer(receiver.pin) {
+            return;
+        }
+        let kind = receiver.choice.kind;
+        self.failures.remove(&receiver.pin);
+        self.choose(kind, Some(receiver), cx);
+    }
+
+    pub(super) fn choose_local(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
+        if !self.busy() {
+            self.choose(kind, None, cx);
         }
     }
 
@@ -141,24 +176,29 @@ impl Hosting {
         if self.onboarding.prefs != before {
             self.persist();
         }
-        if !available && let Some(host) = &self.host {
-            self.input = None;
-            host.send_replace(true);
-            self.notice = Some("Screen Recording was turned off. The session is stopping.".into());
+        if !available && self.busy() {
+            for session in self.sessions.values_mut() {
+                session.stop();
+            }
+            self.notice =
+                Some("Screen Recording was turned off. Display sessions are stopping.".into());
         }
         cx.notify();
     }
 
-    pub(super) fn choose(&mut self, selection: SessionKind, cx: &mut Context<Self>) {
+    fn choose(
+        &mut self,
+        kind: SessionKind,
+        receiver: Option<RemoteReceiver>,
+        cx: &mut Context<Self>,
+    ) {
         if display_platform_macos::updater::status().installing {
             return;
         }
-        if self.host.is_some() {
-            return;
-        }
         self.notice = None;
-        self.onboarding.prefs.pending = Some(selection);
-        self.onboarding.prefs.pending_remote = self.receiver.is_some();
+        self.onboarding.prefs.pending = Some(kind);
+        self.onboarding.prefs.pending_remote = receiver.is_some();
+        self.pending_receiver = receiver;
         self.check(cx);
         self.persist();
         if self.onboarding.access() == Access::Ready {
@@ -192,18 +232,23 @@ impl Hosting {
     }
 
     fn relaunch(&mut self, cx: &mut Context<Self>) {
-        if self.host.is_none() && self.onboarding.prefs.pending.is_some() && self.persist() {
+        if !self.busy() && self.onboarding.prefs.pending.is_some() && self.persist() {
             cx.restart();
         }
         cx.notify();
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
+        self.pending_receiver = None;
+        self.clear_pending();
+        self.notice = None;
+        cx.notify();
+    }
+
+    fn clear_pending(&mut self) {
         self.onboarding.prefs.pending = None;
         self.onboarding.prefs.pending_remote = false;
-        self.notice = None;
         self.persist();
-        cx.notify();
     }
 
     fn start(&mut self, cx: &mut Context<Self>) {
@@ -211,35 +256,49 @@ impl Hosting {
         let Some(kind) = self.onboarding.prefs.pending else {
             return;
         };
-        if self.host.is_some() || self.onboarding.access() != Access::Ready {
+        if self.onboarding.access() != Access::Ready
+            || self.onboarding.prefs.pending_remote && self.pending_receiver.is_none()
+            || match &self.pending_receiver {
+                Some(peer) => !self.can_start_peer(peer.pin),
+                None => self.busy(),
+            }
+        {
             return;
         }
-        if self.onboarding.prefs.pending_remote && self.receiver.is_none() {
-            return;
-        }
-        let (send, mut progress) = watch::channel(crate::session::HostProgress::Waiting);
+        let receiver = self.pending_receiver.take();
+        self.clear_pending();
+        self.start_session(kind, receiver, cx);
+    }
+
+    fn start_session(
+        &mut self,
+        kind: SessionKind,
+        receiver: Option<RemoteReceiver>,
+        cx: &mut Context<Self>,
+    ) {
+        let key = receiver.as_ref().map(|peer| peer.pin);
+        let (send, mut progress) = watch::channel(HostProgress::Waiting);
         let (input, authorization) = watch::channel(
-            self.receiver
+            receiver
                 .as_ref()
                 .is_some_and(|peer| display_pairing::remote_input_allowed(&peer.label, peer.pin)),
         );
-        let session = match &self.receiver {
-            Some(receiver) => crate::session::open_paired_host(
-                &receiver.label,
-                receiver.pin,
-                &receiver.addresses,
-                crate::session::Request {
-                    kind,
-                    mode: receiver.profile.resolve(receiver.choice).encoded,
-                },
-                receiver
-                    .profile
-                    .resolve(receiver.choice)
-                    .workspace
-                    .map(|w| w.scale),
-                send,
-                authorization,
-            ),
+        let session = match &receiver {
+            Some(peer) => {
+                let plan = peer.profile.resolve(peer.choice);
+                crate::session::open_paired_host(
+                    &peer.label,
+                    peer.pin,
+                    &peer.addresses,
+                    crate::session::Request {
+                        kind,
+                        mode: plan.encoded,
+                    },
+                    plan.workspace.map(|w| w.scale),
+                    send,
+                    authorization,
+                )
+            }
             None => crate::session::open_local_host(
                 cx,
                 crate::session::Request {
@@ -249,97 +308,108 @@ impl Hosting {
                 send,
             ),
         };
-        match session {
-            Ok((completion, stop)) => {
-                self.host = Some(stop);
-                self.input = self.receiver.as_ref().map(|peer| InputGrant {
-                    pin: peer.pin,
-                    allowed: input,
-                });
-                self.session = Some(crate::session::HostProgress::Waiting);
-                self.generation = self.generation.wrapping_add(1);
-                let generation = self.generation;
-                cx.spawn(async move |view, cx| {
-                    while progress.changed().await.is_ok() {
-                        let state = progress.borrow_and_update().clone();
-                        if view
-                            .update(cx, |view, cx| {
-                                if view.generation == generation
-                                    && view.host.as_ref().is_some_and(|stop| !*stop.borrow())
-                                {
-                                    if matches!(state, crate::session::HostProgress::Active { .. })
-                                        && !matches!(
-                                            view.session,
-                                            Some(crate::session::HostProgress::Active { .. })
-                                        )
-                                        && let Some(peer) = &view.receiver
-                                    {
-                                        peer.remember();
-                                    }
-                                    if view
-                                        .input
-                                        .as_ref()
-                                        .is_some_and(|grant| *grant.allowed.borrow())
-                                    {
-                                        view.accessibility = input::available();
-                                    }
-                                    view.session = Some(state);
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
+        let (completion, stop) = match session {
+            Ok(session) => session,
+            Err(error) => {
+                self.record_failure(key, error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.sessions.insert(
+            key,
+            HostedDisplay {
+                receiver,
+                stop,
+                input: key.map(|_| InputGrant(input)),
+                progress: HostProgress::Waiting,
+                generation,
+                restart: None,
+            },
+        );
+        cx.spawn(async move |view, cx| {
+            while progress.changed().await.is_ok() {
+                let state = progress.borrow_and_update().clone();
+                if view
+                    .update(cx, |view, cx| {
+                        let Some(session) = current_session(&mut view.sessions, key, generation)
+                        else {
+                            return;
+                        };
+                        if *session.stop.borrow() {
+                            return;
+                        }
+                        if matches!(state, HostProgress::Active { .. })
+                            && !matches!(session.progress, HostProgress::Active { .. })
+                            && let Some(peer) = &session.receiver
                         {
-                            break;
+                            peer.remember();
+                        }
+                        if session
+                            .input
+                            .as_ref()
+                            .is_some_and(|grant| *grant.0.borrow())
+                        {
+                            view.accessibility = input::available();
+                        }
+                        session.progress = state;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn(async move |view, cx| {
+            let result = completion.await;
+            let _ = view.update(cx, |view, cx| {
+                if current_session(&mut view.sessions, key, generation).is_none() {
+                    return;
+                }
+                let mut session = view.sessions.remove(&key).expect("current session");
+                let still_trusted = key.is_none() || session.receiver.is_some();
+                // The worker has released its capture and virtual display. Reopen
+                // only this peer when its settings changed.
+                match result {
+                    Ok(Ok(())) => {
+                        if let Some(choice) = session.restart
+                            && let Some(mut peer) = session.receiver.take()
+                        {
+                            peer.choice = choice;
+                            view.choose_remote(peer, cx);
                         }
                     }
-                })
-                .detach();
-                self.onboarding.prefs.pending = None;
-                self.onboarding.prefs.pending_remote = false;
-                self.notice = None;
-                self.persist();
-                cx.spawn(async move |view, cx| {
-                    let result = completion.await;
-                    let _ = view.update(cx, |view, cx| {
-                        view.host = None;
-                        view.input = None;
-                        view.session = None;
-                        let restart = view.restart.take();
-                        match result {
-                            Ok(Ok(())) => {
-                                // Completion owns capture teardown and display removal.
-                                // Never start a second lease before that barrier.
-                                if let Some(choice) = restart
-                                    && let Some(peer) = &mut view.receiver
-                                {
-                                    peer.choice = choice;
-                                    view.choose(choice.kind, cx);
-                                    return;
-                                }
-                                if view.notice.as_deref() == Some("Disconnecting…") {
-                                    view.notice = None;
-                                }
-                            }
-                            Ok(Err(error)) => view.notice = Some(error.to_string()),
-                            Err(_) => {
-                                view.notice = Some("The display session ended unexpectedly.".into())
-                            }
-                        }
-                        view.check(cx);
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
-            Err(error) => self.notice = Some(error.to_string()),
-        }
+                    Ok(Err(error)) if still_trusted => {
+                        view.record_failure(key, error.to_string());
+                    }
+                    Err(_) if still_trusted => {
+                        view.record_failure(key, "The display session ended unexpectedly.".into());
+                    }
+                    _ => {}
+                }
+                view.check(cx);
+            });
+        })
+        .detach();
         cx.notify();
+    }
+
+    fn record_failure(&mut self, key: Option<Pin>, error: String) {
+        if let Some(pin) = key {
+            self.failures.insert(pin, error);
+        } else {
+            self.notice = Some(error);
+        }
     }
 }
 
 impl Hosting {
     pub(super) fn show_session(&self) -> bool {
-        self.host.is_some() || self.onboarding.prefs.pending.is_some() || self.notice.is_some()
+        self.sessions.contains_key(&None) || self.permission_pending() || self.notice.is_some()
     }
 
     pub(super) fn set_preferences(
@@ -366,29 +436,32 @@ impl Hosting {
         self.settings(cx);
     }
 
-    pub(super) fn clear_receiver(&mut self, cx: &mut Context<Self>) {
-        self.input = None;
-        if let Some(stop) = &self.host {
-            stop.send_replace(true);
+    pub(super) fn forget_receiver(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(&Some(pin)) {
+            session.forget();
         }
-        self.restart = None;
-        self.receiver = None;
-        self.cancel(cx);
-    }
-
-    pub(super) fn forget_receiver(&mut self, forgotten: [u8; 32], cx: &mut Context<Self>) {
+        self.failures.remove(&pin);
         if self
-            .receiver
+            .pending_receiver
             .as_ref()
-            .is_some_and(|receiver| receiver.pin == forgotten)
+            .is_some_and(|peer| peer.pin == pin)
         {
-            self.clear_receiver(cx);
+            self.cancel(cx);
         }
+        cx.notify();
     }
 
     pub(super) fn set_remote_input(&self, pin: Pin, allowed: bool) {
-        if let Some(input) = &self.input {
-            input.set(pin, allowed);
+        if let Some(grant) = self
+            .sessions
+            .get(&Some(pin))
+            .and_then(|session| session.input.as_ref())
+        {
+            grant.0.send_if_modified(|current| {
+                let changed = *current != allowed;
+                *current = allowed;
+                changed
+            });
         }
     }
 
@@ -427,134 +500,136 @@ impl Hosting {
         trusted: &BTreeMap<Pin, PairedDevice>,
         cx: &mut Context<Self>,
     ) {
-        let Some(peer) = &self.receiver else { return };
-        match trusted.get(&peer.pin) {
-            None => self.clear_receiver(cx),
-            Some(device) if !device.remote_input => self.set_remote_input(peer.pin, false),
-            Some(_) => {}
+        for (&key, session) in &mut self.sessions {
+            if let Some(pin) = key {
+                match trusted.get(&pin) {
+                    None => session.forget(),
+                    Some(device) if !device.remote_input => {
+                        if let Some(grant) = &session.input {
+                            grant.0.send_replace(false);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
         }
+        self.failures.retain(|pin, _| trusted.contains_key(pin));
+        if self
+            .pending_receiver
+            .as_ref()
+            .is_some_and(|peer| !trusted.contains_key(&peer.pin))
+        {
+            self.cancel(cx);
+        }
+        cx.notify();
     }
 
     pub(super) fn busy(&self) -> bool {
-        self.host.is_some()
+        !self.sessions.is_empty()
+    }
+
+    pub(super) fn can_start_peer(&self, pin: Pin) -> bool {
+        !self.sessions.contains_key(&None) && !self.sessions.contains_key(&Some(pin))
     }
 
     pub(super) fn permission_pending(&self) -> bool {
         self.onboarding.prefs.pending.is_some()
     }
 
-    pub(super) fn active_extension(&self) -> Option<(u32, super::Pin)> {
-        let (kind, _, id) = self.captured_display()?;
-        let receiver = self.receiver.as_ref()?;
-        (kind == SessionKind::Extend && !*self.host.as_ref()?.borrow())
-            .then_some((id, receiver.pin))
+    pub(super) fn active_extensions(&self) -> impl Iterator<Item = (u32, Pin)> + '_ {
+        self.sessions.iter().filter_map(|(&pin, session)| {
+            let (kind, _, id) = session.active()?;
+            (kind == SessionKind::Extend).then_some((id, pin?))
+        })
     }
 
-    pub(super) fn captured_display(&self) -> Option<(SessionKind, DisplayMode, u32)> {
-        match self.session.as_ref()? {
-            crate::session::HostProgress::Active {
-                kind,
-                mode,
-                display_id,
-                ..
-            } => Some((*kind, *mode, *display_id)),
-            _ => None,
-        }
+    pub(super) fn active_mirror(&self) -> Option<Pin> {
+        self.sessions.iter().find_map(|(&pin, session)| {
+            (session.active()?.0 == SessionKind::Mirror).then_some(pin?)
+        })
     }
 
-    pub(super) fn peer_session(&self, pin: [u8; 32]) -> Option<PeerSession> {
-        use crate::session::HostProgress;
+    pub(super) fn captured_displays(
+        &self,
+    ) -> impl Iterator<Item = (SessionKind, DisplayMode, u32)> + '_ {
+        self.sessions.values().filter_map(HostedDisplay::captured)
+    }
 
-        if self
-            .receiver
-            .as_ref()
-            .is_none_or(|receiver| receiver.pin != pin)
-        {
-            return None;
-        }
-        if let Some(stop) = &self.host {
-            return Some(if *stop.borrow() {
+    pub(super) fn peer_session(&self, pin: Pin) -> Option<PeerSession> {
+        if let Some(session) = self.sessions.get(&Some(pin)) {
+            return Some(if *session.stop.borrow() {
                 PeerSession::Disconnecting
             } else {
-                match &self.session {
-                    Some(HostProgress::Active {
+                match &session.progress {
+                    HostProgress::Active {
                         kind,
                         mode,
                         statistics,
                         ..
-                    }) => PeerSession::Connected {
+                    } => PeerSession::Connected {
                         kind: *kind,
                         mode: *mode,
                         statistics: Some(statistics.clone()),
                         local_is_host: true,
                     },
-                    Some(HostProgress::Interrupted) => PeerSession::Interrupted,
-                    Some(HostProgress::Starting) => PeerSession::Connecting,
-                    Some(HostProgress::Waiting) | None => PeerSession::Waiting,
+                    HostProgress::Interrupted => PeerSession::Interrupted,
+                    HostProgress::Starting => PeerSession::Connecting,
+                    HostProgress::Waiting => PeerSession::Waiting,
                 }
             });
         }
-        if self.onboarding.prefs.pending.is_none() {
-            return self.notice.clone().map(PeerSession::Failed);
-        }
-        None
+        self.failures.get(&pin).cloned().map(PeerSession::Failed)
     }
 
-    pub(super) fn stop_peer(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
-        if self
-            .receiver
-            .as_ref()
-            .is_some_and(|receiver| receiver.pin == pin)
-        {
-            self.stop(cx);
+    pub(super) fn connection_type(&self, pin: Pin) -> Option<&'static str> {
+        match &self.sessions.get(&Some(pin))?.progress {
+            HostProgress::Active { link, .. } => Some(*link),
+            _ => None,
         }
     }
 
-    pub(super) fn dismiss_peer_error(&mut self, pin: [u8; 32], cx: &mut Context<Self>) {
-        if matches!(self.peer_session(pin), Some(PeerSession::Failed(_))) {
-            self.notice = None;
+    pub(super) fn stop_peer(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if let Some(session) = self.sessions.get_mut(&Some(pin)) {
+            session.stop();
             cx.notify();
         }
     }
 
-    pub(super) fn displayed(&self) -> Option<&RemoteReceiver> {
-        self.captured_display()?;
-        if *self.host.as_ref()?.borrow() {
-            return None;
+    pub(super) fn dismiss_peer_error(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if self.failures.remove(&pin).is_some() {
+            cx.notify();
         }
-        self.receiver.as_ref()
+    }
+
+    pub(super) fn displayed(&self, pin: Pin) -> Option<&RemoteReceiver> {
+        let session = self.sessions.get(&Some(pin))?;
+        session.active()?;
+        session.receiver.as_ref()
     }
 
     pub(super) fn reconfigure(
         &mut self,
-        pin: super::Pin,
+        pin: Pin,
         choice: Choice,
         defaults: Choice,
         cx: &mut Context<Self>,
     ) {
-        let Some(peer) = self.displayed().filter(|peer| peer.pin == pin) else {
+        let Some(session) = self.sessions.get_mut(&Some(pin)) else {
             return;
         };
-        let unchanged = peer.profile.resolve(choice) == peer.profile.resolve(peer.choice);
-        if let Some(receiver) = &mut self.receiver {
-            receiver.defaults = defaults;
-            if unchanged {
-                receiver.choice = choice;
-                receiver.remember();
-                cx.notify();
-                return;
-            }
+        if session.active().is_none() {
+            return;
         }
-        self.stop(cx);
-        self.restart = Some(choice);
-    }
-
-    fn stop(&mut self, cx: &mut Context<Self>) {
-        self.restart = None;
-        self.input = None;
-        if let Some(stop) = &self.host {
-            stop.send_replace(true);
-            self.notice = Some("Disconnecting…".into());
+        let Some(peer) = &mut session.receiver else {
+            return;
+        };
+        peer.defaults = defaults;
+        if peer.profile.resolve(choice) == peer.profile.resolve(peer.choice) {
+            peer.choice = choice;
+            peer.remember();
+        } else {
+            session.stop();
+            session.restart = Some(choice);
         }
         cx.notify();
     }
@@ -564,15 +639,10 @@ impl Render for Hosting {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.theme, window.appearance());
         let mut section = design::panel(p);
-        let name = self
-            .receiver
-            .as_ref()
-            .map_or("This Mac", |receiver| receiver.name.as_str())
-            .to_owned();
         let mut actions = div().flex().flex_wrap().gap_2().items_center();
-        if self.host.is_some() {
-            let (state, copy, tone) = match self.session.as_ref() {
-                Some(crate::session::HostProgress::Active { kind, mode, .. }) => {
+        if let Some(session) = self.sessions.get(&None) {
+            let (state, copy, tone) = match &session.progress {
+                HostProgress::Active { kind, mode, .. } => {
                     let label = if *kind == SessionKind::Extend {
                         "Extended display"
                     } else {
@@ -589,12 +659,12 @@ impl Render for Hosting {
                         p.success,
                     )
                 }
-                Some(crate::session::HostProgress::Interrupted) => (
+                HostProgress::Interrupted => (
                     "Ready to reconnect",
                     "Waiting for the receiver to return.".into(),
                     p.warning,
                 ),
-                Some(crate::session::HostProgress::Starting) => (
+                HostProgress::Starting => (
                     "Connecting",
                     "Preparing the requested display.".into(),
                     p.accent,
@@ -605,24 +675,35 @@ impl Render for Hosting {
                     p.accent,
                 ),
             };
+            let stopping = *session.stop.borrow();
             section = section
                 .child(
                     div()
                         .flex()
                         .justify_between()
                         .gap_2()
-                        .child(design::heading(name))
-                        .child(design::status(state, tone)),
+                        .child(design::heading("This Mac"))
+                        .child(design::status(
+                            if stopping { "Disconnecting" } else { state },
+                            tone,
+                        )),
                 )
                 .child(design::detail(copy, p))
-                .child(actions.child(design::button(
-                    "stop-host",
-                    "Disconnect",
-                    p,
-                    Button::Secondary,
-                    cx,
-                    |view, _, cx| view.stop(cx),
-                )));
+                .when(!stopping, |section| {
+                    section.child(actions.child(design::button(
+                        "stop-host",
+                        "Disconnect",
+                        p,
+                        Button::Secondary,
+                        cx,
+                        |view, _, cx| {
+                            if let Some(session) = view.sessions.get_mut(&None) {
+                                session.stop();
+                                cx.notify();
+                            }
+                        },
+                    )))
+                });
         } else if let Some(kind) = self.onboarding.prefs.pending {
             let (title, message) = match self.onboarding.access() {
                 Access::Explain => {
@@ -677,7 +758,7 @@ impl Render for Hosting {
                     )
                 }
                 Access::Ready
-                    if self.onboarding.prefs.pending_remote && self.receiver.is_none() =>
+                    if self.onboarding.prefs.pending_remote && self.pending_receiver.is_none() =>
                 {
                     (
                         "Resume hosting",
@@ -736,23 +817,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn input_changes_are_scoped_to_the_selected_session_and_revoke_on_drop() {
-        let (allowed, mut receiver) = watch::channel(false);
-        let grant = InputGrant {
-            pin: [1; 32],
-            allowed,
-        };
-        grant.set([2; 32], true);
-        assert!(!*receiver.borrow_and_update());
-        grant.set([1; 32], true);
-        assert!(*receiver.borrow_and_update());
-        grant.set([2; 32], false);
-        assert!(*receiver.borrow_and_update());
-        grant.set([1; 32], false);
-        assert!(!*receiver.borrow_and_update());
-        grant.set([1; 32], true);
-        drop(grant);
-        assert!(!*receiver.borrow());
-        assert!(receiver.has_changed().is_err());
+    fn stopping_one_peer_revokes_only_its_input_and_preserves_the_other_session() {
+        fn session(
+            generation: u64,
+        ) -> (HostedDisplay, watch::Receiver<bool>, watch::Receiver<bool>) {
+            let (stop, stopped) = watch::channel(false);
+            let (grant, allowed) = watch::channel(true);
+            (
+                HostedDisplay {
+                    receiver: None,
+                    stop,
+                    input: Some(InputGrant(grant)),
+                    progress: HostProgress::Waiting,
+                    generation,
+                    restart: None,
+                },
+                stopped,
+                allowed,
+            )
+        }
+
+        let a = Some([1; 32]);
+        let b = Some([2; 32]);
+        let (first, first_stopped, first_allowed) = session(1);
+        let (second, second_stopped, second_allowed) = session(2);
+        let mut sessions = BTreeMap::from([(a, first), (b, second)]);
+        assert!(current_session(&mut sessions, a, 2).is_none());
+        current_session(&mut sessions, a, 1).unwrap().stop();
+        sessions.remove(&a);
+        assert!(*first_stopped.borrow());
+        assert!(!*first_allowed.borrow());
+        assert!(!*second_stopped.borrow());
+        assert!(*second_allowed.borrow());
+        assert!(current_session(&mut sessions, b, 2).is_some());
+        let (replacement, _, _) = session(3);
+        sessions.insert(a, replacement);
+        assert!(current_session(&mut sessions, a, 1).is_none());
     }
 }

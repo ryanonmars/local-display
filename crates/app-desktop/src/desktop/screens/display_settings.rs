@@ -50,8 +50,8 @@ impl Desktop {
                 .then_some("This session ended. Reconnect from Displays.")
         } else if !self.available.get(&pin).is_some_and(|d| d.can_receive) {
             Some("This display is unavailable.")
-        } else if self.session_busy(cx) {
-            Some("Disconnect the current display before sharing again.")
+        } else if !self.can_connect_peer(pin, cx) {
+            Some("This display is busy.")
         } else {
             None
         };
@@ -91,7 +91,7 @@ impl Desktop {
                 let active = peer.resolve(c);
                 let m = active.encoded;
                 let label = if let Some((w, h)) = self
-                    .current_workspace()
+                    .current_workspace(pin, cx)
                     .filter(|_| active.workspace.is_some())
                 {
                     format!(

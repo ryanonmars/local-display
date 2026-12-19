@@ -86,7 +86,7 @@ impl Desktop {
                         .gap_1()
                         .when(needs_access, |actions| {
                             actions.child(button(
-                                "open-accessibility",
+                                session_rows::device_id("open-accessibility", pin),
                                 "Settings…",
                                 p,
                                 Button::Secondary,
@@ -95,11 +95,7 @@ impl Desktop {
                             ))
                         })
                         .child(button(
-                            if allowed {
-                                "disable-remote-input"
-                            } else {
-                                "allow-remote-input"
-                            },
+                            session_rows::device_id("remote-input", pin),
                             if allowed { "Disable" } else { "Allow" },
                             p,
                             Button::Secondary,

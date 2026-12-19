@@ -8,10 +8,10 @@ use std::{
     fs::{File, OpenOptions},
     os::unix::fs::OpenOptionsExt,
     ptr::{self, NonNull},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex, Weak},
 };
 
-static LEASE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PROCESS_LEASE: Mutex<Weak<File>> = Mutex::new(Weak::new());
 const ACTIVATION_TIMEOUT: c_int = 5;
 
 #[repr(C)]
@@ -35,7 +35,8 @@ unsafe extern "C" {
         height: u32,
         refresh_hz: u32,
         scale: u32,
-        serial: u32,
+        base_serial: u32,
+        serial_out: *mut u32,
         info: *mut DisplayObservation,
         owner_out: *mut *mut c_void,
     ) -> c_int;
@@ -134,7 +135,7 @@ impl fmt::Display for VirtualDisplayError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(match self {
             Self::UnsupportedMode => "unsupported virtual display mode",
-            Self::LeaseActive => "a Local Display session is already using a display lease",
+            Self::LeaseActive => "another Local Display process is using the display lease",
             Self::Unavailable => "CoreGraphics virtual-display API is unavailable",
             Self::CreationFailed => "CoreGraphics could not create the virtual display",
             Self::ActivationTimeout => "CoreGraphics did not report an active virtual display",
@@ -156,7 +157,7 @@ impl Error for VirtualDisplayError {}
 #[derive(Debug)]
 pub struct VirtualDisplay {
     // Keep the cross-process lease until after verified native removal.
-    _lease: File,
+    _lease: Arc<File>,
     owner: Option<NonNull<c_void>>,
     info: DisplayObservation,
 }
@@ -182,11 +183,17 @@ impl VirtualDisplay {
             return Err(VirtualDisplayError::UnsupportedMode);
         }
         let lease = lock_display()?;
-        if LEASE_ACTIVE.swap(true, Ordering::AcqRel) {
-            return Err(VirtualDisplayError::LeaseActive);
-        }
+        crate::display_topology::create_lease(|| Self::create_locked(mode, scale, lease))
+    }
+
+    fn create_locked(
+        mode: DisplayMode,
+        scale: u32,
+        lease: Arc<File>,
+    ) -> Result<(u32, u32, Self), VirtualDisplayError> {
         let mut info = DisplayObservation::default();
         let mut owner = ptr::null_mut();
+        let mut serial = 0;
         let mut create = || {
             // SAFETY: The output pointers are writable for the full call. The native
             // function returns one retained owner on success and null on failure.
@@ -197,6 +204,7 @@ impl VirtualDisplay {
                     mode.refresh_hz,
                     scale,
                     mode.serial(scale),
+                    &mut serial,
                     &mut info,
                     &mut owner,
                 )
@@ -210,15 +218,15 @@ impl VirtualDisplay {
             status = create();
         }
         if let (0, Some(owner)) = (status, NonNull::new(owner)) {
-            crate::display_topology::register_lease(info.display_id, mode.serial(scale));
-            return Ok(Self {
-                _lease: lease,
-                owner: Some(owner),
-                info,
-            });
-        }
-        if status != 4 {
-            LEASE_ACTIVE.store(false, Ordering::Release);
+            return Ok((
+                info.display_id,
+                serial,
+                Self {
+                    _lease: lease,
+                    owner: Some(owner),
+                    info,
+                },
+            ));
         }
         Err(match status {
             1 => VirtualDisplayError::Unavailable,
@@ -253,17 +261,17 @@ impl VirtualDisplay {
         let Some(owner) = self.owner.take() else {
             return Ok(());
         };
-        crate::display_topology::retire_lease(self.info.display_id);
-        // SAFETY: Taking ownership consumes the native reference exactly once.
-        unsafe { display_virtual_release(owner.as_ptr()) };
-        // SAFETY: This function reads public WindowServer topology using a value ID.
-        if unsafe { display_virtual_wait_removed(self.info.display_id) } {
-            LEASE_ACTIVE.store(false, Ordering::Release);
-            return Ok(());
-        }
-        // Keep the lease reserved after a timeout. Starting another display in
-        // this process could reuse the same native display identity.
-        Err(VirtualDisplayError::CleanupTimeout)
+        crate::display_topology::retire_lease(self.info.display_id, || {
+            // SAFETY: Taking ownership consumes the native reference exactly once.
+            unsafe { display_virtual_release(owner.as_ptr()) };
+            // SAFETY: This function reads public WindowServer topology using a value ID.
+            if unsafe { display_virtual_wait_removed(self.info.display_id) } {
+                Ok(())
+            } else {
+                // Native creation excludes serials still registered with WindowServer.
+                Err(VirtualDisplayError::CleanupTimeout)
+            }
+        })
     }
 }
 
@@ -277,7 +285,13 @@ impl Drop for VirtualDisplay {
 
 // Per-user advisory lock across the app and native probes. Never truncate
 // or unlink it. The kernel releases the lock even on abnormal exit.
-fn lock_display() -> Result<File, VirtualDisplayError> {
+fn lock_display() -> Result<Arc<File>, VirtualDisplayError> {
+    let mut process = PROCESS_LEASE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(lease) = process.upgrade() {
+        return Ok(lease);
+    }
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -290,6 +304,8 @@ fn lock_display() -> Result<File, VirtualDisplayError> {
         std::fs::TryLockError::WouldBlock => VirtualDisplayError::LeaseActive,
         std::fs::TryLockError::Error(_) => VirtualDisplayError::Unavailable,
     })?;
+    let file = Arc::new(file);
+    *process = Arc::downgrade(&file);
     Ok(file)
 }
 

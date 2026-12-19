@@ -3,6 +3,7 @@
 //! Keep the owner and capture in place. Isolate only the Quartz transaction.
 use super::{Display, MoveError, placement::connected, snapshot};
 use std::{
+    collections::BTreeMap,
     io::{Read, Write},
     os::{fd::OwnedFd, unix::net::UnixStream},
     process::{Command, Stdio},
@@ -17,7 +18,15 @@ const LIMIT: Duration = Duration::from_secs(2);
 
 unsafe extern "C" {
     fn ld_move_parent() -> bool;
-    fn ld_move_extension(display: u32, serial: u32, x: i32, y: i32) -> i32;
+    fn ld_move_extensions(origins: *const Origin, count: u32) -> i32;
+}
+
+#[repr(C)]
+pub(super) struct Origin {
+    pub id: u32,
+    pub serial: u32,
+    pub x: i32,
+    pub y: i32,
 }
 
 // Match the whole desktop immediately before committing. Pixel mode and
@@ -37,16 +46,13 @@ fn geometry(displays: &[Display]) -> Vec<u8> {
     bytes
 }
 
-pub(super) fn request(
-    id: u32,
-    serial: u32,
-    x: i32,
-    y: i32,
-    expected: &[Display],
-) -> Result<(), MoveError> {
+pub(super) fn request(origins: &[Origin], expected: &[Display]) -> Result<(), MoveError> {
     let mut packet = Vec::new();
-    for field in [id, serial, x as u32, y as u32] {
-        packet.extend(field.to_le_bytes());
+    packet.extend((origins.len() as u32).to_le_bytes());
+    for Origin { id, serial, x, y } in origins {
+        for field in [*id, *serial, *x as u32, *y as u32] {
+            packet.extend(field.to_le_bytes());
+        }
     }
     packet.extend(geometry(expected));
     let [status] = exchange(HELPER, &packet)?;
@@ -61,27 +67,28 @@ pub(super) fn request(
 // the current mode from a fresh instance of this executable in that case.
 // Only reuse that result until the display configuration changes.
 pub(crate) fn current_mode(id: u32) -> Option<(u32, u32, u32)> {
-    struct Cached {
-        id: u32,
-        generation: u64,
-        mode: (u32, u32, u32),
+    struct ModeCache {
+        generation: Option<u64>,
+        modes: BTreeMap<u32, (u32, u32, u32)>,
     }
-    static LAST: Mutex<Option<Cached>> = Mutex::new(None);
-    let mut last = LAST.lock().ok()?;
+    static CACHE: Mutex<ModeCache> = Mutex::new(ModeCache {
+        generation: None,
+        modes: BTreeMap::new(),
+    });
+    let mut cache = CACHE.lock().ok()?;
     let generation = super::generation();
-    if let Some(saved) = &*last
-        && saved.id == id
-        && Some(saved.generation) == generation
-    {
-        return Some(saved.mode);
+    if cache.generation != generation {
+        cache.modes.clear();
+        cache.generation = generation;
+    }
+    if let Some(mode) = cache.modes.get(&id) {
+        return Some(*mode);
     }
     let [w, h, hz] = exchange(MODE_HELPER, &id.to_le_bytes()).ok()?;
     let mode = (w, h, hz);
-    *last = generation.map(|generation| Cached {
-        id,
-        generation,
-        mode,
-    });
+    if generation.is_some() {
+        cache.modes.insert(id, mode);
+    }
     Some(mode)
 }
 
@@ -170,7 +177,23 @@ fn move_requested() -> Option<i32> {
         input.read_exact(&mut bytes).ok()?;
         Some(u32::from_le_bytes(bytes))
     };
-    let (id, serial, x, y) = (field()?, field()?, field()? as i32, field()? as i32);
+    let count = field()?;
+    if !(1..64).contains(&count) {
+        return None;
+    }
+    let origins = (0..count)
+        .map(|_| {
+            Some(Origin {
+                id: field()?,
+                serial: field()?,
+                x: field()? as i32,
+                y: field()? as i32,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    if !origins.windows(2).all(|pair| pair[0].id < pair[1].id) {
+        return None;
+    }
     let mut displays = snapshot()?;
     let live = geometry(&displays);
     let mut expected = Vec::new();
@@ -181,12 +204,14 @@ fn move_requested() -> Option<i32> {
     if live != expected || displays.iter().any(|display| display.mirrors.is_some()) {
         return None;
     }
-    let moving = displays.iter_mut().find(|d| d.id == id && !d.main)?;
-    (moving.x, moving.y) = (x as f32, y as f32);
+    for origin in &origins {
+        let moving = displays.iter_mut().find(|d| d.id == origin.id && !d.main)?;
+        (moving.x, moving.y) = (origin.x as f32, origin.y as f32);
+    }
     if !connected(&displays) {
         return None;
     }
-    // SAFETY: Only scalar values cross this boundary. Native code also checks
-    // current parent, active status, monitor type and the exact lease serial.
-    Some(unsafe { ld_move_extension(id, serial, x, y) })
+    // SAFETY: The native bridge borrows a C-layout array for this call and
+    // checks the parent, active status, monitor type and each lease serial.
+    Some(unsafe { ld_move_extensions(origins.as_ptr(), count) })
 }

@@ -38,8 +38,12 @@ bool ld_input_local_drag(void) {
 bool ld_input_post(CGEventSourceRef source, CGDirectDisplayID display, CGPoint point,
                    uint8_t kind, bool right, uint8_t clicks, int32_t dx, int32_t dy) {
     CGRect bounds;
-    if (!source || !ld_input_bounds(display, &bounds) || !CGRectContainsPoint(bounds, point)
-        || !CGPreflightPostEventAccess()) return false;
+    if (!source || !CGPreflightPostEventAccess()) return false;
+    if (!ld_input_bounds(display, &bounds) || !CGRectContainsPoint(bounds, point)) {
+        // Only a release of an existing synthetic press may outlive its
+        // assigned display. Release in place if WindowServer removed it.
+        if (kind != 2 || !ld_input_cursor(&point)) return false;
+    }
     CGEventRef event;
     if (kind == 4) {
         event = CGEventCreateScrollWheelEvent2(source, kCGScrollEventUnitPixel, 2, dy, dx, 0);

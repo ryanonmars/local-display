@@ -1,30 +1,38 @@
-use super::{Desktop, receiver::PeerSession};
+use super::{Desktop, Pin, receiver::PeerSession};
 use display_protocol::{DisplayMode, PathStatistics, Presentation, SessionKind, SessionStatistics};
 use gpui::Context;
 use std::fmt::Write;
 
 impl Desktop {
-    pub(super) fn record_latest_report(&mut self, cx: &Context<Self>) {
-        if self.preview.is_some() {
-            return;
+    fn peer_report(&self, pin: Pin, cx: &Context<Self>) -> Option<String> {
+        let PeerSession::Connected {
+            kind,
+            mode,
+            statistics: Some(statistics),
+            local_is_host,
+        } = self.peer_session(pin, cx)?
+        else {
+            return None;
+        };
+        statistics.summary()?;
+        Some(session_report(kind, mode, *statistics, local_is_host))
+    }
+
+    pub(super) fn copy_peer_report(&mut self, pin: Pin, cx: &mut Context<Self>) {
+        if let Some(report) = self.peer_report(pin, cx) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(report));
+            self.notice = Some(("Session report copied.".into(), false));
+            cx.notify();
         }
-        if let Some(report) = self
-            .destination
-            .into_iter()
-            .chain(self.trusted.keys().copied())
-            .find_map(|pin| {
-                let PeerSession::Connected {
-                    kind,
-                    mode,
-                    statistics: Some(statistics),
-                    local_is_host,
-                } = self.peer_session(pin, cx)?
-                else {
-                    return None;
-                };
-                statistics.summary()?;
-                Some(session_report(kind, mode, *statistics, local_is_host))
-            })
+    }
+
+    pub(super) fn record_latest_report(&mut self, cx: &Context<Self>) {
+        if self.preview.is_none()
+            && let Some(report) = self
+                .destination
+                .into_iter()
+                .chain(self.trusted.keys().copied())
+                .find_map(|pin| self.peer_report(pin, cx))
         {
             self.latest_report = Some(report);
         }

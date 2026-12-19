@@ -5,6 +5,10 @@ use display_protocol::input::{Event, Position};
 use std::{
     ffi::c_void,
     ptr::NonNull,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -176,6 +180,11 @@ impl Motion {
         Some((previous.held?, previous.cursor(bounds)?))
     }
 
+    fn release_point(&mut self, display: u32) -> Option<(Press, Point)> {
+        let (last_bounds, _, _) = self.last?;
+        self.cancel(Bounds::read(display).unwrap_or(last_bounds))
+    }
+
     fn apply(
         &mut self,
         event: Event,
@@ -304,14 +313,53 @@ impl Drop for Quartz {
 }
 
 pub struct Pointer {
+    id: u64,
+    last_event: u64,
     quartz: Quartz,
     encoded: (u32, u32),
     motion: Motion,
 }
 
+// macOS has one system pointer. All sessions may use it, but a press must
+// finish on its owning session before another receiver can steer it.
+#[derive(Default)]
+struct PointerRouting {
+    last_event: u64,
+    drag_owner: Option<u64>,
+}
+
+impl PointerRouting {
+    fn permits(&self, id: u64) -> bool {
+        self.drag_owner.is_none_or(|owner| owner == id)
+    }
+
+    fn posted(&mut self, id: u64, kind: Kind) {
+        self.last_event = self.last_event.wrapping_add(1);
+        match kind {
+            Kind::Down => self.drag_owner = Some(id),
+            Kind::Up => self.drag_owner = None,
+            _ => {}
+        }
+    }
+
+    fn release(&mut self, id: u64) {
+        if self.drag_owner == Some(id) {
+            self.drag_owner = None;
+        }
+    }
+}
+
+static NEXT_POINTER: AtomicU64 = AtomicU64::new(1);
+static ROUTING: Mutex<PointerRouting> = Mutex::new(PointerRouting {
+    last_event: 0,
+    drag_owner: None,
+});
+
 impl Pointer {
     pub fn new(display_id: u32, encoded_width: u32, encoded_height: u32) -> Self {
         Self {
+            id: NEXT_POINTER.fetch_add(1, Ordering::Relaxed),
+            last_event: 0,
             quartz: Quartz {
                 source: None,
                 display: display_id,
@@ -324,21 +372,30 @@ impl Pointer {
     /// Returns false if the session must stop accepting input. No frame,
     /// decoder or AppKit main queue work is needed on the injection path.
     pub fn apply(&mut self, event: Event) -> bool {
+        let mut routing = ROUTING.lock().unwrap_or_else(|error| error.into_inner());
         // SAFETY: A scalar hardware state query. Give a local drag priority.
         if matches!(event, Event::Reset)
             || (self.motion.held.is_none() && unsafe { ld_input_local_drag() })
         {
-            self.release();
+            self.release_pointer(&mut routing);
             return true;
         }
-        let posted = self.dispatch(event).unwrap_or(false);
+        if !routing.permits(self.id) {
+            return true;
+        }
+        // A different receiver's event invalidates cached relative motion.
+        if self.last_event != routing.last_event {
+            self.motion = Motion::default();
+        }
+        let posted = self.dispatch(event, &mut routing).unwrap_or(false);
+        self.last_event = routing.last_event;
         if !posted {
-            self.release();
+            self.release_pointer(&mut routing);
         }
         posted
     }
 
-    fn dispatch(&mut self, event: Event) -> Option<bool> {
+    fn dispatch(&mut self, event: Event, routing: &mut PointerRouting) -> Option<bool> {
         let bounds = Bounds::read(self.quartz.display)?;
         let cursor = self.motion.cursor(bounds).or_else(Point::cursor)?;
         Some(self.motion.apply(
@@ -346,17 +403,28 @@ impl Pointer {
             self.encoded,
             bounds,
             cursor,
-            |kind, point, press, delta| self.quartz.post(kind, point, press, delta),
+            |kind, point, press, delta| {
+                let posted = self.quartz.post(kind, point, press, delta);
+                if posted {
+                    routing.posted(self.id, kind);
+                }
+                posted
+            },
         ))
     }
 
     pub fn release(&mut self) {
-        if self.motion.held.is_some()
-            && let Some(bounds) = Bounds::read(self.quartz.display)
-            && let Some((press, point)) = self.motion.cancel(bounds)
+        self.release_pointer(&mut ROUTING.lock().unwrap_or_else(|error| error.into_inner()));
+    }
+
+    fn release_pointer(&mut self, routing: &mut PointerRouting) {
+        if routing.drag_owner == Some(self.id)
+            && let Some((press, point)) = self.motion.release_point(self.quartz.display)
+            && self.quartz.post(Kind::Up, point, press, Point::default())
         {
-            self.quartz.post(Kind::Up, point, press, Point::default());
+            routing.posted(self.id, Kind::Up);
         }
+        routing.release(self.id);
         self.motion = Motion::default();
         // Discard the private state table before any subsequent grant,
         // even if the OS no longer permitted posting the final mouse-up.
@@ -538,6 +606,25 @@ mod tests {
             |kind, _, press, _| kind == Kind::Up && press.right
         ));
         assert_eq!(state.cancel(SCREEN), None);
+    }
+
+    #[test]
+    fn one_receiver_cannot_steer_or_release_another_receivers_drag() {
+        let mut routing = PointerRouting::default();
+        assert!(routing.permits(10) && routing.permits(20));
+        routing.posted(10, Kind::Down);
+        assert!(routing.permits(10));
+        assert!(!routing.permits(20));
+        let last_event = routing.last_event;
+        routing.release(20);
+        assert!(!routing.permits(20));
+        assert_eq!(routing.last_event, last_event);
+        routing.posted(10, Kind::Up);
+        assert!(routing.permits(20));
+        assert_ne!(routing.last_event, last_event);
+        routing.posted(20, Kind::Down);
+        routing.release(20);
+        assert!(routing.permits(10));
     }
 
     #[test]

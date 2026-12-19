@@ -2,10 +2,12 @@
 
 mod mover;
 mod placement;
+use std::collections::BTreeMap;
+
 pub(crate) use mover::current_mode;
 pub use mover::run_move_helper;
 pub use placement::{MoveError, generation, move_extension, snapshot};
-pub(crate) use placement::{register_lease, retire_lease};
+pub(crate) use placement::{create_lease, retire_lease};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
@@ -33,6 +35,11 @@ pub struct Display {
 impl Display {
     pub fn is_built_in(&self) -> bool {
         self.stable_id.is_some_and(|id| id >> 96 == 1)
+    }
+
+    pub fn is_local_extension(&self) -> bool {
+        self.stable_id
+            .is_some_and(|id| id >> 32 == 0xf405_0000_0001)
     }
 }
 
@@ -67,7 +74,7 @@ pub fn open_display_settings() -> bool {
     unsafe { ld_open_display_settings() }
 }
 
-fn read_displays(lease: Option<&placement::Lease>) -> Option<Vec<Display>> {
+fn read_displays(leases: &BTreeMap<u32, placement::Lease>) -> Option<Vec<Display>> {
     let mut entries = [NativeDisplay::default(); 64];
     // SAFETY: The writable buffer holds the stated number of C-layout entries.
     let count = unsafe { ld_display_topology(entries.as_mut_ptr(), entries.len() as u32) };
@@ -76,11 +83,11 @@ fn read_displays(lease: Option<&placement::Lease>) -> Option<Vec<Display>> {
         return None;
     }
     let mut displays = observations(entries);
-    if let Some(lease) = lease
-        && entries.iter().all(|entry| entry.independent)
-    {
+    if !leases.is_empty() && entries.iter().all(|entry| entry.independent) {
         for (entry, display) in entries.iter().zip(&mut displays) {
-            display.lease_id = lease.editable_generation(entry);
+            display.lease_id = leases
+                .get(&entry.id)
+                .and_then(|lease| lease.editable_generation(entry));
             if display.lease_id.is_some()
                 && display.pixel_width == 0
                 && let Some((width, height, rate)) = current_mode(display.id)

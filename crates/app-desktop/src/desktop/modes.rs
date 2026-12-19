@@ -109,9 +109,9 @@ impl Desktop {
     }
 
     #[cfg(target_os = "macos")]
-    pub(super) fn open_display_settings(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn open_display_settings(&mut self, pin: Pin, cx: &mut Context<Self>) {
         let Some(host) = self.hosting() else { return };
-        let Some(peer) = host.read(cx).displayed() else {
+        let Some(peer) = host.read(cx).displayed(pin) else {
             return;
         };
         self.modes.receiver = peer.profile;
@@ -123,8 +123,8 @@ impl Desktop {
 
     pub(super) fn display_settings_active(&self, pin: Pin, cx: &Context<Self>) -> bool {
         #[cfg(target_os = "macos")]
-        if let Some(peer) = self.hosting().and_then(|host| host.read(cx).displayed()) {
-            return peer.pin == pin && Some(peer.choice) == self.modes.active;
+        if let Some(peer) = self.hosting().and_then(|host| host.read(cx).displayed(pin)) {
+            return Some(peer.choice) == self.modes.active;
         }
         let _ = (pin, cx);
         false
@@ -146,8 +146,6 @@ impl Desktop {
                 });
             }
             self.dialog = None;
-            self.page = super::Page::Displays;
-            self.destination = Some(pin);
             cx.notify();
         } else {
             self.connect(pin, cx);

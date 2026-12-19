@@ -133,8 +133,8 @@ pub(super) fn select(view: &mut Desktop, index: usize) {
     view.pair_candidate = None;
     view.page = Page::Displays;
     view.advanced = false;
-    view.show_statistics = false;
-    view.receive_session = false;
+    view.show_statistics.clear();
+    view.show_stat_details.clear();
     view.kind = view.config.default_kind;
     view.mode = view.config.default_mode;
     view.destination = None;

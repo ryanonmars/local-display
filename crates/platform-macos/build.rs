@@ -12,6 +12,7 @@ fn main() {
         "native/virtual_display.m",
         "native/video_probe.m",
         "native/metal_probe.m",
+        "native/network_path.m",
         "native/stream.m",
         "native/permissions.m",
         "native/receiver_view.m",
@@ -64,6 +65,7 @@ fn main() {
         "Network",
         "QuartzCore",
         "ScreenCaptureKit",
+        "SystemConfiguration",
         "VideoToolbox",
     ] {
         println!("cargo:rustc-link-lib=framework={framework}");

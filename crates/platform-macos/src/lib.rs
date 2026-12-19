@@ -12,12 +12,40 @@ pub mod virtual_display;
 use core_foundation::base::TCFType;
 use core_video::pixel_buffer::{CVPixelBuffer, CVPixelBufferRef};
 use std::ffi::c_int;
+use std::net::IpAddr;
 use std::ptr;
 
 unsafe extern "C" {
+    fn ld_network_path(bytes: *const u8, length: usize) -> c_int;
     fn ld_prefers_reduced_motion() -> bool;
     fn ld_capture_probe(display_id: u32, width: u32, height: u32, seconds: u32) -> c_int;
     fn display_probe_h264(render: bool, output: *mut CVPixelBufferRef) -> c_int;
+}
+
+/// Describe the Mac interface matching the local address of an active session.
+pub fn connection_type(address: IpAddr) -> &'static str {
+    let address = address.to_canonical();
+    if address.is_loopback() {
+        return "This Mac";
+    }
+    let ipv4;
+    let ipv6;
+    let bytes: &[u8] = match address {
+        IpAddr::V4(address) => {
+            ipv4 = address.octets();
+            &ipv4
+        }
+        IpAddr::V6(address) => {
+            ipv6 = address.octets();
+            &ipv6
+        }
+    };
+    // SAFETY: The native call reads the supplied 4 or 16 bytes synchronously.
+    match unsafe { ld_network_path(bytes.as_ptr(), bytes.len()) } {
+        1 => "Wi-Fi",
+        2 => "Wired",
+        _ => "Local network",
+    }
 }
 
 /// Read the system accessibility preference on the desktop thread.

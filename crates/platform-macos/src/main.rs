@@ -21,6 +21,11 @@ fn main() -> ExitCode {
             verify_placement();
             ExitCode::SUCCESS
         }
+        #[cfg(target_os = "macos")]
+        [command] if command == "verify-multiple-displays" => {
+            verify_multiple_displays();
+            ExitCode::SUCCESS
+        }
         [command] if command == "virtual-display" => virtual_display(1280, 720, 60, 0),
         [command, hold, seconds] if command == "virtual-display" && hold == "--hold-seconds" => {
             match seconds.parse::<u32>() {
@@ -63,7 +68,7 @@ fn main() -> ExitCode {
 
 fn usage() -> ExitCode {
     eprintln!(
-        "Usage: macos-probe virtual-display [--mode WIDTH HEIGHT HZ | --hold-seconds 1..60]\n       macos-probe window-on-display ID [--hold-seconds 1..60]\n       macos-probe inspect-display ID\n       macos-probe verify-placement\n       macos-probe h264 [--render] | capture-access"
+        "Usage: macos-probe virtual-display [--mode WIDTH HEIGHT HZ | --hold-seconds 1..60]\n       macos-probe window-on-display ID [--hold-seconds 1..60]\n       macos-probe inspect-display ID\n       macos-probe verify-placement | verify-multiple-displays\n       macos-probe h264 [--render] | capture-access"
     );
     ExitCode::from(2)
 }
@@ -273,4 +278,74 @@ fn verify_placement() {
     move_extension(&current, next.id(), right, 55).expect("move after reconnect");
     next.close().expect("release second lease");
     assert_eq!(snapshot().unwrap(), baseline);
+}
+
+#[cfg(target_os = "macos")]
+fn verify_multiple_displays() {
+    use display_platform_macos::display_topology::{Display, MoveError, move_extension, snapshot};
+
+    let baseline = snapshot().expect("physical topology");
+    assert_eq!(baseline.len(), 1, "requires one physical display");
+    let first = VirtualDisplay::create(1280, 720, 60).expect("create first display");
+    let first_id = first.id();
+    let original = snapshot().expect("topology with first extension");
+    let second = VirtualDisplay::create(1280, 720, 60).expect("create same-mode display");
+    let initial = snapshot().expect("topology with two extensions");
+    let second_id = second.id();
+    assert_ne!(first_id, second_id);
+    let find = |displays: &[Display], id| {
+        displays
+            .iter()
+            .find(|display| display.id == id)
+            .unwrap()
+            .clone()
+    };
+    let initial_first = find(&initial, first_id);
+    let initial_second = find(&initial, second_id);
+    assert!(initial_first.lease_id.is_some() && initial_second.lease_id.is_some());
+    assert_ne!(initial_first.stable_id, initial_second.stable_id);
+    assert_eq!(initial_first, find(&original, first_id));
+    let main = &baseline[0];
+    let move_to_free_edge = |displays: &[Display], id| {
+        let current = find(displays, id);
+        for (x, y) in [
+            (100, -720),
+            (100, main.height as i32),
+            (main.width as i32, 100),
+            (-1280, 100),
+        ] {
+            if (current.x, current.y) == (x as f32, y as f32) {
+                continue;
+            }
+            match move_extension(displays, id, x, y) {
+                Ok(next) => return Some(next),
+                Err(MoveError::InvalidLayout) => continue,
+                Err(error) => panic!("move leased display: {error}"),
+            }
+        }
+        None
+    };
+    // Quartz may initially chain the displays. Move a non-bridge display
+    // first so the other display always stays attached to the desktop.
+    let (observed, moved, remaining) = match move_to_free_edge(&initial, first_id) {
+        Some(observed) => (observed, first_id, second_id),
+        None => (
+            move_to_free_edge(&initial, second_id).expect("move a non-bridge display"),
+            second_id,
+            first_id,
+        ),
+    };
+    assert_eq!(find(&observed, remaining), find(&initial, remaining));
+    let positioned = find(&observed, moved);
+    let observed = move_to_free_edge(&observed, remaining).expect("move the remaining display");
+    assert_eq!(find(&observed, moved), positioned);
+    let positioned_first = find(&observed, first_id);
+
+    second.close().expect("remove second while first remains");
+    let remaining = snapshot().expect("topology with one extension");
+    assert!(!remaining.iter().any(|display| display.id == second_id));
+    assert_eq!(find(&remaining, first_id), positioned_first);
+    first.close().expect("remove remaining extension");
+    assert_eq!(snapshot().unwrap(), baseline);
+    println!("Verified two same-mode extensions, independent movement, and independent removal.");
 }

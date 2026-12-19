@@ -433,9 +433,8 @@ impl Desktop {
                             }
                             if let Some(hosting) = view.hosting() {
                                 hosting.update(cx, |host, cx| {
-                                    host.clear_receiver(cx);
                                     host.set_preferences(&view.config, cx);
-                                    host.choose(view.config.default_kind, cx);
+                                    host.choose_local(view.config.default_kind, cx);
                                 });
                                 view.destination = None;
                                 view.page = Page::Displays;

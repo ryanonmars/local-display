@@ -130,33 +130,48 @@ bool ld_move_parent(void) {
            strcmp(owner, child) == 0;
 }
 
-// Only the process's own single-mode extension can be moved. Never configure
+typedef struct {
+    uint32_t id;
+    uint32_t serial;
+    int32_t x;
+    int32_t y;
+} DisplayOrigin;
+
+// Only the process's own single-mode extensions can be moved. Never configure
 // physical monitors, mirroring, modes, or permanent display preferences.
-static int32_t move_extension(CGDirectDisplayID display, uint32_t serial, int32_t x, int32_t y) {
+static int32_t move_extensions(const DisplayOrigin *origins, uint32_t count) {
     CGDisplayConfigRef config = NULL;
     CGError result = CGBeginDisplayConfiguration(&config);
     if (result != kCGErrorSuccess) {
         return result;
     }
-    if (!ld_move_parent() || !CGDisplayIsActive(display) || CGDisplayIsMain(display) ||
-        CGDisplayIsBuiltin(display) || CGDisplayIsInMirrorSet(display) ||
-        CGDisplayVendorNumber(display) != 0xF405 || CGDisplayModelNumber(display) != 1 ||
-        CGDisplaySerialNumber(display) != serial) {
+    if (!ld_move_parent()) {
         CGCancelDisplayConfiguration(config);
         return kCGErrorInvalidOperation;
     }
-    result = CGConfigureDisplayOrigin(config, display, x, y);
-    if (result != kCGErrorSuccess) {
-        CGCancelDisplayConfiguration(config);
-        return result;
+    for (uint32_t index = 0; index < count; index++) {
+        DisplayOrigin origin = origins[index];
+        CGDirectDisplayID display = origin.id;
+        if (!CGDisplayIsActive(display) || CGDisplayIsMain(display) ||
+            CGDisplayIsBuiltin(display) || CGDisplayIsInMirrorSet(display) ||
+            CGDisplayVendorNumber(display) != 0xF405 || CGDisplayModelNumber(display) != 1 ||
+            CGDisplaySerialNumber(display) != origin.serial) {
+            CGCancelDisplayConfiguration(config);
+            return kCGErrorInvalidOperation;
+        }
+        result = CGConfigureDisplayOrigin(config, display, origin.x, origin.y);
+        if (result != kCGErrorSuccess) {
+            CGCancelDisplayConfiguration(config);
+            return result;
+        }
     }
     // App-only changes would be rolled back as soon as the helper exits.
     return CGCompleteDisplayConfiguration(config, kCGConfigureForSession);
 }
 
-int32_t ld_move_extension(CGDirectDisplayID display, uint32_t serial, int32_t x, int32_t y) {
+int32_t ld_move_extensions(const DisplayOrigin *origins, uint32_t count) {
     @autoreleasepool {
-        return move_extension(display, serial, x, y);
+        return move_extensions(origins, count);
     }
 }
 

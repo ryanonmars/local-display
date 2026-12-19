@@ -21,7 +21,8 @@ bool ld_cursor_location(uint32_t display, uint16_t *x, uint16_t *y) {
     CGPoint point = CGEventGetLocation(event);
     CFRelease(event);
     CGRect bounds = CGDisplayBounds(display);
-    if (CGRectIsEmpty(bounds) || !CGRectContainsPoint(bounds, point)) return false;
+    if (CGRectIsEmpty(bounds) || point.x < CGRectGetMinX(bounds) || point.x >= CGRectGetMaxX(bounds)
+        || point.y < CGRectGetMinY(bounds) || point.y >= CGRectGetMaxY(bounds)) return false;
     *x = (uint16_t)llround(65535 * (point.x - CGRectGetMinX(bounds)) / bounds.size.width);
     *y = (uint16_t)llround(65535 * (point.y - CGRectGetMinY(bounds)) / bounds.size.height);
     return true;

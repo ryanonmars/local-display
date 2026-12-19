@@ -8,6 +8,8 @@ mod host;
 mod input;
 #[cfg(target_os = "macos")]
 mod lifecycle_check;
+#[cfg(target_os = "macos")]
+mod listener;
 mod receive;
 #[cfg(target_os = "macos")]
 mod statistics;
@@ -121,6 +123,7 @@ pub(crate) enum HostProgress {
         kind: SessionKind,
         mode: DisplayMode,
         display_id: u32,
+        link: &'static str,
         statistics: Arc<SessionStatistics>,
     },
     Interrupted,
@@ -159,7 +162,7 @@ pub(crate) fn open_paired_host(
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
-    let identity = display_pairing::load_identity()?;
+    let identity = Arc::new(display_pairing::load_identity()?);
     let trusted = display_pairing::load_trusted_peer(label)?;
     if trusted.fingerprint() != expected {
         return Err(
@@ -174,29 +177,38 @@ pub(crate) fn open_paired_host(
         pin: expected,
         enabled: authorization,
     };
-    let host_lease = crate::app_profile::lock_host()?;
+    use display_transport::media_listener::MediaPolicy;
+    use display_transport::presence::{
+        Availability, MachinePlatform, OfferReply, PresenceEndpoint,
+    };
+
+    // Preserve the media capabilities of the existing mode-specific listeners.
+    let policy = match std::env::var("LOCAL_DISPLAY_INDEPENDENT_CURSOR").as_deref() {
+        Err(std::env::VarError::NotPresent)
+            if request.kind == SessionKind::Extend
+                && display_platform_macos::stream::measured_extended_encoder(request.mode) =>
+        {
+            MediaPolicy::InputWithReceipts
+        }
+        Err(std::env::VarError::NotPresent) => MediaPolicy::Input,
+        Ok("1")
+            if cfg!(debug_assertions)
+                && std::env::var("LOCAL_DISPLAY_TRIAL_RECEIPTS").as_deref() == Ok("1") =>
+        {
+            MediaPolicy::CursorWithReceipts
+        }
+        Ok("1") => MediaPolicy::Cursor,
+        _ => MediaPolicy::Legacy,
+    };
+    let mut reservation =
+        listener::Reservation::register(identity.clone(), &trusted, addresses, policy)?;
     let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("local-display-mac-host".into())
         .spawn(move || {
             let result = runtime().map_err(Into::into).and_then(|runtime| {
-                runtime.block_on(async move {
-                    use display_transport::presence::{Availability, MachinePlatform, OfferReply, PresenceEndpoint};
-
-                    let address = (Ipv4Addr::UNSPECIFIED, DISPLAY_PORT).into();
-                    // Only a pinned offer fixes the exact mode before the TLS
-                    // handshake. CLI listeners and loopback retain their policy.
-                    let endpoint = if request.kind == SessionKind::Extend
-                        && std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR").is_none()
-                        && display_platform_macos::stream::measured_extended_encoder(request.mode)
-                    {
-                        PairedEndpoint::bind_with_input(address, &identity, &trusted, true,false)?
-                    } else if std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR").is_none() {
-                        PairedEndpoint::bind_with_input(address, &identity, &trusted, false,false)?
-                    } else {
-                        cursor::endpoint(address, &identity, &trusted)?
-                    };
+                runtime.block_on(async {
                     let presence = PresenceEndpoint::bind(
                         (Ipv4Addr::UNSPECIFIED, 0).into(),
                         &identity,
@@ -218,7 +230,7 @@ pub(crate) fn open_paired_host(
                     match reply {
                         OfferReply::Accepted => {
                             progress.send_replace(HostProgress::Starting);
-                            host::serve_with_mode(endpoint, cancel, request.kind, request.mode, scale, &progress,&input).await
+                            host::serve_with_mode(reservation.receiver(), cancel, request.kind, request.mode, scale, &progress, &input).await
                         }
                         OfferReply::Declined => Err("The other computer declined this display request.".into()),
                         OfferReply::Busy => Err("The other computer is busy. Finish its current activity and try again.".into()),
@@ -227,7 +239,7 @@ pub(crate) fn open_paired_host(
                     }
                 })
             });
-            drop(host_lease);
+            drop(reservation);
             let _ = finished.send(result);
         })?;
     Ok((completion, stop))

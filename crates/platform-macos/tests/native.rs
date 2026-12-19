@@ -93,6 +93,18 @@ fn moves_only_the_live_extension_and_releases_it() {
 }
 
 #[test]
+#[ignore = "requires one active Mac display and creates two temporary extensions"]
+fn moves_and_removes_two_equal_mode_extensions_independently() {
+    let baseline = online_displays();
+    let status = Command::new(env!("CARGO_BIN_EXE_macos-probe"))
+        .arg("verify-multiple-displays")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert_eq!(online_displays(), baseline);
+}
+
+#[test]
 #[ignore = "requires an active macOS desktop and creates temporary displays"]
 fn supported_resolutions_and_refresh_rates_can_be_recreated() {
     let baseline = online_displays();

@@ -447,7 +447,7 @@ impl Arrangement {
     }
 
     fn can_move(&self, screen: &Screen) -> bool {
-        if self.pending || self.applying || self.live_mirror || self.screens.len() < 2 {
+        if self.pending || self.applying || self.screens.len() < 2 {
             return false;
         }
         if self.fixture.is_some() {
@@ -457,7 +457,7 @@ impl Arrangement {
                     .iter()
                     .any(|other| other.mirrors == Some(screen.id));
         }
-        // Only the host's current, independent extension can be moved.
+        // Move only independently leased extensions.
         // Retain the main display as the origin of the desktop coordinate space.
         screen.remote
             && !screen.main
@@ -465,7 +465,6 @@ impl Arrangement {
             && self.screens.iter().any(|other| other.main)
             && self.screens.iter().all(|other| {
                 other.mirrors.is_none()
-                    && (!other.remote || other.id == screen.id)
                     && [other.x, other.y, other.width, other.height]
                         .into_iter()
                         .all(|n| n.fract() == 0.)
@@ -631,12 +630,32 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(super) fn current_workspace(&self) -> Option<(u32, u32)> {
+    pub(super) fn current_workspace(
+        &self,
+        pin: super::Pin,
+        cx: &Context<Self>,
+    ) -> Option<(u32, u32)> {
+        let id = if self.preview.is_some() {
+            PREVIEW_REMOTE
+        } else {
+            #[cfg(target_os = "macos")]
+            {
+                let host = self.hosting()?;
+                host.read(cx)
+                    .active_extensions()
+                    .find_map(|(id, peer)| (peer == pin).then_some(id))?
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (pin, cx);
+                return None;
+            }
+        };
         self.arrangement
             .screens
             .iter()
-            .find(|screen| screen.remote)
-            .map(|s| (s.width as u32, s.height as u32))
+            .find(|screen| screen.id == id && screen.remote)
+            .map(|screen| (screen.width as u32, screen.height as u32))
     }
 
     pub(super) fn arrangement_page(
@@ -656,14 +675,14 @@ impl Desktop {
             "Applying display arrangement…"
         } else if layout.pending {
             "Reading display arrangement…"
-        } else if layout.live_mirror {
-            "The receiver mirrors a host display."
         } else if layout.screens.iter().any(|screen| layout.can_move(screen)) {
             if preview {
                 "Drag a display to arrange your workspace."
             } else {
-                "Drag the extension. Sizes use desktop points."
+                "Drag an extension to arrange your workspace."
             }
+        } else if layout.live_mirror {
+            "The receiver mirrors a host display."
         } else if preview {
             "Select a display to see its details."
         } else if layout
@@ -725,18 +744,24 @@ impl Desktop {
                     })
                     .when(!preview && !layout.applying && !layout.pending, |header| {
                         #[cfg(target_os = "macos")]
-                        if let Some(host) = self.hosting()
-                            && host.read(cx).displayed().is_some()
-                            && (layout.live_mirror || selected.is_some_and(|screen| screen.remote))
-                        {
-                            return header.child(design::button(
-                                "display-settings",
-                                "Display settings…",
-                                p,
-                                Button::Quiet,
-                                cx,
-                                |view, _, cx| view.open_display_settings(cx),
-                            ));
+                        if let Some(host) = self.hosting() {
+                            let host = host.read(cx);
+                            let pin = selected
+                                .and_then(|screen| {
+                                    host.active_extensions()
+                                        .find_map(|(id, pin)| (id == screen.id).then_some(pin))
+                                })
+                                .or_else(|| host.active_mirror());
+                            if let Some(pin) = pin {
+                                return header.child(design::button(
+                                    "display-settings",
+                                    "Display settings…",
+                                    p,
+                                    Button::Quiet,
+                                    cx,
+                                    move |view, _, cx| view.open_display_settings(pin, cx),
+                                ));
+                            }
                         }
                         header
                     }),
@@ -1186,7 +1211,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_independent_extension_is_movable() {
+    fn physical_and_mirrored_displays_cannot_be_moved() {
         let screens = leased(PreviewLayout::Multiple);
         let mut live = Arrangement::production(screens.clone(), false);
         let fit = live.fit(CANVAS).unwrap();
@@ -1204,11 +1229,7 @@ mod tests {
         assert!(!live.move_with_key(2, Edge::Top, false, fit));
         assert!(!live.end_drag());
 
-        for layout in [
-            PreviewLayout::SystemMirror,
-            PreviewLayout::TwoRemotes,
-            PreviewLayout::Offline,
-        ] {
+        for layout in [PreviewLayout::SystemMirror, PreviewLayout::Offline] {
             let blocked = Arrangement::production(leased(layout), false);
             assert!(
                 blocked
@@ -1218,11 +1239,33 @@ mod tests {
             );
         }
         let mut blocked = Arrangement::production(screens, true);
-        assert!(!blocked.can_move(&blocked.screens[2]));
-        blocked.live_mirror = false;
+        assert!(blocked.can_move(&blocked.screens[2]));
         blocked.screens[0].main = false;
         blocked.screens[2].main = true;
         assert!(!blocked.can_move(&blocked.screens[2]));
+    }
+
+    #[test]
+    fn each_extension_can_move_and_a_surviving_extension_keeps_its_geometry() {
+        let mut screens = leased(PreviewLayout::TwoRemotes);
+        let stationary = screens.clone();
+        let mut live = Arrangement::production(screens.clone(), false);
+        for index in [1, 2] {
+            assert!(live.can_move(&screens[index]));
+            let fit = live.fit(CANVAS).unwrap();
+            live.begin_drag(index, (0., 0.), fit);
+            assert!(live.drag_to((32., 20.)));
+            assert!(live.end_drag());
+            let proposal = live.proposal.unwrap();
+            assert_eq!(proposal.index, index);
+            assert_ne!(proposal.snap.rect, screens[index].rect());
+            assert_eq!(live.screens, stationary);
+            live.finish_apply(None);
+        }
+        screens.remove(1);
+        assert!(live.update_production(screens.clone(), false));
+        assert_eq!(live.screens, screens);
+        assert!(live.can_move(&screens[1]));
     }
 
     #[test]
