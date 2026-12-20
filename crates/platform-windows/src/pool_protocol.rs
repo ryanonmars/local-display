@@ -1,10 +1,55 @@
 //! Only the watcher selects a target. The client can arm or cancel cleanup
 //! over its inherited pipe, never specify a monitor for the watcher to remove.
-use std::io::Read;
+use std::{collections::BTreeSet, io::Read};
 
 pub type Target = [u32; 3];
 pub const ARM: u8 = 1;
 pub const CANCEL: u8 = 2;
+
+pub(crate) struct Pool {
+    pub reported: BTreeSet<Target>,
+    pub recovered: BTreeSet<Target>,
+    pub available: BTreeSet<Target>,
+    pub enabled: BTreeSet<Target>,
+}
+
+impl Pool {
+    // A target can have multiple candidate sources. One active path
+    // excludes every alternative path for that connector.
+    pub fn classify(
+        paths: impl IntoIterator<Item = (Target, bool, bool)>,
+        mut present: impl FnMut(Target) -> bool,
+    ) -> Self {
+        let mut reported = BTreeSet::new();
+        let mut available = BTreeSet::new();
+        let mut enabled = BTreeSet::new();
+        for (id, connected, active) in paths {
+            reported.insert(id);
+            if connected {
+                available.insert(id);
+            }
+            if active {
+                enabled.insert(id);
+            }
+        }
+        let recovered: BTreeSet<_> = reported
+            .difference(&available)
+            .copied()
+            .filter(|id| !enabled.contains(id) && present(*id))
+            .collect();
+        available.extend(&recovered);
+        Self {
+            reported,
+            recovered,
+            available,
+            enabled,
+        }
+    }
+
+    pub fn inactive(&self) -> impl Iterator<Item = Target> {
+        self.available.difference(&self.enabled).copied()
+    }
+}
 
 pub fn parse(data: &str) -> Option<(String, usize)> {
     let mut lines = data.lines();
@@ -31,6 +76,32 @@ pub fn preferred(mut targets: Vec<Target>, serial: u32) -> Vec<Target> {
     targets
 }
 
+// The three little-endian words are returned by our helper over stdout.
+// EOF before a reply means the helper may instead have written to stderr.
+pub fn read_target(input: &mut impl Read) -> Result<Target, String> {
+    let mut data = [0u8; 12];
+    let mut received = 0;
+    while received < data.len() {
+        match input.read(&mut data[received..]) {
+            Ok(0) => {
+                return Err(format!(
+                    "Monitor watcher closed its reply pipe after {received} of 12 bytes."
+                ));
+            }
+            Ok(n) => received += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Monitor watcher reply failed after {received} bytes: {e}"
+                ));
+            }
+        }
+    }
+    Ok(std::array::from_fn(|i| {
+        u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap())
+    }))
+}
+
 pub fn cleanup_required(input: &mut impl Read) -> bool {
     let mut byte = [0];
     if input.read_exact(&mut byte).is_err() || byte != [ARM] {
@@ -44,6 +115,45 @@ pub fn cleanup_required(input: &mut impl Read) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn four_slots_are_counted_once_and_only_confirmed_idle_monitors_can_be_leased() {
+        let ids = [1, 4, 9, 15].map(|id| [7, 0, id]);
+        let active = Pool::classify(ids.map(|id| (id, true, true)), |_| false);
+        assert_eq!(active.enabled.len(), 4);
+        assert_eq!(active.inactive().count(), 0);
+        let idle = Pool::classify(ids.map(|id| (id, true, false)), |_| false);
+        assert_eq!(idle.inactive().collect::<Vec<_>>(), ids);
+        let mixed = Pool::classify(
+            [
+                (ids[0], true, true),
+                (ids[0], true, false),
+                (ids[1], false, false),
+                (ids[2], false, false),
+                (ids[3], true, false),
+            ],
+            |id| id == ids[2],
+        );
+        assert_eq!(mixed.reported.len(), 4);
+        assert_eq!(mixed.available.len(), 3);
+        assert_eq!(mixed.recovered, BTreeSet::from([ids[2]]));
+        assert_eq!(mixed.inactive().collect::<Vec<_>>(), [ids[2], ids[3]]);
+    }
+
+    #[test]
+    fn watcher_reply_distinguishes_missing_and_partial_ids() {
+        let bytes: Vec<_> = [2u32, 0, 301]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        assert_eq!(read_target(&mut bytes.as_slice()).unwrap(), [2, 0, 301]);
+        for n in 0..12 {
+            assert!(
+                read_target(&mut &bytes[..n])
+                    .unwrap_err()
+                    .contains(&format!("after {n} of 12"))
+            );
+        }
+    }
     #[test]
     fn cleanup_needs_armed_lease_and_handles_broken_parent() {
         for (bytes, expected) in [

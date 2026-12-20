@@ -1,6 +1,7 @@
 //! A preinstalled fixed monitor pool. Only the install step persists a
 //! topology. Each stream temporarily activates one exact adapter target.
 use super::*;
+use crate::pool_protocol::Pool;
 use std::collections::BTreeSet;
 use windows::{
     Win32::{
@@ -117,21 +118,37 @@ fn adapter_path(luid: LUID) -> Option<String> {
         .then(|| text(&name.adapterDevicePath))
 }
 
-struct Pool {
-    available: BTreeSet<Target>,
-    enabled: BTreeSet<Target>,
+// Inactive CCD paths may carry default target fields. A monitor interface
+// returned for the exact adapter and target is independent evidence of arrival.
+fn has_monitor(target: Target) -> bool {
+    let [low, high, id] = target;
+    let mut name = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+            size: size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+            adapterId: LUID {
+                LowPart: low,
+                HighPart: high as i32,
+            },
+            id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: The header is the first field of the full writable packet.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0) && name.monitorDevicePath[0] != 0
 }
 
 impl Config {
     fn dedicated_pool(&self, instance: &str) -> Result<Pool, String> {
         check_hardware(instance)?;
-        self.pool(instance, adapter_path)
+        self.pool(instance, adapter_path, has_monitor)
     }
 
     fn pool(
         &self,
         instance: &str,
         mut lookup: impl FnMut(LUID) -> Option<String>,
+        present: impl FnMut(Target) -> bool,
     ) -> Result<Pool, String> {
         let normalized = instance.to_ascii_uppercase();
         let suffix = normalized.strip_prefix(r"ROOT\DISPLAY\").ok_or(MISSING)?;
@@ -150,21 +167,18 @@ impl Config {
             }
         }
         let adapter = adapter.ok_or(MISSING)?;
-        let mut available = BTreeSet::new();
-        let mut enabled = BTreeSet::new();
-        for path in self
+        let paths = self
             .paths
             .iter()
             .filter(|p| p.targetInfo.adapterId == adapter)
-        {
-            if path.targetInfo.targetAvailable.as_bool() {
-                available.insert(target(path));
-            }
-            if active(path) {
-                enabled.insert(target(path));
-            }
-        }
-        Ok(Pool { available, enabled })
+            .map(|path| {
+                (
+                    target(path),
+                    path.targetInfo.targetAvailable.as_bool(),
+                    active(path),
+                )
+            });
+        Ok(Pool::classify(paths, present))
     }
 
     fn excluding(mut self, removed: &BTreeSet<Target>) -> Result<Self, String> {
@@ -203,21 +217,44 @@ impl Config {
     }
 }
 
-pub fn pool_targets(instance: &str) -> Result<Vec<Target>, String> {
+pub(crate) struct Inventory {
+    pub inactive: Vec<Target>,
+    pub active: usize,
+    pub summary: String,
+}
+
+impl Pool {
+    fn summary(&self, count: usize) -> String {
+        let ids = |set: &BTreeSet<Target>| set.iter().map(|id| id[2]).collect::<Vec<_>>();
+        format!(
+            "configured={count}, CCD targets={:?}, present={:?}, active={:?}, identified by monitor path={:?}",
+            ids(&self.reported),
+            ids(&self.available),
+            ids(&self.enabled),
+            ids(&self.recovered)
+        )
+    }
+}
+
+pub(crate) fn pool_targets(instance: &str, count: usize) -> Result<Inventory, String> {
     let owned = OWNED.lock().unwrap();
     let pool = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
-    Ok(pool
-        .available
-        .difference(&pool.enabled)
-        .copied()
+    let inactive = pool
+        .inactive()
         .filter(|t| !owned.values().any(|lease| lease.target == *t))
-        .collect())
+        .collect();
+    Ok(Inventory {
+        inactive,
+        active: pool.enabled.len(),
+        summary: pool.summary(count),
+    })
 }
 
 pub fn prepare_pool(instance: &str, count: usize) -> Result<(), String> {
     if count == 0 {
         return Err(MISSING.into());
     }
+    let mut last = String::new();
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(20) {
         {
@@ -226,25 +263,34 @@ pub fn prepare_pool(instance: &str, count: usize) -> Result<(), String> {
                 return Err("Disconnect active displays before setup.".into());
             }
             let _guard = topology_lock()?;
-            if let Ok(config) = Config::query(QDC_ALL_PATHS)
-                && let Ok(pool) = config.dedicated_pool(instance)
-                && pool.available.len() == count
-                && pool.enabled.is_subset(&pool.available)
-            {
-                config
-                    .excluding(&pool.enabled)?
-                    .apply_with_persistence(true)?;
-                let check = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
-                if !check.enabled.is_empty() || check.available != pool.available {
-                    return Err(CHANGED.into());
+            let config = Config::query(QDC_ALL_PATHS)?;
+            match config.dedicated_pool(instance) {
+                Ok(pool)
+                    if pool.available.len() == count && pool.enabled.is_subset(&pool.available) =>
+                {
+                    crate::extend_log(format!("Before preparation: {}", pool.summary(count)));
+                    config
+                        .excluding(&pool.enabled)?
+                        .apply_with_persistence(true)?;
+                    let check = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
+                    let report = check.summary(count);
+                    crate::extend_log(format!("After preparation: {report}"));
+                    if !check.enabled.is_empty() || check.available != pool.available {
+                        return Err(format!(
+                            "Preparation did not leave all monitors inactive. {report}"
+                        ));
+                    }
+                    println!("Verified inactive monitors: {report}");
+                    return Ok(());
                 }
-                return Ok(());
+                Ok(pool) => last = pool.summary(count),
+                Err(reason) => last = reason,
             }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
     Err(format!(
-        "Windows did not report exactly {count} virtual display targets for this adapter."
+        "Windows did not report exactly {count} virtual display targets for this adapter. {last}"
     ))
 }
 
@@ -266,8 +312,14 @@ pub fn attach_pool(
     if !pool.available.contains(&target) || pool.enabled.contains(&target) {
         return Err("Reserved virtual monitor is no longer inactive and available.".into());
     }
+    // Keep the native backend's availability rule intact. A recovered
+    // connector must also pass Windows layout validation before activation.
     let next = config
-        .extended(target, (width, height, hz))
+        .extended(
+            target,
+            (width, height, hz),
+            pool.recovered.contains(&target),
+        )
         .map_err(|e| format!("Cannot select an independent display source: {e}"))?;
     let path = next.independent(target).ok_or(CHANGED)?;
     crate::extend_log(format!(
@@ -445,21 +497,52 @@ mod tests {
         alternate.sourceInfo.id = 1;
         config.paths.push(alternate);
         let pool = config
-            .pool(INSTANCE, |luid| {
-                Some(if luid.LowPart == 2 {
-                    r"\\?\root#display#0001#{guid}".into()
-                } else {
-                    r"\\?\ROOT#DISPLAY#00010#{guid}".into()
-                })
-            })
+            .pool(
+                INSTANCE,
+                |luid| {
+                    Some(if luid.LowPart == 2 {
+                        r"\\?\root#display#0001#{guid}".into()
+                    } else {
+                        r"\\?\ROOT#DISPLAY#00010#{guid}".into()
+                    })
+                },
+                |_| false,
+            )
             .unwrap();
         assert_eq!(pool.available, BTreeSet::from([[2, 0, 0], [2, 0, 1]]));
         assert_eq!(pool.enabled, BTreeSet::from([[2, 0, 0]]));
         assert!(
             config
-                .pool(INSTANCE, |_| Some(r"\\?\ROOT#DISPLAY#0001#{guid}".into()))
+                .pool(
+                    INSTANCE,
+                    |_| Some(r"\\?\ROOT#DISPLAY#0001#{guid}".into()),
+                    |_| false
+                )
                 .is_err()
         );
+    }
+
+    #[test]
+    fn missing_availability_requires_a_confirmed_inactive_monitor_on_the_kit_adapter() {
+        let mut config = config();
+        for path in &mut config.paths {
+            path.targetInfo.targetAvailable = false.into();
+        }
+        config.paths[2].flags = 0;
+        let query = |present| {
+            config
+                .pool(
+                    INSTANCE,
+                    |luid| (luid.LowPart == 2).then(|| r"\\?\ROOT#DISPLAY#0001#{guid}".into()),
+                    |id| {
+                        assert_eq!(id, [2, 0, 1]);
+                        present
+                    },
+                )
+                .unwrap()
+        };
+        assert!(query(false).available.is_empty());
+        assert_eq!(query(true).recovered, BTreeSet::from([[2, 0, 1]]));
     }
 
     #[test]

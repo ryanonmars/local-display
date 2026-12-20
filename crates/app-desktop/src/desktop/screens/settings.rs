@@ -387,6 +387,62 @@ impl Desktop {
         Some(settings_group("Software updates", rows, p))
     }
 
+    #[cfg(windows)]
+    fn prepare_displays(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session_busy(cx) {
+            self.notice = Some((
+                "Disconnect active sessions before preparing displays.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        let prompt = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Prepare the virtual displays?",
+            Some("This disconnects the kit’s virtual monitors from the Windows desktop and saves them as inactive. Move any open windows to a physical display first."),
+            &["Cancel", "Prepare displays"],
+            cx,
+        );
+        cx.spawn(async move |view, cx| {
+            if !matches!(prompt.await, Ok(1)) {
+                return;
+            }
+            let Ok(true) = view.update(cx, |view, cx| {
+                let idle = !view.session_busy(cx);
+                view.notice = Some(if idle {
+                    ("Checking virtual monitors…".into(), false)
+                } else {
+                    ("A session started. Preparation cancelled.".into(), true)
+                });
+                cx.notify();
+                idle
+            }) else {
+                return;
+            };
+            let result = cx
+                .background_executor()
+                .spawn(async { display_platform_windows::virtual_display::prepare() })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.notice = Some(match result {
+                    Ok(()) => (
+                        "Virtual monitors verified inactive. Retry Extend.".into(),
+                        false,
+                    ),
+                    Err(error) => {
+                        crate::local_diagnostics::extend_log(&format!(
+                            "Preparation failed: {error}"
+                        ));
+                        (error, true)
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn diagnostics(&self, p: Palette, cx: &Context<Self>) -> Div {
         let diagnostics = div()
             .w_full()
@@ -530,6 +586,20 @@ impl Desktop {
                                     }
                                 },
                             )),
+                        #[cfg(windows)]
+                        design::settings_row(
+                            "Virtual monitors",
+                            Some("Save an inactive layout"),
+                            p,
+                        )
+                        .child(button(
+                            "prepare-vdd",
+                            "Prepare displays",
+                            p,
+                            Button::Secondary,
+                            cx,
+                            Self::prepare_displays,
+                        )),
                         design::settings_row("Session report", None, p)
                             .when(self.latest_report.is_none(), |row| {
                                 row.child(detail("No session measurements yet", p))

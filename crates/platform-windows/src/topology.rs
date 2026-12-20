@@ -1,7 +1,8 @@
 //! Use Windows desktop pixels for topology (including on mixed-DPI desktops).
 //! DPI affects the size of content on the monitor, not its desktop bounds.
 mod pool;
-pub use pool::{attach_pool, await_pool, detach_pool, pool_targets, prepare_pool};
+pub(crate) use pool::pool_targets;
+pub use pool::{attach_pool, await_pool, detach_pool, prepare_pool};
 
 use std::{
     collections::BTreeMap,
@@ -212,10 +213,13 @@ impl Config {
         mut self,
         id: Target,
         (width, height, hz): (u32, u32, u32),
+        confirmed_monitor: bool,
     ) -> Result<Self, String> {
         // Find an unused source for this target. Never steal a source that
         // drives a physical display or another receiver.
-        let matches = |p: &Path| p.targetInfo.targetAvailable.as_bool() && target(p) == id;
+        let matches = |p: &Path| {
+            (p.targetInfo.targetAvailable.as_bool() || confirmed_monitor) && target(p) == id
+        };
         let mut path = self
             .paths
             .iter()
@@ -329,7 +333,10 @@ pub fn activate(
                 && let Ok(_guard) = pool::topology_lock()
                 && let Ok(config) = Config::query(QDC_ALL_PATHS)
             {
-                match config.extended(target, dimensions).and_then(|c| c.apply()) {
+                match config
+                    .extended(target, dimensions, false)
+                    .and_then(|c| c.apply())
+                {
                     Ok(()) => configured = true,
                     Err(e) => error = e,
                 }
@@ -470,7 +477,7 @@ mod tests {
         let id = [0, 0, 7];
         assert!(config.independent(id).is_none());
         config.paths.push(spare);
-        let next = config.extended(id, (1920, 1080, 60)).unwrap();
+        let next = config.extended(id, (1920, 1080, 60), false).unwrap();
         assert_eq!(next.paths.len(), 2);
         let display = next.independent(id).unwrap();
         assert_eq!(display.sourceInfo.id, 3);

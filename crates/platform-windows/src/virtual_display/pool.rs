@@ -20,16 +20,15 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_TIMEOUT},
+        Foundation::{
+            ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, SetLastError, WAIT_TIMEOUT,
+        },
         System::Threading::{CREATE_NO_WINDOW, CreateMutexW, WaitForSingleObject},
     },
     core::PCWSTR,
 };
 
 const MISSING: &str = "Run Install.cmd to set up the dedicated virtual display adapter.";
-const FULL: &str =
-    "No inactive virtual displays are available. Disconnect a display or check the driver setup.";
-
 struct Pool {
     instance: String,
     count: usize,
@@ -63,7 +62,7 @@ impl Pool {
 }
 
 pub(super) fn installed() -> bool {
-    Pool::open(false).is_ok_and(|pool| topology::pool_targets(&pool.instance).is_ok())
+    Pool::open(false).is_ok_and(|pool| topology::pool_targets(&pool.instance, pool.count).is_ok())
 }
 
 pub fn prepare() -> Result<(), String> {
@@ -71,7 +70,7 @@ pub fn prepare() -> Result<(), String> {
     topology::prepare_pool(&pool.instance, pool.count)
 }
 
-fn reserve(target: Target) -> Option<OwnedHandle> {
+fn reserve(target: Target) -> Result<Option<OwnedHandle>, String> {
     let [low, high, id] = target;
     let name: Vec<_> = format!("Local\\LocalDisplay.VDD.{high:08x}{low:08x}.{id}\0")
         .encode_utf16()
@@ -79,10 +78,12 @@ fn reserve(target: Target) -> Option<OwnedHandle> {
     // SAFETY: a terminated name. Object existence, not mutex ownership, is
     // the reservation. Closing the last handle also works on process death.
     unsafe {
-        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr())).ok()?;
+        SetLastError(ERROR_SUCCESS);
+        let handle = CreateMutexW(None, false, PCWSTR(name.as_ptr()))
+            .map_err(|e| format!("Cannot lock monitor {}: {e}", target[2]))?;
         let exists = GetLastError() == ERROR_ALREADY_EXISTS;
         let lock = OwnedHandle::from_raw_handle(handle.0);
-        (!exists).then_some(lock)
+        Ok((!exists).then_some(lock))
     }
 }
 
@@ -104,27 +105,54 @@ fn run_watcher() -> Result<(), String> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let mut token = [0u8; 4];
-    input.read_exact(&mut token).map_err(|_| FULL)?;
+    input
+        .read_exact(&mut token)
+        .map_err(|e| format!("Watcher could not read the reservation request: {e}"))?;
     let serial = u32::from_le_bytes(token);
     if serial == 0 {
-        return Err(FULL.into());
+        return Err("Invalid monitor reservation token.".into());
     }
     let pool = Pool::open(false)?;
-    let targets = topology::pool_targets(&pool.instance)?;
+    let inventory = topology::pool_targets(&pool.instance, pool.count)?;
+    if inventory.inactive.is_empty() {
+        let reason = if inventory.active == pool.count {
+            "All configured virtual monitors are active. If idle, use Settings → Diagnostics → Prepare displays."
+        } else {
+            "Windows reports no usable inactive monitor on the dedicated adapter."
+        };
+        return Err(format!("{reason} {}", inventory.summary));
+    }
+    let mut busy = Vec::new();
+    let mut changed = Vec::new();
     let mut reservation = None;
-    for target in pool_protocol::preferred(targets, serial) {
-        if let Some(handle) = reserve(target)
-            && topology::pool_targets(&pool.instance)?.contains(&target)
+    for target in pool_protocol::preferred(inventory.inactive, serial) {
+        let Some(handle) = reserve(target)? else {
+            busy.push(target[2]);
+            continue;
+        };
+        if topology::pool_targets(&pool.instance, pool.count)?
+            .inactive
+            .contains(&target)
         {
             reservation = Some((target, handle));
             break;
         }
+        changed.push(target[2]);
     }
-    let (target, _reservation) = reservation.ok_or(FULL)?;
+    let (target, _reservation) = reservation.ok_or_else(|| {
+        format!(
+            "Monitor reservation conflict. Locked IDs {busy:?}, changed IDs {changed:?}. {}",
+            inventory.summary
+        )
+    })?;
     for word in target {
-        output.write_all(&word.to_le_bytes()).map_err(|_| FULL)?;
+        output
+            .write_all(&word.to_le_bytes())
+            .map_err(|e| format!("Watcher could not send monitor ID: {e}"))?;
     }
-    output.flush().map_err(|_| FULL)?;
+    output
+        .flush()
+        .map_err(|e| format!("Watcher could not flush monitor ID: {e}"))?;
     if !pool_protocol::cleanup_required(&mut input) {
         return Ok(());
     }
@@ -149,6 +177,11 @@ impl Guard {
             "Monitor allocation: {} configured slots, requesting {width}x{height} {hz} Hz",
             pool.count
         ));
+        let inventory = topology::pool_targets(&pool.instance, pool.count)?;
+        crate::extend_log(format!(
+            "Monitor inventory: {}, inactive={:?}",
+            inventory.summary, inventory.inactive
+        ));
         let child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--vdd-watch")
             .creation_flags(CREATE_NO_WINDOW.0)
@@ -162,21 +195,27 @@ impl Guard {
             instance: pool.instance,
             target: None,
         };
-        let pipe = guard.child.stdin.as_mut().ok_or(FULL)?;
+        let pipe = guard
+            .child
+            .stdin
+            .as_mut()
+            .ok_or("Missing watcher input pipe.")?;
         pipe.write_all(&serial.to_le_bytes())
             .map_err(|e| format!("Cannot request a monitor from the watcher: {e}"))?;
-        let mut reply = guard.child.stdout.take().ok_or(FULL)?;
-        let mut target = [0; 3];
-        for word in &mut target {
-            let mut bytes = [0; 4];
-            if let Err(e) = reply.read_exact(&mut bytes) {
-                // Signal EOF before collecting the watcher's bounded error message.
+        let mut reply = guard
+            .child
+            .stdout
+            .take()
+            .ok_or("Missing watcher reply pipe.")?;
+        let target = match pool_protocol::read_target(&mut reply) {
+            Ok(target) => target,
+            Err(error) => {
                 drop(guard.child.stdin.take());
                 let reason = watcher_error(&mut guard.child);
-                return Err(format!("Monitor reservation failed: {reason} ({e})"));
+                crate::extend_log(format!("Watcher reply: {error}. {reason}"));
+                return Err(if reason.is_empty() { error } else { reason });
             }
-            *word = u32::from_le_bytes(bytes);
-        }
+        };
         pipe.write_all(&[pool_protocol::ARM])
             .map_err(|e| format!("Cannot arm monitor cleanup: {e}"))?;
         crate::extend_log(format!("Monitor allocation: reserved target {target:?}"));
@@ -222,7 +261,7 @@ impl Drop for Guard {
             crate::extend_log(format!(
                 "Monitor cleanup: watcher failed for {target:?}: {reason}"
             ));
-            if let Some(_reservation) = reserve(target) {
+            if let Ok(Some(_reservation)) = reserve(target) {
                 let retry = detach(&self.instance, target);
                 crate::extend_log(format!("Monitor cleanup: retry for {target:?}: {retry:?}"));
             }
