@@ -14,8 +14,9 @@ use windows::Win32::{
     Devices::Display::*,
     Foundation::{ERROR_INSUFFICIENT_BUFFER, POINT, POINTL},
     Graphics::Gdi::{
-        DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID, GetMonitorInfoW, HMONITOR,
-        MONITOR_DEFAULTTONULL, MONITORINFOEXW, MonitorFromPoint,
+        DISPLAYCONFIG_PATH_ACTIVE, DISPLAYCONFIG_PATH_MODE_IDX_INVALID,
+        DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL,
+        MONITORINFOEXW, MonitorFromPoint,
     },
     UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
 };
@@ -62,8 +63,70 @@ fn target(path: &Path) -> Target {
     [t.adapterId.LowPart, t.adapterId.HighPart as u32, t.id]
 }
 
-fn virtual_indices(path: &Path) -> bool {
-    path.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0
+const NO_MODE: u32 = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+const NO_PACKED_INDEX: u32 = u16::MAX as u32;
+
+struct PathModes {
+    source: u32,
+    target: u32,
+    desktop: u32,
+}
+
+impl PathModes {
+    fn read(path: &Path) -> Self {
+        // SAFETY: Both layouts initialize the full 32-bit index words.
+        let (source, target) = unsafe {
+            (
+                path.sourceInfo.Anonymous.modeInfoIdx,
+                path.targetInfo.Anonymous.modeInfoIdx,
+            )
+        };
+        let unpack = |index| {
+            if index == NO_PACKED_INDEX {
+                NO_MODE
+            } else {
+                index
+            }
+        };
+        if path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
+            Self {
+                source: unpack(source >> 16),
+                target: unpack(target >> 16),
+                desktop: unpack(target & NO_PACKED_INDEX),
+            }
+        } else {
+            Self {
+                source,
+                target,
+                desktop: NO_MODE,
+            }
+        }
+    }
+
+    fn write(self, path: &mut Path) -> Result<(), String> {
+        let pack = |index| match index {
+            NO_MODE => Ok(NO_PACKED_INDEX),
+            n if n < NO_PACKED_INDEX => Ok(n),
+            _ => Err(CHANGED),
+        };
+        if path.flags & DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0 {
+            // SAFETY: The low word is the original clone group from CCD.
+            let clone_group = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } & NO_PACKED_INDEX;
+            path.sourceInfo.Anonymous.modeInfoIdx = (pack(self.source)? << 16) | clone_group;
+            path.targetInfo.Anonymous.modeInfoIdx =
+                (pack(self.target)? << 16) | pack(self.desktop)?;
+        } else {
+            path.sourceInfo.Anonymous.modeInfoIdx = self.source;
+            path.targetInfo.Anonymous.modeInfoIdx = self.target;
+        }
+        Ok(())
+    }
+}
+
+fn reset_path_modes(path: &mut Path) {
+    // All ones indicates untouched mode selection in either layout and no clone group.
+    path.sourceInfo.Anonymous.modeInfoIdx = NO_MODE;
+    path.targetInfo.Anonymous.modeInfoIdx = NO_MODE;
 }
 
 fn active(path: &Path) -> bool {
@@ -75,6 +138,9 @@ fn same_source(a: &Path, b: &Path) -> bool {
 
 impl Config {
     fn query(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Result<Self, String> {
+        // Legacy CCD can represent virtual monitors as clone targets on a
+        // physical adapter, hiding their actual identity and active state.
+        let flags = flags | QDC_VIRTUAL_MODE_AWARE;
         for _ in 0..3 {
             let (mut n, mut m) = (0, 0);
             // SAFETY: The counts give allocated capacities on input. A racing
@@ -98,13 +164,6 @@ impl Config {
                 }
                 result.ok().map_err(|e| e.to_string())?;
                 paths.truncate(n as usize);
-                // Every caller uses legacy full DWORD indices, including IddCx.
-                // Never reinterpret packed clone/desktop indices as mode offsets.
-                if paths.iter().any(virtual_indices) {
-                    return Err(
-                        "Unexpected packed virtual mode indices in a legacy CCD query.".into(),
-                    );
-                }
                 modes.truncate(m as usize);
                 return Ok(Self { paths, modes });
             }
@@ -113,30 +172,29 @@ impl Config {
     }
 
     fn source(&self, path: &Path) -> Option<DISPLAYCONFIG_SOURCE_MODE> {
-        // SAFETY: Queries omit QDC_VIRTUAL_MODE_AWARE. The full index selects
-        // a checked source mode, so the sourceMode union member is active.
-        let mode = self
-            .modes
-            .get(unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize)?;
+        let mode = self.modes.get(PathModes::read(path).source as usize)?;
         if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
             || mode.adapterId != path.sourceInfo.adapterId
             || mode.id != path.sourceInfo.id
         {
             return None;
         }
+        // SAFETY: The checked mode type selects the sourceMode union member.
         Some(unsafe { mode.Anonymous.sourceMode })
     }
 
     fn independent(&self, id: Target) -> Option<&Path> {
         let mut candidates = self.paths.iter().filter(|p| active(p) && target(p) == id);
         let path = candidates.next()?;
+        let source = self.source(path);
         if candidates.next().is_some()
-            || self
-                .paths
-                .iter()
-                .filter(|p| active(p) && same_source(p, path))
-                .count()
-                != 1
+            || self.paths.iter().any(|other| {
+                active(other)
+                    && !std::ptr::eq(path, other)
+                    && (same_source(path, other)
+                        // Windows can clone across adapters with distinct source IDs.
+                        || source.zip(self.source(other)).is_some_and(|(a, b)| a.position == b.position))
+            })
         {
             return None;
         }
@@ -204,32 +262,41 @@ impl Config {
         let mut sources = BTreeMap::new();
         let mut targets = std::collections::BTreeSet::new();
         for (i, path) in self.paths.iter().enumerate() {
-            if !active(path) || virtual_indices(path) || !targets.insert(target(path)) {
-                return Err(format!("Invalid, packed or duplicate target path {i}."));
+            if !active(path) || !targets.insert(target(path)) {
+                return Err(format!("Inactive or duplicate target path {i}."));
             }
             let s = path.sourceInfo;
             let t = path.targetInfo;
-            // SAFETY: Only legacy, unpartitioned indices are accepted above.
-            let (si, ti) = unsafe { (s.Anonymous.modeInfoIdx, t.Anonymous.modeInfoIdx) };
+            let PathModes {
+                source: si,
+                target: ti,
+                desktop,
+            } = PathModes::read(path);
             let key = (s.adapterId.LowPart, s.adapterId.HighPart, s.id);
             if sources.insert(key, si).is_some_and(|old| old != si) {
                 return Err(format!("Conflicting source mode indices on path {i}."));
             }
-            if si == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
-                if ti != DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+            if si == NO_MODE {
+                if ti != NO_MODE || desktop != NO_MODE {
                     return Err(format!("Target mode without a source mode on path {i}."));
                 }
             } else if self.source(path).is_none() {
                 return Err(format!("Invalid source mode {si} on path {i}."));
             }
-            if ti != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
-                && !self.modes.get(ti as usize).is_some_and(|m| {
-                    m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
-                        && m.adapterId == t.adapterId
-                        && m.id == t.id
-                })
-            {
-                return Err(format!("Invalid target mode {ti} on path {i}."));
+            for (index, kind) in [
+                (ti, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET),
+                (desktop, DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE),
+            ] {
+                if index != NO_MODE
+                    && !self.modes.get(index as usize).is_some_and(|m| {
+                        m.infoType == kind && m.adapterId == t.adapterId && m.id == t.id
+                    })
+                {
+                    return Err(format!(
+                        "Invalid display mode {index} of type {} on path {i}.",
+                        kind.0
+                    ));
+                }
             }
         }
         Ok(())
@@ -243,7 +310,7 @@ impl Config {
         if let Err(reason) = self.check_submission() {
             self.trace(
                 &format!("{stage} blocked before validation"),
-                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE,
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | SDC_VALIDATE,
             );
             return Err(format!("{stage}: {reason}"));
         }
@@ -253,7 +320,7 @@ impl Config {
             SDC_APPLY
         };
         for (action, operation) in [("validate", SDC_VALIDATE), ("apply", apply)] {
-            let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation;
+            let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VIRTUAL_MODE_AWARE | operation;
             self.trace(&format!("{stage} {action}"), flags);
             // SAFETY: the windows crate supplies lengths from the two live slices.
             let status = unsafe { SetDisplayConfig(Some(&self.paths), Some(&self.modes), flags) };
@@ -270,11 +337,7 @@ impl Config {
         Ok(())
     }
 
-    fn extended(
-        mut self,
-        id: Target,
-        (width, height, hz): (u32, u32, u32),
-    ) -> Result<Self, String> {
+    fn extended(self, id: Target, (width, height, hz): (u32, u32, u32)) -> Result<Self, String> {
         // Find an unused source for this target. Never steal a source that
         // drives a physical display or another receiver.
         let matches = |p: &Path| p.targetInfo.targetAvailable.as_bool() && target(p) == id;
@@ -290,8 +353,8 @@ impl Config {
             })
             .copied()
             .ok_or(CHANGED)?;
-        self.paths.retain(|p| active(p) && !matches(p));
-        self.append_source(path, (width, height, hz))
+        self.excluding(&std::collections::BTreeSet::from([id]))?
+            .append_source(path, (width, height, hz))
     }
 
     fn append_source(
@@ -333,14 +396,20 @@ impl Config {
         let slot = self.modes.iter().position(|m| {
             m.infoType == source.infoType && m.adapterId == source.adapterId && m.id == source.id
         });
-        path.sourceInfo.Anonymous.modeInfoIdx = if let Some(index) = slot {
+        let source_index = if let Some(index) = slot {
             self.modes[index] = source;
             index as u32
         } else {
             self.modes.push(source);
             (self.modes.len() - 1) as u32
         };
-        path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        reset_path_modes(&mut path);
+        PathModes {
+            source: source_index,
+            target: NO_MODE,
+            desktop: NO_MODE,
+        }
+        .write(&mut path)?;
         path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
         if hz == 0 {
@@ -450,8 +519,7 @@ pub fn move_display(id: u32, generation: u64, x: i32, y: i32) -> Result<(), Stri
     if source.position == POINTL::default() {
         return Err(CHANGED.into());
     }
-    // SAFETY: source() already validated this source index and union member.
-    let index = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+    let index = PathModes::read(path).source as usize;
     config.modes[index].Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
         position: POINTL { x, y },
         ..source
@@ -525,6 +593,7 @@ mod tests {
             ..Default::default()
         };
         physical.sourceInfo.Anonymous.modeInfoIdx = 0;
+        physical.targetInfo.Anonymous.modeInfoIdx = NO_MODE;
         physical.targetInfo.targetAvailable = true.into();
         let mut clone = physical;
         clone.targetInfo.id = 7;

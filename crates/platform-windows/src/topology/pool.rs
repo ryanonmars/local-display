@@ -181,7 +181,7 @@ impl Config {
         Ok(Pool::classify(paths, present))
     }
 
-    fn excluding(mut self, removed: &BTreeSet<Target>) -> Result<Self, String> {
+    pub(super) fn excluding(mut self, removed: &BTreeSet<Target>) -> Result<Self, String> {
         self.paths
             .retain(|p| active(p) && !removed.contains(&target(p)));
         // Reject last-display removal and independent primary removal. A
@@ -196,7 +196,7 @@ impl Config {
         let mut indices = BTreeMap::new();
         let mut modes = Vec::new();
         let mut remap = |index: u32| -> Result<u32, String> {
-            if index == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+            if index == NO_MODE {
                 return Ok(index);
             }
             let mode = self.modes.get(index as usize).ok_or(CHANGED)?;
@@ -206,11 +206,13 @@ impl Config {
             }))
         };
         for p in &mut self.paths {
-            // SAFETY: Non-virtual-mode-aware CCD paths use full mode indices.
-            unsafe {
-                p.sourceInfo.Anonymous.modeInfoIdx = remap(p.sourceInfo.Anonymous.modeInfoIdx)?;
-                p.targetInfo.Anonymous.modeInfoIdx = remap(p.targetInfo.Anonymous.modeInfoIdx)?;
+            let indices = PathModes::read(p);
+            PathModes {
+                source: remap(indices.source)?,
+                target: remap(indices.target)?,
+                desktop: remap(indices.desktop)?,
             }
+            .write(p)?;
         }
         self.modes = modes;
         Ok(self)
@@ -269,7 +271,9 @@ pub fn prepare_pool(instance: &str, count: usize) -> Result<(), String> {
                     if pool.available.len() == count && pool.enabled.is_subset(&pool.available) =>
                 {
                     crate::extend_log(format!("Before preparation: {}", pool.summary(count)));
-                    config.excluding(&pool.enabled)?.submit("prepare", true)?;
+                    Config::query(QDC_ONLY_ACTIVE_PATHS)?
+                        .excluding(&pool.enabled)?
+                        .submit("prepare", true)?;
                     let check = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
                     let report = check.summary(count);
                     crate::extend_log(format!("After preparation: {report}"));
@@ -363,8 +367,7 @@ impl Config {
         // No preferred mode exposed. Request Windows best-mode selection
         // for this route alone, without trying an invalid mode first.
         route.flags |= DISPLAYCONFIG_PATH_ACTIVE;
-        route.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
-        route.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        reset_path_modes(&mut route);
         route.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
         route.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
         route.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
@@ -513,7 +516,7 @@ fn deactivate(target: Target, instance: &str) -> Result<(), String> {
             Err(MISSING.into())
         };
     }
-    config
+    Config::query(QDC_ONLY_ACTIVE_PATHS)?
         .excluding(&BTreeSet::from([target]))?
         .submit("disconnect", false)?;
     // Wait for readback only. Never repeat a rejected SetDisplayConfig.
@@ -628,7 +631,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_mixed_index_formats_and_bad_adapter_or_mode_references() {
+    fn rejects_invalid_indices_and_bad_adapter_or_mode_references() {
         let mut layout = config();
         layout.check_submission().unwrap();
         layout.paths[1].sourceInfo.Anonymous.modeInfoIdx = 0;
@@ -637,8 +640,7 @@ mod tests {
         layout.paths[1].targetInfo.Anonymous.modeInfoIdx = 1;
         assert!(layout.check_submission().is_err());
         let mut layout = config();
-        layout.paths[1].flags |=
-            windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        layout.paths[1].flags |= DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
         assert!(layout.check_submission().is_err());
         let mut layout = config();
         layout.modes.push(layout.modes[1]);
@@ -747,5 +749,58 @@ mod tests {
                 .excluding(&BTreeSet::from([[1, 0, 0], [2, 0, 0], [2, 0, 1]]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn removes_one_virtual_path_without_losing_the_remaining_desktop_image() {
+        let mut config = config();
+        let kept = &mut config.paths[2];
+        kept.flags |= windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        kept.sourceInfo.Anonymous.modeInfoIdx = (2 << 16) | 0xffff;
+        kept.targetInfo.Anonymous.modeInfoIdx = (3 << 16) | 4;
+        for info_type in [
+            DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+            DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE,
+        ] {
+            config.modes.push(Mode {
+                infoType: info_type,
+                adapterId: kept.targetInfo.adapterId,
+                id: kept.targetInfo.id,
+                ..Default::default()
+            });
+        }
+        let layout = config.excluding(&BTreeSet::from([[2, 0, 0]])).unwrap();
+        layout.check_submission().unwrap();
+        let kept = layout.independent([2, 0, 1]).unwrap();
+        assert_eq!(layout.source(kept).unwrap().position.x, 3840);
+        assert_eq!(
+            unsafe { kept.sourceInfo.Anonymous.modeInfoIdx },
+            0x0001_ffff
+        );
+        assert_eq!(
+            unsafe { kept.targetInfo.Anonymous.modeInfoIdx },
+            0x0002_0003
+        );
+        assert_eq!(
+            layout.modes[3].infoType,
+            DISPLAYCONFIG_MODE_INFO_TYPE_DESKTOP_IMAGE
+        );
+    }
+
+    #[test]
+    fn distinct_adapter_sources_at_the_same_position_are_not_independent() {
+        let mut config = config();
+        let path = &mut config.paths[1];
+        path.flags |= DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        path.sourceInfo.Anonymous.modeInfoIdx = (1 << 16) | 0xffff;
+        config.modes[1].Anonymous.sourceMode = DISPLAYCONFIG_SOURCE_MODE {
+            position: POINTL::default(),
+            width: 1920,
+            height: 1080,
+            ..Default::default()
+        };
+        assert!(!same_source(&config.paths[0], &config.paths[1]));
+        assert!(config.independent([2, 0, 0]).is_none());
+        assert!(config.independent([2, 0, 1]).is_some());
     }
 }
