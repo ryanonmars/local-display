@@ -38,3 +38,30 @@ fn rotate_log(path: &Path) {
         let _ = fs::rename(path, path.with_extension("previous.log"));
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn extend_path() -> io::Result<PathBuf> {
+    Ok(log_directory()?.join("windows-extend.txt"))
+}
+
+// The watcher uses stdout for binary messages. Only the host writes this log.
+#[cfg(windows)]
+pub(crate) fn extend_log(message: &str) {
+    use std::io::Write;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Ok(_guard) = LOCK.lock() else { return };
+    let Ok(path) = extend_path() else { return };
+    rotate_log(&path);
+    if let Ok(mut file) = OpenOptions::new().append(true).create(true).open(path) {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let _ = writeln!(
+            file,
+            "{}.{:03} {:?} {message}",
+            time.as_secs(),
+            time.subsec_millis(),
+            std::thread::current().id()
+        );
+    }
+}

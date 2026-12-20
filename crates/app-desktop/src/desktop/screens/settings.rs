@@ -511,6 +511,25 @@ impl Desktop {
                                 }
                             },
                         )),
+                        #[cfg(windows)]
+                        design::settings_row("Windows Extend", Some("Startup and cleanup log"), p)
+                            .child(button(
+                                "open-extend-log",
+                                "Open Extend Log",
+                                p,
+                                Button::Secondary,
+                                cx,
+                                |view, _, cx| match crate::local_diagnostics::extend_path() {
+                                    Ok(path) if path.is_file() => cx.open_with_system(&path),
+                                    _ => {
+                                        view.notice = Some((
+                                            "No Extend log available. Try Extend first.".into(),
+                                            true,
+                                        ));
+                                        cx.notify();
+                                    }
+                                },
+                            )),
                         design::settings_row("Session report", None, p)
                             .when(self.latest_report.is_none(), |row| {
                                 row.child(detail("No session measurements yet", p))

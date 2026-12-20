@@ -255,41 +255,118 @@ pub fn attach_pool(
     hz: u32,
     target: Target,
     instance: &str,
-) -> Result<isize, String> {
-    let dimensions = (width, height, hz);
-    let mut owned = OWNED.lock().unwrap();
+) -> Result<(), String> {
+    let owned = OWNED.lock().unwrap();
     let _guard = topology_lock()?;
     if owned.contains_key(&id) || owned.values().any(|l| l.target == target) {
-        return Err(CHANGED.into());
+        return Err("The display or receiver is already in use.".into());
     }
     let config = Config::query(QDC_ALL_PATHS)?;
     let pool = config.dedicated_pool(instance)?;
     if !pool.available.contains(&target) || pool.enabled.contains(&target) {
-        return Err(CHANGED.into());
+        return Err("Reserved virtual monitor is no longer inactive and available.".into());
     }
-    config.extended(target, dimensions)?.apply()?;
-    // CCD applies synchronously. Resolve the exact, independently active GDI
-    // source before handing the monitor to capture. Roll back our own change
-    // if the requested video mode did not survive driver negotiation.
-    if let Ok(current) = Config::query(QDC_ONLY_ACTIVE_PATHS)
-        && current
-            .dedicated_pool(instance)
-            .is_ok_and(|p| p.enabled.contains(&target))
-        && let Some(monitor) = current.resolve(target, dimensions)
-    {
-        owned.insert(
-            id,
-            Lease {
-                generation: next_generation(),
-                target,
-                monitor,
-                dimensions,
-            },
-        );
-        return Ok(monitor);
+    let next = config
+        .extended(target, (width, height, hz))
+        .map_err(|e| format!("Cannot select an independent display source: {e}"))?;
+    let path = next.independent(target).ok_or(CHANGED)?;
+    crate::extend_log(format!(
+        "Activating target {target:?} source {} at {width}x{height} {hz} Hz, {} active paths requested",
+        path.sourceInfo.id,
+        next.paths.len()
+    ));
+    next.apply()
+}
+
+impl Config {
+    fn pool_monitor(&self, target: Target, (w, h, hz): (u32, u32, u32)) -> Result<isize, String> {
+        let path = self
+            .independent(target)
+            .ok_or("Target has no independent active Windows display path.")?;
+        let source = self
+            .source(path)
+            .ok_or("Windows has not published the source mode.")?;
+        let actual = rate(path);
+        if (source.width, source.height) != (w, h)
+            || actual.is_none_or(|r| r.abs_diff(hz * 1000) > 100)
+        {
+            let refresh = path.targetInfo.refreshRate;
+            return Err(format!(
+                "Requested {w}x{h} {hz} Hz, Windows source {} reported {}x{} {}/{} Hz.",
+                path.sourceInfo.id,
+                source.width,
+                source.height,
+                refresh.Numerator,
+                refresh.Denominator
+            ));
+        }
+        self.monitor(path).map(|m| m.0 as isize).ok_or_else(|| {
+            format!(
+                "GDI monitor does not yet match Windows source {} at ({}, {}).",
+                path.sourceInfo.id, source.position.x, source.position.y
+            )
+        })
     }
-    deactivate(target, instance)?;
-    Err(CHANGED.into())
+}
+
+// SetDisplayConfig can return before the active paths, mode and GDI
+// HMONITOR agree. Observe without reapplying the layout. The watcher holds
+// the reservation over the entire wait and rolls back on failure.
+pub fn await_pool(
+    id: u32,
+    dimensions: (u32, u32, u32),
+    target: Target,
+    instance: &str,
+) -> Result<isize, String> {
+    let start = Instant::now();
+    let mut previous = String::new();
+    loop {
+        let result = {
+            let mut owned = OWNED.lock().unwrap();
+            if owned.contains_key(&id) || owned.values().any(|l| l.target == target) {
+                return Err("The display or receiver is already in use.".into());
+            }
+            let current = Config::query(QDC_ONLY_ACTIVE_PATHS).and_then(|config| {
+                let monitor = config.pool_monitor(target, dimensions)?;
+                if !config.dedicated_pool(instance)?.enabled.contains(&target) {
+                    return Err("Active target is not on the dedicated adapter.".into());
+                }
+                Ok(monitor)
+            });
+            if let Ok(monitor) = current {
+                owned.insert(
+                    id,
+                    Lease {
+                        generation: next_generation(),
+                        target,
+                        monitor,
+                        dimensions,
+                    },
+                );
+            }
+            current
+        };
+        let elapsed = start.elapsed();
+        match result {
+            Ok(monitor) => {
+                crate::extend_log(format!(
+                    "Target {target:?} independent mode and GDI monitor ready after {} ms",
+                    elapsed.as_millis()
+                ));
+                return Ok(monitor);
+            }
+            Err(reason) => {
+                if previous != reason {
+                    crate::extend_log(format!("Waiting for target {target:?}: {reason}"));
+                    previous = reason;
+                }
+                if elapsed >= Duration::from_millis(2500) {
+                    return Err(format!("Monitor activation timed out. {previous}"));
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    }
 }
 
 pub fn detach_pool(target: Target, instance: &str) -> Result<(), String> {
@@ -382,6 +459,26 @@ mod tests {
             config
                 .pool(INSTANCE, |_| Some(r"\\?\ROOT#DISPLAY#0001#{guid}".into()))
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn inactive_and_wrong_mode_are_distinguished_before_gdi_lookup() {
+        let mut config = config();
+        let target = [2, 0, 1];
+        let mode = (1920, 1080, 60);
+        assert!(
+            config
+                .pool_monitor(target, mode)
+                .unwrap_err()
+                .contains("reported")
+        );
+        config.paths[2].flags = 0;
+        assert!(
+            config
+                .pool_monitor(target, mode)
+                .unwrap_err()
+                .contains("independent")
         );
     }
 

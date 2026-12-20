@@ -25,6 +25,15 @@ use tokio::{
     time::timeout,
 };
 
+fn stage(request: Request, message: &str) {
+    if request.kind == display_protocol::SessionKind::Extend {
+        #[cfg(windows)]
+        crate::local_diagnostics::extend_log(message);
+        #[cfg(not(windows))]
+        tracing::info!("{message}");
+    }
+}
+
 pub(super) struct Authorization {
     pub pin: [u8; 32],
     #[cfg(windows)]
@@ -61,12 +70,18 @@ pub(super) async fn serve(
     authorization: &Authorization,
 ) -> SessionResult {
     loop {
+        stage(request, "Waiting for authenticated media connection");
         let peer = tokio::select! {
             _ = wait_for_stop(&mut stop) => return Ok(()),
-            result = timeout(Duration::from_secs(15),receiver.accept()) => result??,
+            result = timeout(Duration::from_secs(15),receiver.accept()) => result
+                .map_err(|_| "Receiver accepted but did not open the media connection within 15 seconds.")?
+                .map_err(|e| format!("Media connection failed: {e}"))?,
         };
         let result = session(&peer, &mut stop, request, progress, authorization, capture).await;
         peer.close();
+        if let Err(error) = &result {
+            stage(request, &format!("Media session error: {error}"));
+        }
         match result {
             Ok(()) => return Ok(()),
             Err(error)
@@ -143,18 +158,24 @@ async fn session(
     + Send
     + 'static,
 ) -> SessionResult {
+    stage(request, "Media connected. Waiting for H.264 start request");
     let (mut out, mut input, start) = tokio::select! {
         _=wait_for_stop(stop)=>return Ok(()),
         result=timeout(CONTROL_TIMEOUT,async {
             let (out,mut input)=peer.accept_control().await?;
             let start=read_control(&mut input).await?;
             Ok::<_,Box<dyn std::error::Error+Send+Sync>>((out,input,start))
-        })=>result??,
+        })=>result.map_err(|_| "Timed out waiting for the receiver’s H.264 start request.")?
+            .map_err(|e| format!("Reading the receiver’s start request failed: {e}"))?,
     };
     let Request { kind, mode } = request;
     if !supported(request)
         || !matches!(start,Control::Start{kind:k,mode:m,codec:Codec::H264} if k==kind && m==mode)
     {
+        stage(
+            request,
+            "Rejected start request. Mode or session kind differs from invitation.",
+        );
         return finish_control(
             &mut out,
             &Control::Rejected {
@@ -178,6 +199,7 @@ async fn session(
     let worker_key = keyframe.clone();
     let monitor = Arc::new(AtomicIsize::new(0));
     let worker_monitor = monitor.clone();
+    stage(request, "Start request matched. Starting capture worker");
     let worker = tokio::task::spawn_blocking(move || {
         capture(request, tx, worker_key, serial, worker_monitor)
     });
@@ -188,18 +210,30 @@ async fn session(
             first = timeout(Duration::from_secs(20), frames.recv()) => first,
         };
         let Ok(Some(first)) = first else {
+            let reason = if first.is_err() {
+                "Timed out waiting for the first encoded keyframe after 20 seconds."
+            } else {
+                "Capture ended before the first encoded keyframe."
+            };
+            stage(request, reason);
             let rejection = Control::Rejected {
                 reason: RejectReason::PlatformFailure,
             };
             finish_control(&mut out, &rejection).await?;
-            return Err("Windows could not start the display stream.".into());
+            return Err(reason.into());
         };
+        stage(request, "First keyframe ready. Acknowledging display start");
         timeout(
             CONTROL_TIMEOUT,
             write_control(&mut out, &Control::Started { mode }),
         )
-        .await??;
-        let mut video = timeout(CONTROL_TIMEOUT, peer.open_video()).await??;
+        .await
+        .map_err(|_| "Display start acknowledgement timed out.")?
+        .map_err(|e| format!("Display start acknowledgement failed: {e}"))?;
+        let mut video = timeout(CONTROL_TIMEOUT, peer.open_video())
+            .await
+            .map_err(|_| "Video stream opening timed out.")?
+            .map_err(|e| format!("Opening video stream failed: {e}"))?;
         #[cfg(windows)]
         let _input = if serial != 0 {
             super::windows_input::start(
@@ -239,6 +273,7 @@ async fn session(
             let mut report = tokio::time::interval(REPORT_INTERVAL);
             report.tick().await;
             let mut pending = Some(first);
+            let mut initial = true;
             while pending.is_some() || !frames.is_closed() || !frames.is_empty() {
                 let frame = match pending.take() {
                     Some(frame) => Some(frame),
@@ -249,7 +284,14 @@ async fn session(
                 };
                 if let Some(frame) = frame {
                     let begin = Instant::now();
-                    timeout(CONTROL_TIMEOUT, write_frame(&mut video, &frame)).await??;
+                    timeout(CONTROL_TIMEOUT, write_frame(&mut video, &frame))
+                        .await
+                        .map_err(|_| "Video transmission timed out.")?
+                        .map_err(|e| format!("Video transmission failed: {e}"))?;
+                    if initial {
+                        stage(request, "First keyframe written to the QUIC video stream");
+                        initial = false;
+                    }
                     sample.count += 1;
                     sample.bytes += frame.bytes.len() as u64;
                     sample.write_ns += begin.elapsed().as_nanos() as u64;
@@ -294,7 +336,9 @@ async fn session(
     }
     .await;
     drop(frames);
-    worker.await??;
+    let outcome = worker.await?;
+    stage(request, "Capture worker exited");
+    outcome?;
     result
 }
 
@@ -334,6 +378,67 @@ mod tests {
                 mode
             }));
         }
+    }
+
+    #[tokio::test]
+    async fn extend_startup_failure_releases_worker_and_reports_the_original_stage() {
+        let a = Identity::generate().unwrap();
+        let b = Identity::generate().unwrap();
+        let host = PairedEndpoint::bind(LOOPBACK, &a, &pin(&b).unwrap()).unwrap();
+        let client = PairedEndpoint::bind(LOOPBACK, &b, &pin(&a).unwrap()).unwrap();
+        let request = Request {
+            kind: SessionKind::Extend,
+            mode: DEFAULT_MODE,
+        };
+        let (progress, _rx) = watch::channel(HostProgress::Starting);
+        let (_stop, mut stop) = watch::channel(false);
+        let (released, mut done) = tokio::sync::oneshot::channel();
+        let serving = async {
+            let peer = host.accept().await.unwrap();
+            let error = session(
+                &peer,
+                &mut stop,
+                request,
+                &progress,
+                &Authorization { pin: [1; 32] },
+                move |_, frames, _, _, _| {
+                    drop(frames);
+                    released.send(()).unwrap();
+                    Err("Monitor activation timed out".into())
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error.to_string(), "Monitor activation timed out");
+            assert!(done.try_recv().is_ok());
+            assert!(matches!(*progress.borrow(), HostProgress::Starting));
+        };
+        let receiving = async {
+            let peer = client.connect(host.local_addr().unwrap()).await.unwrap();
+            let (mut out, mut input) = peer.open_control().await.unwrap();
+            write_control(
+                &mut out,
+                &Control::Start {
+                    kind: request.kind,
+                    mode: request.mode,
+                    codec: Codec::H264,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_control(&mut input).await.unwrap(),
+                Control::Rejected {
+                    reason: RejectReason::PlatformFailure
+                }
+            );
+            assert_eq!(input.read(&mut [0; 1]).await.unwrap(), None);
+        };
+        timeout(Duration::from_secs(6), async {
+            tokio::join!(serving, receiving)
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

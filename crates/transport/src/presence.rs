@@ -351,11 +351,42 @@ impl PresenceEndpoint {
         peer: &TrustedPeer,
         query: Query,
     ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + use<> {
+        self.exchange_reporting(address, peer, query, DEADLINE, |_| {})
+    }
+
+    /// Report invitation progress without exposing peer addresses or credentials.
+    pub async fn offer_extend(
+        &self,
+        address: SocketAddr,
+        peer: &TrustedPeer,
+        mode: DisplayMode,
+        mut progress: impl FnMut(&'static str),
+    ) -> Result<OfferReply, TransportError> {
+        progress("validating display mode");
+        let query = Query::Offer(encode_offer(SessionKind::Extend, mode)?);
+        // A user-initiated connection can outlast the short discovery probe.
+        // Allow one longer handshake, never resend a pending invitation.
+        let reply = self
+            .exchange_reporting(address, peer, query, Duration::from_secs(5), &mut progress)
+            .await?;
+        progress("decoding invitation reply");
+        OfferReply::decode(&reply)
+    }
+
+    fn exchange_reporting<F: FnMut(&'static str)>(
+        &self,
+        address: SocketAddr,
+        peer: &TrustedPeer,
+        query: Query,
+        connect_budget: Duration,
+        mut progress: F,
+    ) -> impl Future<Output = Result<Vec<u8>, TransportError>> + use<F> {
         let endpoint = self.endpoint.clone();
         let identity = self.identity.clone();
         let transport = self.transport.clone();
         let expected = peer.0.clone();
         async move {
+            progress("preparing invitation");
             if !is_local_route(address.ip()) {
                 return Err(TransportError::NonLocalAddress);
             }
@@ -376,8 +407,13 @@ impl PresenceEndpoint {
                 .map_err(|_| TransportError::Config)?;
             let mut client = quinn::ClientConfig::new(Arc::new(crypto));
             client.transport_config(transport);
-            let connection =
-                timeout(DEADLINE, endpoint.connect_with(client, address, TLS_NAME)?).await??;
+            progress("opening invitation connection");
+            let connection = timeout(
+                connect_budget,
+                endpoint.connect_with(client, address, TLS_NAME)?,
+            )
+            .await??;
+            progress("checking invitation identity");
             if exact_certificate(&connection) != Some(expected) {
                 return Err(TransportError::PeerIdentity);
             }
@@ -388,6 +424,7 @@ impl PresenceEndpoint {
                 }
                 _ => (REQUEST, 4, DEADLINE),
             };
+            progress("sending display invitation");
             let mut receive = timeout(DEADLINE, async {
                 let (mut send, receive) = connection.open_bi().await?;
                 send.write_all(message).await.map_err(protocol_error)?;
@@ -395,6 +432,7 @@ impl PresenceEndpoint {
                 Ok::<_, TransportError>(receive)
             })
             .await??;
+            progress("waiting for invitation reply");
             let reply = timeout(reply_deadline, receive.read_to_end(max_reply_bytes))
                 .await?
                 .map_err(protocol_error)?;
@@ -680,6 +718,7 @@ mod tests {
 
         let client = local_endpoint(&host, MAC);
         for decision in [OfferReply::Accepted, OfferReply::Declined, OfferReply::Busy] {
+            let mut stages = Vec::new();
             let (server_result, client_result) = tokio::join!(
                 async {
                     server
@@ -695,10 +734,19 @@ mod tests {
                         })
                         .await
                 },
-                client.offer(receiver_address, &receiver_pin, SessionKind::Extend, MODE),
+                client.offer_extend(receiver_address, &receiver_pin, MODE, |stage| stages
+                    .push(stage)),
             );
             server_result.unwrap();
             assert_eq!(client_result.unwrap(), decision);
+            assert_eq!(stages.last(), Some(&"decoding invitation reply"));
+            assert_eq!(
+                stages
+                    .iter()
+                    .filter(|s| **s == "sending display invitation")
+                    .count(),
+                1
+            );
         }
     }
 

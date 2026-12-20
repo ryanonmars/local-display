@@ -16,6 +16,7 @@ use windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
         DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat},
+        SizeInt32,
     },
     Win32::{
         Foundation::{E_FAIL, HMODULE, POINT},
@@ -133,6 +134,57 @@ pub struct Capture {
     verify_at: Instant,
 }
 
+// The topology APIs may report the final geometry before the compositor
+// exposes it to WGC. Probe without starting capture, only on our leased path.
+fn extended_item(
+    lease: &Lease,
+    width: u32,
+    height: u32,
+) -> WinResult<(GraphicsCaptureItem, SizeInt32)> {
+    let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let probe = || -> WinResult<_> {
+        lease.verify().map_err(|e| Error::new(E_FAIL, e))?;
+        // SAFETY: Only the leased monitor may be captured. Its identity is
+        // checked on both sides of the WinRT call and again before startup.
+        let item: GraphicsCaptureItem =
+            unsafe { interop.CreateForMonitor(HMONITOR(lease.monitor as _))? };
+        let size = item.Size()?;
+        if size.Width != width as i32 || size.Height != height as i32 {
+            return Err(Error::new(
+                E_FAIL,
+                format!(
+                    "WGC reported {}x{}, expected {width}x{height}",
+                    size.Width, size.Height
+                ),
+            ));
+        }
+        lease.verify().map_err(|e| Error::new(E_FAIL, e))?;
+        Ok((item, size))
+    };
+    let start = Instant::now();
+    let mut retrying = false;
+    loop {
+        match probe() {
+            Ok(result) => {
+                crate::extend_log(format!(
+                    "WGC monitor {:#x} ready at {width}x{height} after {} ms",
+                    lease.monitor,
+                    start.elapsed().as_millis()
+                ));
+                return Ok(result);
+            }
+            Err(e) if start.elapsed() < Duration::from_secs(2) => {
+                if !retrying {
+                    crate::extend_log(format!("Waiting for WGC monitor {:#x}: {e}", lease.monitor));
+                    retrying = true;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl Capture {
     pub fn start(width: u32, height: u32, fps: u32) -> Result<Self, String> {
         Self::open(width, height, fps, None)
@@ -140,7 +192,11 @@ impl Capture {
     }
 
     pub fn extend(serial: u32, width: u32, height: u32, fps: u32) -> Result<(Self, isize), String> {
-        let lease = Lease::create(serial, width, height, fps)?;
+        crate::extend_log(format!(
+            "Requesting virtual monitor {width}x{height} at {fps} Hz"
+        ));
+        let lease = Lease::create(serial, width, height, fps)
+            .map_err(|e| format!("Virtual monitor setup failed: {e}"))?;
         let handle = lease.monitor;
         Self::open(width, height, fps, Some(lease))
             .map(|source| (source, handle))
@@ -156,48 +212,71 @@ impl Capture {
         {
             return Err(Error::new(E_FAIL, "Unsupported video mode"));
         }
-        let runtime = Runtime::start()?;
-        let item = if let Some(lease) = &monitor {
-            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            // SAFETY: Keep the lease through capture teardown. Never fall back
-            // to the primary monitor if the virtual target disappears.
-            unsafe { interop.CreateForMonitor(HMONITOR(lease.monitor as _))? }
-        } else {
-            primary_monitor()?
+        let stage = |name: &'static str| {
+            if monitor.is_some() {
+                crate::extend_log(format!("Starting {name}"));
+            }
+            let extended = monitor.is_some();
+            move |error: Error| {
+                if extended {
+                    Error::new(error.code(), format!("{name}: {error}"))
+                } else {
+                    error
+                }
+            }
         };
-        let size = item.Size()?;
-        if let Some(lease) = &monitor
-            && (size.Width != width as i32
-                || size.Height != height as i32
-                || lease.verify().is_err())
-        {
-            return Err(Error::new(
-                E_FAIL,
-                "Windows changed the extended monitor configuration",
-            ));
-        }
-        let device = graphics_device()?;
-        let processor = Processor::new(&device, size, width, height, fps)?;
-        let encoder = Encoder::new(&device, width, height, fps)?;
-        let dxgi: IDXGIDevice = device.cast()?;
+        let init = stage("WinRT and Media Foundation");
+        let runtime = Runtime::start().map_err(init)?;
+        let (item, size) = if let Some(lease) = &monitor {
+            let identify = stage("Windows Graphics Capture monitor lookup");
+            extended_item(lease, width, height).map_err(identify)?
+        } else {
+            let item = primary_monitor()?;
+            let size = item.Size()?;
+            (item, size)
+        };
+        let gpu = stage("Direct3D capture device");
+        let device = graphics_device().map_err(gpu)?;
+        let processor_init = stage("GPU video conversion");
+        let processor =
+            Processor::new(&device, size, width, height, fps).map_err(processor_init)?;
+        let encoder_init = stage("hardware H.264 encoder");
+        let encoder = Encoder::new(&device, width, height, fps).map_err(encoder_init)?;
+        let wgc = stage("Windows Graphics Capture session");
+        let dxgi: IDXGIDevice = device.cast().map_err(wgc)?;
         // SAFETY: The DXGI interface and graphics device stay alive through capture.
-        let winrt: IDirect3DDevice =
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi)? }.cast()?;
+        let winrt: IDirect3DDevice = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }
+            .and_then(|device| device.cast())
+            .map_err(wgc)?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt,
             DirectXPixelFormat::B8G8R8A8UIntNormalized,
             2,
             size,
-        )?;
-        let session = pool.CreateCaptureSession(&item)?;
+        )
+        .map_err(wgc)?;
+        let session = pool.CreateCaptureSession(&item).map_err(wgc)?;
         let closed = Arc::new(AtomicBool::new(false));
         let signal = closed.clone();
-        let closed_token = item.Closed(&TypedEventHandler::new(move |_, _| {
-            signal.store(true, Ordering::Release);
-            Ok(())
-        }))?;
+        if let Some(lease) = &monitor {
+            lease.verify().map_err(|e| Error::new(E_FAIL, e))?;
+        }
+        let closed_token = item
+            .Closed(&TypedEventHandler::new(move |_, _| {
+                signal.store(true, Ordering::Release);
+                Ok(())
+            }))
+            .map_err(wgc)?;
         // WGC includes the cursor by default. Keep Windows' capture border.
-        session.StartCapture()?;
+        if let Err(error) = session.StartCapture() {
+            let _ = item.RemoveClosed(closed_token);
+            let _ = session.Close();
+            let _ = pool.Close();
+            return Err(wgc(error));
+        }
+        if monitor.is_some() {
+            crate::extend_log("WGC started, waiting for the first frame".to_owned());
+        }
         Ok(Self {
             session,
             item,
@@ -234,8 +313,17 @@ impl Capture {
             return Err(Error::new(E_FAIL, "The captured monitor closed"));
         }
         if let Some(frame) = self.encoder.poll()? {
-            self.startup_deadline = None;
-            return Ok(Some(frame));
+            if self.monitor.is_some() && self.startup_deadline.is_some() && !frame.keyframe {
+                // The receiver cannot start on a delta. Keep feeding even
+                // a static virtual desktop until the first keyframe.
+                self.force = true;
+            } else {
+                if self.monitor.is_some() && self.startup_deadline.is_some() {
+                    crate::extend_log("First H.264 keyframe ready".to_owned());
+                }
+                self.startup_deadline = None;
+                return Ok(Some(frame));
+            }
         }
         let now = Instant::now();
         if self
@@ -244,7 +332,17 @@ impl Capture {
         {
             return Err(Error::new(
                 E_FAIL,
-                "No initial frame from Windows hardware encoder",
+                if self.monitor.is_some() && self.latest.is_none() {
+                    if self.encoder.ready() {
+                        "Windows Graphics Capture produced no frame for the virtual monitor"
+                    } else {
+                        "Hardware H.264 encoder did not request input"
+                    }
+                } else if self.monitor.is_some() {
+                    "Hardware H.264 encoder produced no initial keyframe"
+                } else {
+                    "No initial frame from Windows hardware encoder"
+                },
             ));
         }
         if now >= self.next && self.encoder.ready() {
@@ -263,6 +361,9 @@ impl Capture {
                         E_FAIL,
                         "Monitor size changed. Reconnect the display.",
                     ));
+                }
+                if self.monitor.is_some() && self.latest.is_none() {
+                    crate::extend_log("First WGC frame received, converting for H.264".to_owned());
                 }
                 let access: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
                 // SAFETY: This frame remains alive through the GPU blit.
@@ -291,6 +392,9 @@ impl Capture {
 
 impl Drop for Capture {
     fn drop(&mut self) {
+        if let Some(lease) = &self.monitor {
+            crate::extend_log(format!("Closing WGC monitor {:#x}", lease.monitor));
+        }
         let _ = self.item.RemoveClosed(self.closed_token);
         let _ = self.session.Close();
         let _ = self.pool.Close();

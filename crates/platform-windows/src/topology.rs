@@ -1,7 +1,7 @@
 //! Use Windows desktop pixels for topology (including on mixed-DPI desktops).
 //! DPI affects the size of content on the monitor, not its desktop bounds.
 mod pool;
-pub use pool::{attach_pool, detach_pool, pool_targets, prepare_pool};
+pub use pool::{attach_pool, await_pool, detach_pool, pool_targets, prepare_pool};
 
 use std::{
     collections::BTreeMap,
@@ -156,7 +156,7 @@ impl Config {
             if monitor.is_invalid()
                 || !GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
                 || DisplayConfigGetDeviceInfo(&mut name.header) != 0
-                || text(&name.viewGdiDeviceName) != text(&info.szDevice)
+                || !text(&name.viewGdiDeviceName).eq_ignore_ascii_case(&text(&info.szDevice))
             {
                 return None;
             }
@@ -194,7 +194,15 @@ impl Config {
                 )
             };
             if status != 0 {
-                return Err(format!("Windows rejected this display layout ({status})."));
+                let action = if operation == SDC_VALIDATE {
+                    "validate"
+                } else {
+                    "apply"
+                };
+                return Err(format!(
+                    "SetDisplayConfig could not {action} the layout: {}",
+                    std::io::Error::from_raw_os_error(status)
+                ));
             }
         }
         Ok(())

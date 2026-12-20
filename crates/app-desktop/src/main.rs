@@ -54,6 +54,8 @@ fn main() -> std::process::ExitCode {
     {
         desktop::init_tracing(args.is_empty());
     }
+    #[cfg(windows)]
+    display_platform_windows::set_extend_log(local_diagnostics::extend_log);
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

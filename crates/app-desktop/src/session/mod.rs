@@ -157,6 +157,15 @@ pub(crate) fn open_paired_host(
     tokio::sync::oneshot::Receiver<SessionResult>,
     watch::Sender<bool>,
 )> {
+    #[cfg(windows)]
+    if request.kind == SessionKind::Extend {
+        crate::local_diagnostics::extend_log(&format!(
+            "Begin Extend {} {:?}, {} candidate(s)",
+            crate::local_diagnostics::version(),
+            request.mode,
+            addresses.len()
+        ));
+    }
     if scale.is_some() && (request.kind != SessionKind::Extend || !matches!(scale, Some(1 | 2))) {
         return Err("Only extended displays support a desktop scale of 1× or 2×.".into());
     }
@@ -172,7 +181,10 @@ pub(crate) fn open_paired_host(
     if request.kind == SessionKind::Extend
         && !display_platform_windows::virtual_display::available()
     {
-        return Err(display_platform_windows::virtual_display::installation_hint().into());
+        let error =
+            "Extend preflight failed. Windows could not identify the virtual display adapter.";
+        crate::local_diagnostics::extend_log(error);
+        return Err(error.into());
     }
     let identity = Arc::new(display_pairing::load_identity()?);
     let trusted = display_pairing::load_trusted_peer(label)?;
@@ -226,8 +238,17 @@ pub(crate) fn open_paired_host(
         Ok("1") => MediaPolicy::Cursor,
         _ => MediaPolicy::Legacy,
     };
-    let mut reservation =
-        listener::Reservation::register(identity.clone(), &trusted, addresses, policy)?;
+    let registration =
+        listener::Reservation::register(identity.clone(), &trusted, addresses, policy);
+    #[cfg(windows)]
+    if request.kind == SessionKind::Extend
+        && let Err(error) = &registration
+    {
+        let message = format!("Extend media listener setup failed: {error}");
+        crate::local_diagnostics::extend_log(&message);
+        return Err(message.into());
+    }
+    let mut reservation = registration?;
     let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
@@ -248,14 +269,31 @@ pub(crate) fn open_paired_host(
                             can_receive: true,
                         },
                     )?;
-                    let reply = tokio::select! {
-                        _ = wait_for_stop(&mut cancel) => return Ok(()),
-                        reply = presence.offer(route, &trusted, request.kind, request.mode) => reply
+                    let invitation = async {
+                        #[cfg(windows)]
+                        if request.kind == SessionKind::Extend {
+                            let mut stage = "creating invitation";
+                            let start = std::time::Instant::now();
+                            let result = presence.offer_extend(route, &trusted, request.mode, |next| {
+                                stage = next;
+                                crate::local_diagnostics::extend_log(&format!("Invitation +{} ms: {next}", start.elapsed().as_millis()));
+                            }).await;
+                            return result.map_err(|error| format!("Extend failed while {stage}: {error}. No monitor was allocated."));
+                        }
+                        presence.offer(route, &trusted, request.kind, request.mode).await
                             .map_err(|error| {
                                 tracing::info!(%error, "display request could not be delivered");
-                                "Could not reach the display receiver. Make sure both computers are running this version of Local Display."
-                            })?,
+                                "Could not reach the display receiver. Make sure both computers are running this version of Local Display.".to_owned()
+                            })
                     };
+                    let reply = tokio::select! {
+                        _ = wait_for_stop(&mut cancel) => return Ok(()),
+                        reply = invitation => reply?,
+                    };
+                    #[cfg(windows)]
+                    if request.kind == SessionKind::Extend {
+                        crate::local_diagnostics::extend_log(&format!("Invitation reply: {reply:?}"));
+                    }
                     match reply {
                         OfferReply::Accepted => {
                             progress.send_replace(HostProgress::Starting);
@@ -273,6 +311,13 @@ pub(crate) fn open_paired_host(
                 })
             });
             drop(reservation);
+            #[cfg(windows)]
+            if request.kind == SessionKind::Extend {
+                crate::local_diagnostics::extend_log(&match &result {
+                    Ok(()) => "Extend ended. Listener reservation released.".to_owned(),
+                    Err(error) => format!("Extend failed: {error}. Listener reservation released."),
+                });
+            }
             let _ = finished.send(result);
         })?;
     Ok((completion, stop))

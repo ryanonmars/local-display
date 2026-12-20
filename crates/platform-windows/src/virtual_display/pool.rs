@@ -47,9 +47,7 @@ impl Pool {
             .read(true)
             .share_mode(if exclusive { 0 } else { 1 })
             .open(path)
-            .map_err(|_| {
-                "Close running displays and check the virtual display installation.".to_owned()
-            })?;
+            .map_err(|e| format!("Cannot open virtual monitor pool record: {e}"))?;
         let mut data = String::new();
         (&mut file)
             .take(513)
@@ -99,6 +97,10 @@ fn detach(instance: &str, target: Target) -> Result<(), String> {
 }
 
 pub fn watch() -> Result<(), String> {
+    run_watcher().inspect_err(|error| eprintln!("{error}"))
+}
+
+fn run_watcher() -> Result<(), String> {
     let mut input = std::io::stdin().lock();
     let mut output = std::io::stdout().lock();
     let mut token = [0u8; 4];
@@ -109,16 +111,16 @@ pub fn watch() -> Result<(), String> {
     }
     let pool = Pool::open(false)?;
     let targets = topology::pool_targets(&pool.instance)?;
-    let (target, _reservation) = pool_protocol::preferred(targets, serial)
-        .into_iter()
-        .find_map(|target| {
-            let handle = reserve(target)?;
-            topology::pool_targets(&pool.instance)
-                .ok()?
-                .contains(&target)
-                .then_some((target, handle))
-        })
-        .ok_or(FULL)?;
+    let mut reservation = None;
+    for target in pool_protocol::preferred(targets, serial) {
+        if let Some(handle) = reserve(target)
+            && topology::pool_targets(&pool.instance)?.contains(&target)
+        {
+            reservation = Some((target, handle));
+            break;
+        }
+    }
+    let (target, _reservation) = reservation.ok_or(FULL)?;
     for word in target {
         output.write_all(&word.to_le_bytes()).map_err(|_| FULL)?;
     }
@@ -143,39 +145,52 @@ impl Guard {
         hz: u32,
     ) -> Result<(Self, isize), String> {
         let pool = Pool::open(false)?;
+        crate::extend_log(format!(
+            "Monitor allocation: {} configured slots, requesting {width}x{height} {hz} Hz",
+            pool.count
+        ));
         let child = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
             .arg("--vdd-watch")
             .creation_flags(CREATE_NO_WINDOW.0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| format!("Cannot start monitor watcher: {e}"))?;
         let mut guard = Self {
             child,
             instance: pool.instance,
             target: None,
         };
         let pipe = guard.child.stdin.as_mut().ok_or(FULL)?;
-        pipe.write_all(&serial.to_le_bytes()).map_err(|_| FULL)?;
+        pipe.write_all(&serial.to_le_bytes())
+            .map_err(|e| format!("Cannot request a monitor from the watcher: {e}"))?;
         let mut reply = guard.child.stdout.take().ok_or(FULL)?;
         let mut target = [0; 3];
         for word in &mut target {
             let mut bytes = [0; 4];
-            reply.read_exact(&mut bytes).map_err(|_| FULL)?;
+            if let Err(e) = reply.read_exact(&mut bytes) {
+                // Signal EOF before collecting the watcher's bounded error message.
+                drop(guard.child.stdin.take());
+                let reason = watcher_error(&mut guard.child);
+                return Err(format!("Monitor reservation failed: {reason} ({e})"));
+            }
             *word = u32::from_le_bytes(bytes);
         }
-        pipe.write_all(&[pool_protocol::ARM]).map_err(|_| FULL)?;
-        match topology::attach_pool(serial, width, height, hz, target, &guard.instance) {
-            Ok(monitor) => {
-                guard.target = Some(target);
-                Ok((guard, monitor))
-            }
-            Err(error) => {
-                let _ = pipe.write_all(&[pool_protocol::CANCEL]);
-                Err(error)
-            }
+        pipe.write_all(&[pool_protocol::ARM])
+            .map_err(|e| format!("Cannot arm monitor cleanup: {e}"))?;
+        crate::extend_log(format!("Monitor allocation: reserved target {target:?}"));
+        if let Err(error) =
+            topology::attach_pool(serial, width, height, hz, target, &guard.instance)
+        {
+            let _ = pipe.write_all(&[pool_protocol::CANCEL]);
+            return Err(format!("Display topology update failed: {error}"));
         }
+        // Once Windows accepts the layout, even a failed monitor lookup must
+        // leave the watcher armed for cleanup.
+        guard.target = Some(target);
+        let monitor = topology::await_pool(serial, (width, height, hz), target, &guard.instance)?;
+        Ok((guard, monitor))
     }
 
     pub(super) fn check(&self) -> Result<(), String> {
@@ -187,14 +202,30 @@ impl Guard {
     }
 }
 
+fn watcher_error(child: &mut Child) -> String {
+    let mut reason = String::new();
+    if let Some(pipe) = child.stderr.take() {
+        let _ = pipe.take(2048).read_to_string(&mut reason);
+    }
+    reason.trim().to_owned()
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
         drop(self.child.stdin.take());
-        if !self.child.wait().is_ok_and(|status| status.success())
-            && let Some(target) = self.target
-            && let Some(_reservation) = reserve(target)
-        {
-            let _ = detach(&self.instance, target);
+        let status = self.child.wait();
+        let Some(target) = self.target else { return };
+        if status.is_ok_and(|status| status.success()) {
+            crate::extend_log(format!("Monitor cleanup: released {target:?}"));
+        } else {
+            let reason = watcher_error(&mut self.child);
+            crate::extend_log(format!(
+                "Monitor cleanup: watcher failed for {target:?}: {reason}"
+            ));
+            if let Some(_reservation) = reserve(target) {
+                let retry = detach(&self.instance, target);
+                crate::extend_log(format!("Monitor cleanup: retry for {target:?}: {retry:?}"));
+            }
         }
     }
 }
