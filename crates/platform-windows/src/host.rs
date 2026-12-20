@@ -1,8 +1,9 @@
-//! One Windows Graphics Capture session per outgoing mirror. Keep its WinRT
+//! One Windows Graphics Capture session per outgoing display. Keep its WinRT
 //! apartment and all graphics objects on the owning capture worker.
 mod encoder;
 mod processor;
 
+use crate::virtual_display::Lease;
 use encoder::Encoder;
 use processor::Processor;
 use std::sync::{
@@ -22,7 +23,7 @@ use windows::{
             Direct3D::D3D_DRIVER_TYPE_HARDWARE,
             Direct3D11::*,
             Dxgi::IDXGIDevice,
-            Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
+            Gdi::{HMONITOR, MONITOR_DEFAULTTOPRIMARY, MonitorFromPoint},
         },
         Media::MediaFoundation::*,
         System::WinRT::{
@@ -128,15 +129,25 @@ pub struct Capture {
     force: bool,
     latest: Option<ID3D11Texture2D>,
     _runtime: Runtime,
+    monitor: Option<Lease>,
+    verify_at: Instant,
 }
 
 impl Capture {
     pub fn start(width: u32, height: u32, fps: u32) -> Result<Self, String> {
-        Self::open(width, height, fps)
+        Self::open(width, height, fps, None)
             .map_err(|e| format!("Unable to start Windows hardware mirroring: {e}"))
     }
 
-    fn open(width: u32, height: u32, fps: u32) -> WinResult<Self> {
+    pub fn extend(serial: u32, width: u32, height: u32, fps: u32) -> Result<(Self, isize), String> {
+        let lease = Lease::create(serial, width, height, fps)?;
+        let handle = lease.monitor;
+        Self::open(width, height, fps, Some(lease))
+            .map(|source| (source, handle))
+            .map_err(|e| format!("Cannot capture the extended Windows monitor: {e}"))
+    }
+
+    fn open(width: u32, height: u32, fps: u32, monitor: Option<Lease>) -> WinResult<Self> {
         if !(1..=120).contains(&fps)
             || !(2..=4096).contains(&width)
             || !(2..=4096).contains(&height)
@@ -146,8 +157,25 @@ impl Capture {
             return Err(Error::new(E_FAIL, "Unsupported video mode"));
         }
         let runtime = Runtime::start()?;
-        let item = primary_monitor()?;
+        let item = if let Some(lease) = &monitor {
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            // SAFETY: Keep the lease through capture teardown. Never fall back
+            // to the primary monitor if the virtual target disappears.
+            unsafe { interop.CreateForMonitor(HMONITOR(lease.monitor as _))? }
+        } else {
+            primary_monitor()?
+        };
         let size = item.Size()?;
+        if let Some(lease) = &monitor
+            && (size.Width != width as i32
+                || size.Height != height as i32
+                || lease.verify().is_err())
+        {
+            return Err(Error::new(
+                E_FAIL,
+                "Windows changed the extended monitor configuration",
+            ));
+        }
         let device = graphics_device()?;
         let processor = Processor::new(&device, size, width, height, fps)?;
         let encoder = Encoder::new(&device, width, height, fps)?;
@@ -184,10 +212,18 @@ impl Capture {
             force: false,
             latest: None,
             _runtime: runtime,
+            monitor,
+            verify_at: Instant::now(),
         })
     }
 
     pub fn next_frame(&mut self, request_keyframe: bool) -> Result<Option<Frame>, String> {
+        if let Some(lease) = &self.monitor
+            && Instant::now() >= self.verify_at
+        {
+            lease.verify()?;
+            self.verify_at = Instant::now() + Duration::from_millis(250);
+        }
         self.force |= request_keyframe;
         self.poll()
             .map_err(|e| format!("Windows capture or encode failed: {e}"))

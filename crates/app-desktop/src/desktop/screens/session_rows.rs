@@ -367,15 +367,21 @@ impl Desktop {
                 move |view, _, cx| view.stop_peer(pin, cx),
             )),
         };
-        #[cfg(target_os = "macos")]
-        let input = if local_is_host && matches!(session, Connected { .. } | Interrupted) {
+        let input = if local_is_host
+            && (matches!(
+                session,
+                Connected {
+                    kind: SessionKind::Extend,
+                    ..
+                }
+            ) || (cfg!(target_os = "macos")
+                && matches!(session, Connected { .. } | Interrupted)))
+        {
             self.remote_input_row(pin, p, cx)
                 .map(|row| row.mx_3().py_2().border_t_1().border_color(p.border))
         } else {
             None
         };
-        #[cfg(not(target_os = "macos"))]
-        let input: Option<Div> = None;
         let settings = self
             .hosting()
             .and_then(|host| host.read(cx).displayed(pin))

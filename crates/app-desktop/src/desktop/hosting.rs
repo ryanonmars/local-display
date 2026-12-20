@@ -13,9 +13,7 @@ use display_platform_macos::{
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
     stream::{capture_access_available, request_capture_access},
 };
-#[cfg(target_os = "macos")]
-use display_protocol::DisplayMode;
-use display_protocol::SessionKind;
+use display_protocol::{DisplayMode, SessionKind};
 use gpui::{Context, Window};
 #[cfg(target_os = "macos")]
 use gpui::{Render, div, prelude::*};
@@ -86,7 +84,6 @@ impl HostedDisplay {
         self.receiver = None;
     }
 
-    #[cfg(target_os = "macos")]
     fn captured(&self) -> Option<(SessionKind, DisplayMode, u32)> {
         match self.progress {
             HostProgress::Active {
@@ -189,9 +186,7 @@ impl Hosting {
         #[cfg(target_os = "macos")]
         self.choose(kind, Some(receiver), cx);
         #[cfg(windows)]
-        if kind == SessionKind::Mirror {
-            self.start_session(kind, Some(receiver), cx);
-        }
+        self.start_session(kind, Some(receiver), cx);
     }
 }
 
@@ -324,8 +319,9 @@ impl Hosting {
     ) {
         let key = receiver.as_ref().map(|peer| peer.pin);
         let (send, mut progress) = watch::channel(HostProgress::Waiting);
+        let supports_input = cfg!(target_os = "macos") || kind == SessionKind::Extend;
         let (input, authorization) = watch::channel(
-            cfg!(target_os = "macos")
+            supports_input
                 && receiver.as_ref().is_some_and(|peer| {
                     display_pairing::remote_input_allowed(&peer.label, peer.pin)
                 }),
@@ -341,7 +337,10 @@ impl Hosting {
                         kind,
                         mode: plan.encoded,
                     },
+                    #[cfg(target_os = "macos")]
                     plan.workspace.map(|w| w.scale),
+                    #[cfg(windows)]
+                    None,
                     send,
                     authorization,
                 )
@@ -373,7 +372,7 @@ impl Hosting {
             HostedDisplay {
                 receiver,
                 stop,
-                input: key.map(|_| InputGrant(input)),
+                input: key.filter(|_| supports_input).map(|_| InputGrant(input)),
                 progress: HostProgress::Waiting,
                 generation,
                 restart: None,
@@ -512,7 +511,6 @@ impl Hosting {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn set_remote_input(&self, pin: Pin, allowed: bool) {
         if let Some(grant) = self
             .sessions
@@ -607,7 +605,6 @@ impl Hosting {
         }
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn active_extensions(&self) -> impl Iterator<Item = (u32, Pin)> + '_ {
         self.sessions.iter().filter_map(|(&pin, session)| {
             let (kind, _, id) = session.captured().filter(|_| !*session.stop.borrow())?;

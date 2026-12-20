@@ -223,7 +223,6 @@ impl Desktop {
                 cx.observe(&hosting, |view, _, cx| {
                     #[cfg(target_os = "macos")]
                     view.sync_updater(cx);
-                    #[cfg(target_os = "macos")]
                     view.sync_displays(cx);
                     view.record_latest_report(cx);
                     cx.notify();

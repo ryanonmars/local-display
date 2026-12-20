@@ -14,7 +14,10 @@ use display_transport::{
 };
 use std::{
     cell::Cell,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicIsize},
+    },
     time::{Duration, Instant},
 };
 use tokio::{
@@ -22,26 +25,54 @@ use tokio::{
     time::timeout,
 };
 
+pub(super) struct Authorization {
+    pub pin: [u8; 32],
+    #[cfg(windows)]
+    pub label: String,
+    #[cfg(windows)]
+    pub enabled: watch::Receiver<bool>,
+}
+
+pub(super) fn supported(request: Request) -> bool {
+    display_core::config::supports_desktop_mode(request.mode)
+        || (request.kind == display_protocol::SessionKind::Extend
+            && request.mode.matches_presets(
+                &display_protocol::TABLET_EXTENSIONS,
+                &display_protocol::REFRESH_RATES,
+            ))
+}
+
+// Stable across address changes. Zero represents a mirror. The driver rejects
+// an already-live serial rather than sharing a monitor on a hash collision.
+fn display_id(kind: display_protocol::SessionKind, pin: &[u8; 32]) -> u32 {
+    if kind == display_protocol::SessionKind::Mirror {
+        return 0;
+    }
+    let digest = display_transport::fingerprint(pin);
+    u32::from_le_bytes(digest[..4].try_into().unwrap()).max(1)
+}
+
 #[cfg(windows)]
 pub(super) async fn serve(
     receiver: &mut display_transport::media_listener::MediaReceiver,
     mut stop: watch::Receiver<bool>,
     request: Request,
     progress: &watch::Sender<HostProgress>,
+    authorization: &Authorization,
 ) -> SessionResult {
     loop {
         let peer = tokio::select! {
             _ = wait_for_stop(&mut stop) => return Ok(()),
             result = timeout(Duration::from_secs(15),receiver.accept()) => result??,
         };
-        let result = session(&peer, &mut stop, request, progress, capture).await;
+        let result = session(&peer, &mut stop, request, progress, authorization, capture).await;
         peer.close();
         match result {
             Ok(()) => return Ok(()),
             Err(error)
                 if matches!(*progress.borrow(), HostProgress::Active { .. }) && !*stop.borrow() =>
             {
-                tracing::warn!(%error,"Windows mirror interrupted");
+                tracing::warn!(%error,"Windows display interrupted");
                 progress.send_replace(HostProgress::Interrupted);
             }
             Err(error) => return Err(error),
@@ -54,13 +85,23 @@ fn capture(
     request: Request,
     frames: mpsc::Sender<VideoFrame>,
     keyframe: Arc<AtomicBool>,
+    serial: u32,
+    monitor: Arc<AtomicIsize>,
 ) -> Result<(), String> {
     let mode = request.mode;
-    let mut source = Capture::start(
+    let (w, h, hz) = (
         mode.width.into(),
         mode.height.into(),
         mode.refresh_millihertz / 1000,
-    )?;
+    );
+    let mut source = match request.kind {
+        display_protocol::SessionKind::Mirror => Capture::start(w, h, hz)?,
+        display_protocol::SessionKind::Extend => {
+            let (source, handle) = Capture::extend(serial, w, h, hz)?;
+            monitor.store(handle, std::sync::atomic::Ordering::Release);
+            source
+        }
+    };
     let epoch = Instant::now();
     let mut started = false;
     while !frames.is_closed() {
@@ -91,7 +132,14 @@ async fn session(
     stop: &mut watch::Receiver<bool>,
     request: Request,
     progress: &watch::Sender<HostProgress>,
-    capture: impl FnOnce(Request, mpsc::Sender<VideoFrame>, Arc<AtomicBool>) -> Result<(), String>
+    authorization: &Authorization,
+    capture: impl FnOnce(
+        Request,
+        mpsc::Sender<VideoFrame>,
+        Arc<AtomicBool>,
+        u32,
+        Arc<AtomicIsize>,
+    ) -> Result<(), String>
     + Send
     + 'static,
 ) -> SessionResult {
@@ -104,7 +152,9 @@ async fn session(
         })=>result??,
     };
     let Request { kind, mode } = request;
-    if !matches!(start,Control::Start{kind:k,mode:m,codec:Codec::H264} if k==kind && m==mode) {
+    if !supported(request)
+        || !matches!(start,Control::Start{kind:k,mode:m,codec:Codec::H264} if k==kind && m==mode)
+    {
         return finish_control(
             &mut out,
             &Control::Rejected {
@@ -113,10 +163,10 @@ async fn session(
         )
         .await;
     }
+    let serial = display_id(kind, &authorization.pin);
     let active = |statistics| {
         progress.send_replace(HostProgress::Active {
-            #[cfg(target_os = "macos")]
-            display_id: 0,
+            display_id: serial,
             kind,
             mode,
             link: "Local network",
@@ -126,7 +176,11 @@ async fn session(
     let keyframe = Arc::new(AtomicBool::new(true));
     let (tx, mut frames) = mpsc::channel(1);
     let worker_key = keyframe.clone();
-    let worker = tokio::task::spawn_blocking(move || capture(request, tx, worker_key));
+    let monitor = Arc::new(AtomicIsize::new(0));
+    let worker_monitor = monitor.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        capture(request, tx, worker_key, serial, worker_monitor)
+    });
     let result: SessionResult = async {
         let first = tokio::select! {
             _ = wait_for_stop(stop) => return Ok(()),
@@ -138,7 +192,7 @@ async fn session(
                 reason: RejectReason::PlatformFailure,
             };
             finish_control(&mut out, &rejection).await?;
-            return Err("Windows could not start hardware mirroring.".into());
+            return Err("Windows could not start the display stream.".into());
         };
         timeout(
             CONTROL_TIMEOUT,
@@ -146,6 +200,19 @@ async fn session(
         )
         .await??;
         let mut video = timeout(CONTROL_TIMEOUT, peer.open_video()).await??;
+        #[cfg(windows)]
+        let _input = if serial != 0 {
+            super::windows_input::start(
+                peer,
+                serial,
+                monitor.load(std::sync::atomic::Ordering::Acquire),
+                authorization.label.clone(),
+                authorization.pin,
+                authorization.enabled.clone(),
+            )
+        } else {
+            None
+        };
         active(SessionStatistics::default());
         let negotiated = peer.supports_session_statistics();
         let receiver = Cell::new(None);
@@ -245,15 +312,45 @@ mod tests {
     use display_protocol::SessionKind;
     use display_transport::{Identity, PairedEndpoint, video::read_frame};
 
+    #[test]
+    fn virtual_ids_follow_trust_and_ipad_modes_are_extend_only() {
+        let a = display_id(SessionKind::Extend, &[1; 32]);
+        assert_ne!(a, 0);
+        assert_eq!(a, display_id(SessionKind::Extend, &[1; 32]));
+        assert_ne!(a, display_id(SessionKind::Extend, &[2; 32]));
+        assert_eq!(0, display_id(SessionKind::Mirror, &[1; 32]));
+        for (width, height) in display_protocol::TABLET_EXTENSIONS {
+            let mode = display_protocol::DisplayMode {
+                width,
+                height,
+                ..DEFAULT_MODE
+            };
+            assert!(supported(Request {
+                kind: SessionKind::Extend,
+                mode
+            }));
+            assert!(!supported(Request {
+                kind: SessionKind::Mirror,
+                mode
+            }));
+        }
+    }
+
     #[tokio::test]
-    async fn mirror_rejects_changed_offer_then_joins_backpressured_worker_on_stop() {
-        for changed in [true, false] {
+    async fn exact_offer_precedes_capture_and_both_modes_join_backpressured_workers() {
+        for (offered, requested) in [
+            (SessionKind::Mirror, SessionKind::Extend),
+            (SessionKind::Extend, SessionKind::Mirror),
+            (SessionKind::Mirror, SessionKind::Mirror),
+            (SessionKind::Extend, SessionKind::Extend),
+        ] {
+            let changed = offered != requested;
             let a = Identity::generate().unwrap();
             let b = Identity::generate().unwrap();
             let host = PairedEndpoint::bind(LOOPBACK, &a, &pin(&b).unwrap()).unwrap();
             let client = PairedEndpoint::bind(LOOPBACK, &b, &pin(&a).unwrap()).unwrap();
             let request = Request {
-                kind: SessionKind::Mirror,
+                kind: offered,
                 mode: DEFAULT_MODE,
             };
             let (progress, _rx) = watch::channel(HostProgress::Starting);
@@ -261,21 +358,29 @@ mod tests {
             let (done, mut finished) = tokio::sync::oneshot::channel();
             let serving = async {
                 let peer = host.accept().await.unwrap();
-                session(&peer, &mut stop, request, &progress, move |_, frames, _| {
-                    assert!(!changed);
-                    while frames
-                        .blocking_send(VideoFrame {
-                            keyframe: true,
-                            captured_ns: 1,
-                            capture_delay_ns: 0,
-                            encode_ns: 0,
-                            bytes: vec![1, 2, 3],
-                        })
-                        .is_ok()
-                    {}
-                    done.send(()).unwrap();
-                    Ok(())
-                })
+                session(
+                    &peer,
+                    &mut stop,
+                    request,
+                    &progress,
+                    &Authorization { pin: [1; 32] },
+                    move |_, frames, _, serial, _| {
+                        assert!(!changed);
+                        assert_eq!(serial, display_id(offered, &[1; 32]));
+                        while frames
+                            .blocking_send(VideoFrame {
+                                keyframe: true,
+                                captured_ns: 1,
+                                capture_delay_ns: 0,
+                                encode_ns: 0,
+                                bytes: vec![1, 2, 3],
+                            })
+                            .is_ok()
+                        {}
+                        done.send(()).unwrap();
+                        Ok(())
+                    },
+                )
                 .await
                 .unwrap();
             };
@@ -283,11 +388,7 @@ mod tests {
                 let peer = client.connect(host.local_addr().unwrap()).await.unwrap();
                 let (mut out, mut input) = peer.open_control().await.unwrap();
                 let mode = request.mode;
-                let kind = if changed {
-                    SessionKind::Extend
-                } else {
-                    request.kind
-                };
+                let kind = requested;
                 write_control(
                     &mut out,
                     &Control::Start {

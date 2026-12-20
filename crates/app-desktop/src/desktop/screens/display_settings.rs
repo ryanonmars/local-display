@@ -11,6 +11,7 @@ fn describe(plan: Plan) -> String {
         m.refresh_millihertz / 1000
     );
     match plan.workspace {
+        Some(_) if cfg!(windows) => format!("Extend · {video}"),
         Some(w) => format!(
             "{} × {} pt · {}×  →  {video}",
             w.points.0, w.points.1, w.scale
@@ -55,6 +56,10 @@ impl Desktop {
         } else {
             None
         };
+        let warning = warning.or(self
+            .modes
+            .extension_setup
+            .filter(|_| plan.kind == SessionKind::Extend));
         let panel_info = peer
             .panel
             .map(|(w, h)| {
@@ -68,7 +73,9 @@ impl Desktop {
             })
             .unwrap_or_else(|| device.name.clone());
         let info = match current {
-            Some(_) if cfg!(windows) => "Restarting briefly pauses mirroring.",
+            Some(c) if cfg!(windows) && c.kind == SessionKind::Mirror => {
+                "Restarting briefly pauses mirroring."
+            }
             Some(_) => "Restarting briefly disconnects the display. Move open windows first.",
             None if plan.kind == SessionKind::Mirror => {
                 "Fits the main display without changing its resolution."
@@ -76,10 +83,10 @@ impl Desktop {
             None => "These settings are remembered for this display.",
         };
         let controls = self.display_controls(false, p, cx);
-        #[cfg(target_os = "macos")]
-        let controls = controls
-            .into_iter()
-            .chain(self.remote_input_row(pin, p, cx));
+        let controls = controls.into_iter().chain(
+            self.remote_input_row(pin, p, cx)
+                .filter(|_| cfg!(target_os = "macos") || plan.kind == SessionKind::Extend),
+        );
         panel(p)
             .gap_2()
             .child(title(if current.is_some() {
@@ -93,7 +100,7 @@ impl Desktop {
                 let m = active.encoded;
                 let label = if let Some((w, h)) = self
                     .current_workspace(pin, cx)
-                    .filter(|_| active.workspace.is_some())
+                    .filter(|_| !cfg!(windows) && active.workspace.is_some())
                 {
                     format!(
                         "Current   {w} × {h} pt  ·  {} × {} px video  ·  {}",
@@ -169,9 +176,6 @@ impl Desktop {
                 design::segments(p).children(
                     [SessionKind::Extend, SessionKind::Mirror]
                         .into_iter()
-                        .filter(|kind| {
-                            !cfg!(windows) || self.preview.is_some() || *kind == SessionKind::Mirror
-                        })
                         .enumerate()
                         .map(|(i, kind)| {
                             let selected = kind == choice.kind;
@@ -268,7 +272,15 @@ impl Desktop {
             design::settings_row(if global { "Resolution" } else { "Widescreen" }, None, p)
                 .child(standard),
         );
-        if choice.kind == SessionKind::Extend {
+        if choice.kind == SessionKind::Extend && cfg!(windows) {
+            rows.push(
+                design::settings_row("Scaling", None, p)
+                    .child(detail("Managed in Windows display settings", p)),
+            );
+            if global && let Some(hint) = self.modes.extension_setup {
+                rows.push(detail(hint, p).text_color(p.warning).p_2());
+            }
+        } else if choice.kind == SessionKind::Extend {
             let resolution = choice
                 .resolution
                 .or_else(|| (!global).then(|| peer.recommended(choice.kind)));

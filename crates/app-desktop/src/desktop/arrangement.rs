@@ -22,6 +22,8 @@ pub(super) struct Screen {
     pub id: u32,
     /// Distinguishes successive extensions even when the OS reuses an ID.
     pub lease_id: Option<u64>,
+    #[cfg(windows)]
+    dpi: Option<u32>,
     pub name: String,
     pub x: f32,
     pub y: f32,
@@ -59,6 +61,10 @@ impl Screen {
     }
 
     fn logical_size(&self) -> String {
+        #[cfg(windows)]
+        if let Some(dpi) = self.dpi {
+            return format!("{}% scale", (dpi * 100 + 48) / 96);
+        }
         format!("{} × {} pt", self.width, self.height)
     }
 
@@ -282,7 +288,6 @@ impl Arrangement {
         true
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn finish_apply(&mut self, error: Option<String>) {
         self.applying = false;
         self.proposal = None;
@@ -293,6 +298,8 @@ impl Arrangement {
         let mut screens = vec![Screen {
             id: 1,
             lease_id: None,
+            #[cfg(windows)]
+            dpi: None,
             name: "Built-in Display".into(),
             x: 0.,
             y: 0.,
@@ -308,6 +315,8 @@ impl Arrangement {
         let mut remote = Screen {
             id: PREVIEW_REMOTE,
             lease_id: None,
+            #[cfg(windows)]
+            dpi: None,
             name: "Studio PC".into(),
             x: 1512.,
             y: 131.,
@@ -335,6 +344,8 @@ impl Arrangement {
                 screens.push(Screen {
                     id: 3,
                     lease_id: None,
+                    #[cfg(windows)]
+                    dpi: None,
                     name: "Studio Monitor".into(),
                     x: -1920.,
                     y: -98.,
@@ -366,6 +377,8 @@ impl Arrangement {
             PreviewLayout::TwoRemotes => screens.push(Screen {
                 id: 4,
                 lease_id: None,
+                #[cfg(windows)]
+                dpi: None,
                 name: "Office Mac".into(),
                 x: 300.,
                 y: -900.,
@@ -619,12 +632,24 @@ impl Desktop {
         if self.page != super::Page::Arrangement || self.preview.is_some() {
             return;
         }
+        let host = self.hosting();
+        let active: std::collections::BTreeMap<_, _> = host
+            .as_ref()
+            .into_iter()
+            .flat_map(|host| host.read(cx).active_extensions())
+            .filter_map(|(id, pin)| {
+                self.trusted
+                    .get(&pin)
+                    .map(|device| (id, device.name.clone()))
+            })
+            .collect();
         let screens = display_platform_windows::topology::displays()
             .into_iter()
             .map(|display| Screen {
                 id: display.id,
-                lease_id: None,
-                name: format!("Display {}", display.id),
+                lease_id: display.lease_id,
+                dpi: Some(display.dpi),
+                name: active.get(&display.id).cloned().unwrap_or(display.name),
                 x: display.x as f32,
                 y: display.y as f32,
                 width: display.width as f32,
@@ -633,7 +658,7 @@ impl Desktop {
                 pixel_height: display.height,
                 refresh_millihertz: display.refresh_millihertz,
                 main: display.main,
-                remote: false,
+                remote: display.lease_id.is_some(),
                 mirrors: None,
             })
             .collect();
@@ -652,6 +677,27 @@ impl Desktop {
             let target = proposal.snap.rect;
             self.apply_arrangement(id, target.x as i32, target.y as i32, cx);
         }
+        #[cfg(windows)]
+        if self.preview.is_none()
+            && self.arrangement.applying
+            && let Some(proposal) = self.arrangement.proposal
+        {
+            let screen = &self.arrangement.screens[proposal.index];
+            let target = proposal.snap.rect;
+            let result = screen
+                .lease_id
+                .ok_or_else(|| "Display disconnected.".to_owned())
+                .and_then(|generation| {
+                    display_platform_windows::topology::move_display(
+                        screen.id,
+                        generation,
+                        target.x as i32,
+                        target.y as i32,
+                    )
+                });
+            self.arrangement.finish_apply(result.err());
+            self.sync_displays(cx);
+        }
         cx.notify();
     }
 
@@ -663,18 +709,10 @@ impl Desktop {
         let id = if self.preview.is_some() {
             PREVIEW_REMOTE
         } else {
-            #[cfg(target_os = "macos")]
-            {
-                let host = self.hosting()?;
-                host.read(cx)
-                    .active_extensions()
-                    .find_map(|(id, peer)| (peer == pin).then_some(id))?
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = (pin, cx);
-                return None;
-            }
+            let host = self.hosting()?;
+            host.read(cx)
+                .active_extensions()
+                .find_map(|(id, peer)| (peer == pin).then_some(id))?
         };
         self.arrangement
             .screens
@@ -784,7 +822,6 @@ impl Desktop {
                             cx,
                             |_, _, cx| cx.open_url("ms-settings:display"),
                         ));
-                        #[cfg(target_os = "macos")]
                         if let Some(host) = self.hosting() {
                             let host = host.read(cx);
                             let pin = selected

@@ -1,5 +1,4 @@
 mod display_settings;
-#[cfg(target_os = "macos")]
 mod input;
 mod pair_view;
 mod preview;
@@ -573,9 +572,9 @@ impl Desktop {
             cx,
             "Displays",
             if receiver_only {
-                "Receive only. Hardware mirroring is unavailable on this PC."
-            } else if cfg!(windows) && self.preview.is_none() {
-                "Mirror your main display or receive a display from another computer."
+                "Receive only. Hardware encoding is unavailable on this PC."
+            } else if self.modes.extension_setup.is_some() {
+                "Mirror or receive a display. Extend requires the Windows display driver."
             } else {
                 "Extend or mirror your desktop to a trusted display."
             },
@@ -899,10 +898,7 @@ impl Desktop {
         }
         let name = device.name.clone();
         let online = self.available.contains_key(&pin);
-        #[cfg(target_os = "macos")]
         let input = self.remote_input_row(pin, p, cx);
-        #[cfg(not(target_os = "macos"))]
-        let input: Option<Div> = None;
         panel(p)
             .child(
                 self.device_row(&device.name, known_platform(device), "Trusted device", p)

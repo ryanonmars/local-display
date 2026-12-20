@@ -39,14 +39,15 @@ pub(super) fn forget(pin: Pin) -> io::Result<()> {
 }
 
 pub(super) struct Editor {
+    pub extension_setup: Option<&'static str>,
     pub defaults: Choice,
     pub receiver: Receiver,
     pub draft: Choice,
     pub active: Option<Choice>,
 }
 
-fn supported_choice(mut choice: Choice, live: bool) -> Choice {
-    if live && cfg!(windows) {
+fn initial_choice(mut choice: Choice, needs_setup: bool) -> Choice {
+    if needs_setup {
         choice.kind = display_protocol::SessionKind::Mirror;
     }
     choice
@@ -54,6 +55,13 @@ fn supported_choice(mut choice: Choice, live: bool) -> Choice {
 
 impl Editor {
     pub fn new(config: &Config, live: bool) -> Self {
+        // Installation replaces the portable app with a protected copy.
+        // Probe once when it starts, never while GPUI paints a frame.
+        #[cfg(windows)]
+        let extension_setup = (live && !display_platform_windows::virtual_display::available())
+            .then(display_platform_windows::virtual_display::installation_hint);
+        #[cfg(target_os = "macos")]
+        let extension_setup = None;
         let defaults = if live {
             path(None)
                 .ok()
@@ -61,14 +69,19 @@ impl Editor {
         } else {
             None
         }
-        .unwrap_or(Choice {
-            kind: config.default_kind,
-            resolution: None,
-            refresh_millihertz: config.default_mode.refresh_millihertz,
-            scaling: Scaling::Automatic,
+        .unwrap_or_else(|| {
+            initial_choice(
+                Choice {
+                    kind: config.default_kind,
+                    resolution: None,
+                    refresh_millihertz: config.default_mode.refresh_millihertz,
+                    scaling: Scaling::Automatic,
+                },
+                extension_setup.is_some(),
+            )
         });
-        let defaults = supported_choice(defaults, live);
         Self {
+            extension_setup,
             defaults,
             draft: defaults,
             receiver: Receiver {
@@ -89,8 +102,7 @@ impl Editor {
         } else {
             None
         };
-        self.draft =
-            supported_choice(saved.unwrap_or(self.defaults), live).for_receiver(self.receiver);
+        self.draft = saved.unwrap_or(self.defaults).for_receiver(self.receiver);
     }
 }
 
@@ -138,6 +150,12 @@ impl Desktop {
     pub(super) fn apply_choice(&mut self, pin: Pin, cx: &mut Context<Self>) {
         let choice = self.modes.draft;
         let plan = self.modes.receiver.resolve(choice);
+        // Never tear down a working mirror to attempt an unavailable extension.
+        if choice.kind == display_protocol::SessionKind::Extend
+            && self.modes.extension_setup.is_some()
+        {
+            return;
+        }
         self.kind = choice.kind;
         self.mode = plan.encoded;
         if self.modes.active.is_some() {
@@ -170,24 +188,13 @@ mod tests {
             refresh_millihertz: 60_000,
             scaling: Scaling::Automatic,
         };
-        assert_eq!(supported_choice(saved, false), saved);
-        #[cfg(target_os = "macos")]
-        assert_eq!(supported_choice(saved, true), saved);
-        #[cfg(windows)]
-        {
-            let live = supported_choice(saved, true);
-            assert_eq!(
-                live,
-                Choice {
-                    kind: SessionKind::Mirror,
-                    ..saved
-                }
-            );
-            let desktop = Receiver {
-                target: Target::Desktop,
-                panel: None,
-            };
-            assert!(desktop.resolve(live).workspace.is_none());
-        }
+        assert_eq!(initial_choice(saved, false), saved);
+        assert_eq!(
+            initial_choice(saved, true),
+            Choice {
+                kind: SessionKind::Mirror,
+                ..saved
+            }
+        );
     }
 }

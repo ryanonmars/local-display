@@ -19,6 +19,8 @@ mod trial_trace;
 mod window;
 #[cfg(any(windows, test))]
 mod windows_host;
+#[cfg(windows)]
+mod windows_input;
 #[cfg(target_os = "macos")]
 pub(crate) use window::receiver_overlay_preview;
 
@@ -119,7 +121,6 @@ pub(crate) enum HostProgress {
     Active {
         kind: SessionKind,
         mode: DisplayMode,
-        #[cfg(target_os = "macos")]
         display_id: u32,
         link: &'static str,
         statistics: Arc<SessionStatistics>,
@@ -164,10 +165,14 @@ pub(crate) fn open_paired_host(
         return Err(CAPTURE_ACCESS_ERROR.into());
     }
     #[cfg(windows)]
-    if request.kind != SessionKind::Mirror
-        || !display_core::config::supports_desktop_mode(request.mode)
+    if !windows_host::supported(request) || scale.is_some() {
+        return Err("Choose a supported Windows display mode.".into());
+    }
+    #[cfg(windows)]
+    if request.kind == SessionKind::Extend
+        && !display_platform_windows::virtual_display::available()
     {
-        return Err("Windows hosting requires a supported mirror mode.".into());
+        return Err(display_platform_windows::virtual_display::installation_hint().into());
     }
     let identity = Arc::new(display_pairing::load_identity()?);
     let trusted = display_pairing::load_trusted_peer(label)?;
@@ -180,7 +185,11 @@ pub(crate) fn open_paired_host(
         .first()
         .ok_or("This display is no longer available.")?;
     #[cfg(windows)]
-    drop(authorization);
+    let input = windows_host::Authorization {
+        label: label.to_owned(),
+        pin: expected,
+        enabled: authorization,
+    };
     #[cfg(target_os = "macos")]
     let input = input::Authorization {
         label: label.to_owned(),
@@ -194,7 +203,11 @@ pub(crate) fn open_paired_host(
 
     // Preserve the media capabilities of the existing mode-specific listeners.
     #[cfg(windows)]
-    let policy = MediaPolicy::Legacy;
+    let policy = if request.kind == SessionKind::Extend {
+        MediaPolicy::Input
+    } else {
+        MediaPolicy::Legacy
+    };
     #[cfg(target_os = "macos")]
     let policy = match std::env::var("LOCAL_DISPLAY_INDEPENDENT_CURSOR").as_deref() {
         Err(std::env::VarError::NotPresent)
@@ -249,7 +262,7 @@ pub(crate) fn open_paired_host(
                             #[cfg(target_os = "macos")]
                             let result = host::serve_with_mode(reservation.receiver(), cancel, request.kind, request.mode, scale, &progress, &input).await;
                             #[cfg(windows)]
-                            let result = windows_host::serve(reservation.receiver(), cancel, request, &progress).await;
+                            let result = windows_host::serve(reservation.receiver(), cancel, request, &progress, &input).await;
                             result
                         }
                         OfferReply::Declined => Err("The other computer declined this display request.".into()),

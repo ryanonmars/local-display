@@ -11,10 +11,10 @@ impl Desktop {
         if device.remote_input == allowed {
             return;
         }
-        if let Some(host) = host {
+        if self.live.is_some() {
             // Stop a live pointer before touching disk. Never start a new one
             // unless the store confirms that this exact peer is still trusted.
-            if !allowed {
+            if !allowed && let Some(host) = &host {
                 host.read(cx).set_remote_input(pin, false);
             }
             if display_pairing::set_remote_input(pin, allowed).is_err() {
@@ -27,22 +27,23 @@ impl Desktop {
                 cx.notify();
                 return;
             }
-            if allowed {
-                host.update(cx, |host, cx| {
-                    host.set_remote_input(pin, true);
-                    host.request_input_access(cx);
-                });
+            if allowed && let Some(host) = host {
+                host.read(cx).set_remote_input(pin, true);
+                #[cfg(target_os = "macos")]
+                host.update(cx, |host, cx| host.request_input_access(cx));
             }
         }
         device.remote_input = allowed;
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
     fn has_accessibility(&self, cx: &Context<Self>) -> bool {
         self.hosting()
             .is_none_or(|host| host.read(cx).accessibility)
     }
 
+    #[cfg(target_os = "macos")]
     fn accessibility_settings(&mut self, cx: &mut Context<Self>) {
         if self.live.is_some() && !display_platform_macos::input::open_settings() {
             self.notice = Some((
@@ -67,7 +68,22 @@ impl Desktop {
         {
             return None;
         }
+        #[cfg(windows)]
+        if !allowed
+            && (self.modes.extension_setup.is_some()
+                || (self.live.is_some() && self.hosting().is_none()))
+        {
+            return None;
+        }
+        #[cfg(windows)]
+        let description = if allowed {
+            "Clicks and scrolling are allowed on this device’s extended display."
+        } else {
+            "Allow clicks and scrolling on this device’s extended display."
+        };
+        #[cfg(target_os = "macos")]
         let needs_access = allowed && !self.has_accessibility(cx);
+        #[cfg(target_os = "macos")]
         let description = if needs_access {
             "Sharing works without input. Enable Accessibility, then reopen the app if input stays paused."
         } else if allowed {
@@ -75,37 +91,33 @@ impl Desktop {
         } else {
             "Allow clicks and scrolling via Accessibility for all sessions with this device."
         };
+        let actions = div().flex().flex_shrink_0().items_center().gap_1();
+        #[cfg(target_os = "macos")]
+        let actions = actions.when(needs_access, |actions| {
+            actions.child(button(
+                session_rows::device_id("open-accessibility", pin),
+                "Settings…",
+                p,
+                Button::Secondary,
+                cx,
+                |view, _, cx| view.accessibility_settings(cx),
+            ))
+        });
         Some(
             design::settings_row("Remote input", Some(description), p)
                 .py_1()
-                .child(
-                    div()
-                        .flex()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap_1()
-                        .when(needs_access, |actions| {
-                            actions.child(button(
-                                session_rows::device_id("open-accessibility", pin),
-                                "Settings…",
-                                p,
-                                Button::Secondary,
-                                cx,
-                                |view, _, cx| view.accessibility_settings(cx),
-                            ))
-                        })
-                        .child(button(
-                            session_rows::device_id("remote-input", pin),
-                            if allowed { "Disable" } else { "Allow" },
-                            p,
-                            Button::Secondary,
-                            cx,
-                            move |view, _, cx| view.set_remote_input(pin, !allowed, cx),
-                        )),
-                ),
+                .child(actions.child(button(
+                    session_rows::device_id("remote-input", pin),
+                    if allowed { "Disable" } else { "Allow" },
+                    p,
+                    Button::Secondary,
+                    cx,
+                    move |view, _, cx| view.set_remote_input(pin, !allowed, cx),
+                ))),
         )
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn accessibility_row(&self, p: Palette, cx: &Context<Self>) -> Div {
         let available = self.has_accessibility(cx);
         design::settings_row(
