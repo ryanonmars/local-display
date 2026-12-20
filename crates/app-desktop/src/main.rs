@@ -24,6 +24,8 @@ fn main() -> std::process::ExitCode {
         std::process::exit(code);
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(windows)]
+    display_platform_windows::set_extend_log(local_diagnostics::extend_log);
     // The monitor watcher uses redirected handles. Run before GPUI and the
     // console/log initialization, including in the GUI-subsystem executable.
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -54,8 +56,6 @@ fn main() -> std::process::ExitCode {
     {
         desktop::init_tracing(args.is_empty());
     }
-    #[cfg(windows)]
-    display_platform_windows::set_extend_log(local_diagnostics::extend_log);
     match run(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {

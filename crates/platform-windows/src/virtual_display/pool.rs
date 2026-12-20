@@ -16,7 +16,6 @@ use std::{
     },
     path::PathBuf,
     process::{Child, Command, Stdio},
-    time::Duration,
 };
 use windows::{
     Win32::{
@@ -87,16 +86,6 @@ fn reserve(target: Target) -> Result<Option<OwnedHandle>, String> {
     }
 }
 
-fn detach(instance: &str, target: Target) -> Result<(), String> {
-    for _ in 0..3 {
-        if topology::detach_pool(target, instance).is_ok() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    topology::detach_pool(target, instance)
-}
-
 pub fn watch() -> Result<(), String> {
     run_watcher().inspect_err(|error| eprintln!("{error}"))
 }
@@ -156,7 +145,7 @@ fn run_watcher() -> Result<(), String> {
     if !pool_protocol::cleanup_required(&mut input) {
         return Ok(());
     }
-    detach(&pool.instance, target)
+    topology::detach_pool(target, &pool.instance)
 }
 
 pub(super) struct Guard {
@@ -261,8 +250,12 @@ impl Drop for Guard {
             crate::extend_log(format!(
                 "Monitor cleanup: watcher failed for {target:?}: {reason}"
             ));
-            if let Ok(Some(_reservation)) = reserve(target) {
-                let retry = detach(&self.instance, target);
+            // Recover from a crashed watcher, never resubmit a layout the
+            // watcher already reported as rejected by Windows.
+            if reason.is_empty()
+                && let Ok(Some(_reservation)) = reserve(target)
+            {
+                let retry = topology::detach_pool(target, &self.instance);
                 crate::extend_log(format!("Monitor cleanup: retry for {target:?}: {retry:?}"));
             }
         }

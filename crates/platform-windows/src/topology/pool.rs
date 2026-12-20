@@ -269,9 +269,7 @@ pub fn prepare_pool(instance: &str, count: usize) -> Result<(), String> {
                     if pool.available.len() == count && pool.enabled.is_subset(&pool.available) =>
                 {
                     crate::extend_log(format!("Before preparation: {}", pool.summary(count)));
-                    config
-                        .excluding(&pool.enabled)?
-                        .apply_with_persistence(true)?;
+                    config.excluding(&pool.enabled)?.submit("prepare", true)?;
                     let check = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
                     let report = check.summary(count);
                     crate::extend_log(format!("After preparation: {report}"));
@@ -312,25 +310,77 @@ pub fn attach_pool(
     if !pool.available.contains(&target) || pool.enabled.contains(&target) {
         return Err("Reserved virtual monitor is no longer inactive and available.".into());
     }
-    // Keep the native backend's availability rule intact. A recovered
-    // connector must also pass Windows layout validation before activation.
-    let next = config
-        .extended(
-            target,
-            (width, height, hz),
-            pool.recovered.contains(&target),
-        )
-        .map_err(|e| format!("Cannot select an independent display source: {e}"))?;
-    let path = next.independent(target).ok_or(CHANGED)?;
+    // Only borrow a route from ALL_PATHS. Existing paths and mode indices
+    // must come from a single current active snapshot.
+    let current = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
+    let route = current.unused_route(&config, target, pool.recovered.contains(&target))?;
+    let t = route.targetInfo;
+    let mut preferred = DISPLAYCONFIG_TARGET_PREFERRED_MODE {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_PREFERRED_MODE,
+            size: size_of::<DISPLAYCONFIG_TARGET_PREFERRED_MODE>() as u32,
+            adapterId: t.adapterId,
+            id: t.id,
+        },
+        ..Default::default()
+    };
+    // SAFETY: header is the first field of this full sized output packet.
+    let rc = unsafe { DisplayConfigGetDeviceInfo(&mut preferred.header) };
     crate::extend_log(format!(
-        "Activating target {target:?} source {} at {width}x{height} {hz} Hz, {} active paths requested",
-        path.sourceInfo.id,
-        next.paths.len()
+        "Target {target:?} preferred mode query returned {rc}, {}x{}. Requested {width}x{height} {hz} Hz.",
+        preferred.width, preferred.height
     ));
-    next.apply()
+    let size = (rc == 0 && preferred.width > 0 && preferred.height > 0)
+        .then_some((preferred.width, preferred.height));
+    current
+        .activation(route, size)?
+        .submit("activate monitor", false)
 }
 
 impl Config {
+    fn unused_route(&self, all: &Self, id: Target, recovered: bool) -> Result<Path, String> {
+        if self.paths.iter().any(|p| target(p) == id) {
+            return Err("Reserved target became active before configuration.".into());
+        }
+        all.paths
+            .iter()
+            .find(|p| {
+                !active(p)
+                    && target(p) == id
+                    && (p.targetInfo.targetAvailable.as_bool() || recovered)
+                    && !self.paths.iter().any(|other| same_source(p, other))
+            })
+            .copied()
+            .ok_or_else(|| "No inactive route with an unused Windows display source.".into())
+    }
+
+    fn activation(self, mut route: Path, preferred: Option<(u32, u32)>) -> Result<Self, String> {
+        let mut current = self.excluding(&BTreeSet::new())?;
+        if let Some((width, height)) = preferred {
+            // Supply the monitor's preferred size and let CCD select its timing.
+            return current.append_source(route, (width, height, 0));
+        }
+        // No preferred mode exposed. Request Windows best-mode selection
+        // for this route alone, without trying an invalid mode first.
+        route.flags |= DISPLAYCONFIG_PATH_ACTIVE;
+        route.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        route.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
+        route.targetInfo.scaling = DISPLAYCONFIG_SCALING_PREFERRED;
+        route.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+        route.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        current.paths.push(route);
+        Ok(current)
+    }
+
+    fn requested_mode(self, id: Target, dimensions: (u32, u32, u32)) -> Result<Self, String> {
+        let route = *self.independent(id).ok_or(CHANGED)?;
+        // Drop only our old source and timing. Reindex retained modes (including
+        // shared clone sources) before appending the replacement source.
+        self.excluding(&BTreeSet::from([id]))?
+            .append_source(route, dimensions)
+    }
+
     fn pool_monitor(&self, target: Target, (w, h, hz): (u32, u32, u32)) -> Result<isize, String> {
         let path = self
             .independent(target)
@@ -372,19 +422,45 @@ pub fn await_pool(
 ) -> Result<isize, String> {
     let start = Instant::now();
     let mut previous = String::new();
+    let mut configured = false;
     loop {
         let result = {
             let mut owned = OWNED.lock().unwrap();
             if owned.contains_key(&id) || owned.values().any(|l| l.target == target) {
                 return Err("The display or receiver is already in use.".into());
             }
-            let current = Config::query(QDC_ONLY_ACTIVE_PATHS).and_then(|config| {
-                let monitor = config.pool_monitor(target, dimensions)?;
+            let _guard = topology_lock()?;
+            let config = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
+            let ready = config
+                .independent(target)
+                .and_then(|path| Some((config.source(path)?, rate(path)?)));
+            let current = if let Some((source, refresh)) = ready {
                 if !config.dedicated_pool(instance)?.enabled.contains(&target) {
                     return Err("Active target is not on the dedicated adapter.".into());
                 }
-                Ok(monitor)
-            });
+                if !configured {
+                    crate::extend_log(format!(
+                        "Independent monitor active: {}x{} at {refresh} mHz, position ({}, {})",
+                        source.width, source.height, source.position.x, source.position.y
+                    ));
+                }
+                if !configured
+                    && ((source.width, source.height) != (dimensions.0, dimensions.1)
+                        || refresh.abs_diff(dimensions.2 * 1000) > 100)
+                {
+                    // Failure is terminal. Never replay a rejected configuration.
+                    config
+                        .requested_mode(target, dimensions)?
+                        .submit("requested mode", false)?;
+                    configured = true;
+                    Err("Waiting for the requested monitor mode.".to_owned())
+                } else {
+                    configured = true;
+                    config.pool_monitor(target, dimensions)
+                }
+            } else {
+                Err("Windows has not published an independent active mode.".to_owned())
+            };
             if let Ok(monitor) = current {
                 owned.insert(
                     id,
@@ -437,12 +513,21 @@ fn deactivate(target: Target, instance: &str) -> Result<(), String> {
             Err(MISSING.into())
         };
     }
-    config.excluding(&BTreeSet::from([target]))?.apply()?;
-    let current = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
-    if current.paths.iter().any(|p| super::target(p) == target) {
-        return Err(CHANGED.into());
+    config
+        .excluding(&BTreeSet::from([target]))?
+        .submit("disconnect", false)?;
+    // Wait for readback only. Never repeat a rejected SetDisplayConfig.
+    let start = Instant::now();
+    loop {
+        let current = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
+        if !current.paths.iter().any(|p| super::target(p) == target) {
+            return Ok(());
+        }
+        if start.elapsed() >= Duration::from_millis(600) {
+            return Err(CHANGED.into());
+        }
+        std::thread::sleep(Duration::from_millis(80));
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -486,6 +571,84 @@ mod tests {
             });
         }
         config
+    }
+
+    #[test]
+    fn activate_only_the_spare_route_then_replace_only_its_mode() {
+        let id = [2, 0, 7];
+        let mut all = config();
+        let mut busy = all.paths[1];
+        busy.flags = 0;
+        busy.targetInfo.id = id[2];
+        busy.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        all.paths.push(busy);
+        assert!(config().unused_route(&all, id, false).is_err());
+        let mut spare = busy;
+        spare.sourceInfo.id = 9;
+        all.paths.push(spare);
+        let route = config().unused_route(&all, id, false).unwrap();
+        assert_eq!(route.sourceInfo.id, 9);
+        let automatic = config().activation(route, None).unwrap();
+        automatic.check_submission().unwrap();
+        assert_eq!(automatic.modes.len(), 3);
+        assert!(
+            automatic
+                .source(automatic.independent(id).unwrap())
+                .is_none()
+        );
+        let mut preferred = config().activation(route, Some((1280, 720))).unwrap();
+        preferred.check_submission().unwrap();
+        let first = preferred.independent(id).unwrap();
+        assert_eq!(rate(first), None);
+        assert_eq!(
+            first.targetInfo.scanLineOrdering,
+            DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED
+        );
+        assert_eq!(preferred.source(first).unwrap().width, 1280);
+        // Simulate Windows returning a target timing for the first mode.
+        preferred.paths[3].targetInfo.Anonymous.modeInfoIdx = 4;
+        preferred.modes.push(Mode {
+            infoType: DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+            id: id[2],
+            adapterId: route.targetInfo.adapterId,
+            ..Default::default()
+        });
+        preferred.check_submission().unwrap();
+        let requested = preferred.requested_mode(id, (1920, 1080, 60)).unwrap();
+        requested.check_submission().unwrap();
+        assert_eq!((requested.paths.len(), requested.modes.len()), (4, 4));
+        let changed = requested.independent(id).unwrap();
+        assert_eq!(rate(changed), Some(60_000));
+        assert_eq!(requested.source(changed).unwrap().width, 1920);
+        for old in config().paths {
+            let kept = requested.independent(target(&old)).unwrap();
+            assert!(same_source(&old, kept));
+            assert_eq!(config().source(&old), requested.source(kept));
+        }
+    }
+
+    #[test]
+    fn rejects_mixed_index_formats_and_bad_adapter_or_mode_references() {
+        let mut layout = config();
+        layout.check_submission().unwrap();
+        layout.paths[1].sourceInfo.Anonymous.modeInfoIdx = 0;
+        assert!(layout.check_submission().is_err());
+        let mut layout = config();
+        layout.paths[1].targetInfo.Anonymous.modeInfoIdx = 1;
+        assert!(layout.check_submission().is_err());
+        let mut layout = config();
+        layout.paths[1].flags |=
+            windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE;
+        assert!(layout.check_submission().is_err());
+        let mut layout = config();
+        layout.modes.push(layout.modes[1]);
+        assert!(layout.check_submission().is_err());
+        let mut layout = config();
+        layout.paths[2].sourceInfo = layout.paths[1].sourceInfo;
+        layout.modes.pop();
+        layout.check_submission().unwrap();
+        layout.paths[2].sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+        assert!(layout.check_submission().is_err());
     }
 
     #[test]

@@ -44,7 +44,7 @@ pub(crate) fn extend_path() -> io::Result<PathBuf> {
     Ok(log_directory()?.join("windows-extend.txt"))
 }
 
-// The watcher uses stdout for binary messages. Only the host writes this log.
+// The watcher also logs CCD cleanup here, keeping its binary stdout pipe clean.
 #[cfg(windows)]
 pub(crate) fn extend_log(message: &str) {
     use std::io::Write;

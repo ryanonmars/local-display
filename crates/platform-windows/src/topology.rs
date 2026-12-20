@@ -1,6 +1,7 @@
 //! Use Windows desktop pixels for topology (including on mixed-DPI desktops).
 //! DPI affects the size of content on the monitor, not its desktop bounds.
 mod pool;
+mod trace;
 pub(crate) use pool::pool_targets;
 pub use pool::{attach_pool, await_pool, detach_pool, prepare_pool};
 
@@ -61,6 +62,10 @@ fn target(path: &Path) -> Target {
     [t.adapterId.LowPart, t.adapterId.HighPart as u32, t.id]
 }
 
+fn virtual_indices(path: &Path) -> bool {
+    path.flags & windows::Win32::Graphics::Gdi::DISPLAYCONFIG_PATH_SUPPORT_VIRTUAL_MODE != 0
+}
+
 fn active(path: &Path) -> bool {
     path.flags & DISPLAYCONFIG_PATH_ACTIVE != 0
 }
@@ -93,6 +98,13 @@ impl Config {
                 }
                 result.ok().map_err(|e| e.to_string())?;
                 paths.truncate(n as usize);
+                // Every caller uses legacy full DWORD indices, including IddCx.
+                // Never reinterpret packed clone/desktop indices as mode offsets.
+                if paths.iter().any(virtual_indices) {
+                    return Err(
+                        "Unexpected packed virtual mode indices in a legacy CCD query.".into(),
+                    );
+                }
                 modes.truncate(m as usize);
                 return Ok(Self { paths, modes });
             }
@@ -174,34 +186,83 @@ impl Config {
         Some(self.monitor(path)?.0 as isize)
     }
 
-    fn apply(&self) -> Result<(), String> {
-        self.apply_with_persistence(false)
+    // Validate the representation before calling Windows. Existing clones
+    // may share a source only when they reference the same source mode.
+    fn check_submission(&self) -> Result<(), String> {
+        let mut keys = std::collections::BTreeSet::new();
+        for (i, mode) in self.modes.iter().enumerate() {
+            let key = (
+                mode.infoType.0,
+                mode.adapterId.LowPart,
+                mode.adapterId.HighPart,
+                mode.id,
+            );
+            if !keys.insert(key) {
+                return Err(format!("Duplicate display mode identity at index {i}."));
+            }
+        }
+        let mut sources = BTreeMap::new();
+        let mut targets = std::collections::BTreeSet::new();
+        for (i, path) in self.paths.iter().enumerate() {
+            if !active(path) || virtual_indices(path) || !targets.insert(target(path)) {
+                return Err(format!("Invalid, packed or duplicate target path {i}."));
+            }
+            let s = path.sourceInfo;
+            let t = path.targetInfo;
+            // SAFETY: Only legacy, unpartitioned indices are accepted above.
+            let (si, ti) = unsafe { (s.Anonymous.modeInfoIdx, t.Anonymous.modeInfoIdx) };
+            let key = (s.adapterId.LowPart, s.adapterId.HighPart, s.id);
+            if sources.insert(key, si).is_some_and(|old| old != si) {
+                return Err(format!("Conflicting source mode indices on path {i}."));
+            }
+            if si == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+                if ti != DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+                    return Err(format!("Target mode without a source mode on path {i}."));
+                }
+            } else if self.source(path).is_none() {
+                return Err(format!("Invalid source mode {si} on path {i}."));
+            }
+            if ti != DISPLAYCONFIG_PATH_MODE_IDX_INVALID
+                && !self.modes.get(ti as usize).is_some_and(|m| {
+                    m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET
+                        && m.adapterId == t.adapterId
+                        && m.id == t.id
+                })
+            {
+                return Err(format!("Invalid target mode {ti} on path {i}."));
+            }
+        }
+        Ok(())
     }
 
-    fn apply_with_persistence(&self, save: bool) -> Result<(), String> {
-        let flags = if save {
+    fn apply(&self) -> Result<(), String> {
+        self.submit("layout", false)
+    }
+
+    fn submit(&self, stage: &str, save: bool) -> Result<(), String> {
+        if let Err(reason) = self.check_submission() {
+            self.trace(
+                &format!("{stage} blocked before validation"),
+                SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_VALIDATE,
+            );
+            return Err(format!("{stage}: {reason}"));
+        }
+        let apply = if save {
             SDC_APPLY | SDC_SAVE_TO_DATABASE
         } else {
             SDC_APPLY
         };
-        for operation in [SDC_VALIDATE, flags] {
-            // SAFETY: Both slices live until the call returns. No global
-            // extend preset, no SDC_ALLOW_CHANGES or display reset.
-            let status = unsafe {
-                SetDisplayConfig(
-                    Some(&self.paths),
-                    Some(&self.modes),
-                    SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation,
-                )
-            };
+        for (action, operation) in [("validate", SDC_VALIDATE), ("apply", apply)] {
+            let flags = SDC_USE_SUPPLIED_DISPLAY_CONFIG | operation;
+            self.trace(&format!("{stage} {action}"), flags);
+            // SAFETY: the windows crate supplies lengths from the two live slices.
+            let status = unsafe { SetDisplayConfig(Some(&self.paths), Some(&self.modes), flags) };
+            crate::extend_log(format!(
+                "SetDisplayConfig {stage} {action} returned {status} ({status:#010x})"
+            ));
             if status != 0 {
-                let action = if operation == SDC_VALIDATE {
-                    "validate"
-                } else {
-                    "apply"
-                };
                 return Err(format!(
-                    "SetDisplayConfig could not {action} the layout: {}",
+                    "SetDisplayConfig {stage} {action} failed: {}",
                     std::io::Error::from_raw_os_error(status)
                 ));
             }
@@ -213,14 +274,11 @@ impl Config {
         mut self,
         id: Target,
         (width, height, hz): (u32, u32, u32),
-        confirmed_monitor: bool,
     ) -> Result<Self, String> {
         // Find an unused source for this target. Never steal a source that
         // drives a physical display or another receiver.
-        let matches = |p: &Path| {
-            (p.targetInfo.targetAvailable.as_bool() || confirmed_monitor) && target(p) == id
-        };
-        let mut path = self
+        let matches = |p: &Path| p.targetInfo.targetAvailable.as_bool() && target(p) == id;
+        let path = self
             .paths
             .iter()
             .find(|p| {
@@ -233,6 +291,14 @@ impl Config {
             .copied()
             .ok_or(CHANGED)?;
         self.paths.retain(|p| active(p) && !matches(p));
+        self.append_source(path, (width, height, hz))
+    }
+
+    fn append_source(
+        mut self,
+        mut path: Path,
+        (width, height, hz): (u32, u32, u32),
+    ) -> Result<Self, String> {
         let right = self
             .paths
             .iter()
@@ -248,7 +314,7 @@ impl Config {
             x: edge.1,
             y: self.source(&self.paths[edge.0]).ok_or(CHANGED)?.position.y,
         };
-        path.flags = DISPLAYCONFIG_PATH_ACTIVE;
+        path.flags |= DISPLAYCONFIG_PATH_ACTIVE;
         let source = Mode {
             infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
             id: path.sourceInfo.id,
@@ -277,11 +343,16 @@ impl Config {
         path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
         path.targetInfo.rotation = DISPLAYCONFIG_ROTATION_IDENTITY;
         path.targetInfo.scaling = DISPLAYCONFIG_SCALING_IDENTITY;
-        path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
-            Numerator: hz,
-            Denominator: 1,
-        };
-        path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+        if hz == 0 {
+            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL::default();
+            path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_UNSPECIFIED;
+        } else {
+            path.targetInfo.refreshRate = DISPLAYCONFIG_RATIONAL {
+                Numerator: hz,
+                Denominator: 1,
+            };
+            path.targetInfo.scanLineOrdering = DISPLAYCONFIG_SCANLINE_ORDERING_PROGRESSIVE;
+        }
         self.paths.push(path);
         Ok(self)
     }
@@ -333,11 +404,11 @@ pub fn activate(
                 && let Ok(_guard) = pool::topology_lock()
                 && let Ok(config) = Config::query(QDC_ALL_PATHS)
             {
-                match config
-                    .extended(target, dimensions, false)
-                    .and_then(|c| c.apply())
-                {
-                    Ok(()) => configured = true,
+                match config.extended(target, dimensions) {
+                    Ok(layout) => {
+                        layout.apply()?;
+                        configured = true;
+                    }
                     Err(e) => error = e,
                 }
             }
@@ -477,7 +548,7 @@ mod tests {
         let id = [0, 0, 7];
         assert!(config.independent(id).is_none());
         config.paths.push(spare);
-        let next = config.extended(id, (1920, 1080, 60), false).unwrap();
+        let next = config.extended(id, (1920, 1080, 60)).unwrap();
         assert_eq!(next.paths.len(), 2);
         let display = next.independent(id).unwrap();
         assert_eq!(display.sourceInfo.id, 3);
