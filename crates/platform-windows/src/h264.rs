@@ -42,6 +42,81 @@ pub(super) fn to_annex_b(bytes: &mut [u8], keyframe: bool) -> Option<()> {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ParameterSets {
+    sps: Vec<u8>,
+    pps: Vec<u8>,
+}
+
+fn start_code(data: &[u8]) -> Option<usize> {
+    data.windows(3).position(|bytes| bytes == [0, 0, 1])
+}
+
+fn append_nal(output: &mut Vec<u8>, nal: &[u8]) {
+    output.extend_from_slice(&(nal.len() as u32).to_be_bytes());
+    output.extend_from_slice(nal);
+}
+
+impl ParameterSets {
+    /// Hardware encoders may return parameter sets in MF_MT_MPEG_SEQUENCE_HEADER
+    /// or inline. Apple receivers expect exactly one pair before each IDR.
+    pub(crate) fn convert(
+        &mut self,
+        bytes: &[u8],
+    ) -> Result<Option<(Vec<u8>, bool)>, &'static str> {
+        if bytes.len() > MAX_ACCESS_UNIT {
+            return Err("Oversized encoder output");
+        }
+        let first = start_code(bytes).ok_or("Expected Annex B encoder output")?;
+        if bytes[..first].iter().any(|&byte| byte != 0) {
+            return Err("Invalid Annex B prefix");
+        }
+        let mut rest = &bytes[first + 3..];
+        let mut payload = Vec::with_capacity(bytes.len());
+        let mut idr = None;
+        let mut remaining_units = MAX_NAL_UNITS;
+        loop {
+            let end = start_code(rest);
+            let mut nal = &rest[..end.unwrap_or(rest.len())];
+            while let Some(trimmed) = nal.strip_suffix(&[0]) {
+                nal = trimmed;
+            }
+            let header = *nal.first().ok_or("Empty NAL")?;
+            if remaining_units == 0 || header & 0x80 != 0 {
+                return Err("Invalid H.264 encoder output");
+            }
+            remaining_units -= 1;
+            match header & 31 {
+                7 if (4..=65535).contains(&nal.len()) => self.sps = nal.to_vec(),
+                8 if (2..=65535).contains(&nal.len()) => self.pps = nal.to_vec(),
+                1 | 5 => {
+                    let sync = header & 31 == 5;
+                    if idr.is_some_and(|prior| prior != sync) {
+                        return Err("Mixed slice types");
+                    }
+                    if idr.is_none() && sync {
+                        if self.sps.is_empty() || self.pps.is_empty() {
+                            return Err("Missing H.264 parameter sets");
+                        }
+                        append_nal(&mut payload, &self.sps);
+                        append_nal(&mut payload, &self.pps);
+                    }
+                    idr = Some(sync);
+                    append_nal(&mut payload, nal);
+                }
+                6 | 9 | 12 => {}
+                _ => return Err("Unsupported H.264 NAL unit"),
+            }
+            let Some(end) = end else { break };
+            rest = &rest[end + 3..];
+        }
+        if payload.len() > MAX_ACCESS_UNIT {
+            return Err("Oversized H.264 frame");
+        }
+        Ok(idr.map(|keyframe| (payload, keyframe)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,5 +141,17 @@ mod tests {
         let mut access_unit = [0, 0, 0, 3, 0x61, 3, 4];
         assert!(to_annex_b(&mut access_unit, false).is_some());
         assert_eq!(access_unit, [0, 0, 0, 1, 0x61, 3, 4]);
+    }
+    #[test]
+    fn encoder_repeats_parameter_sets_only_on_keyframes() {
+        let mut sets = ParameterSets::default();
+        let headers = [0, 0, 0, 1, 0x67, 1, 2, 3, 0, 0, 1, 0x68, 4];
+        assert!(sets.convert(&headers).unwrap().is_none());
+        for kind in [5, 1, 5] {
+            let (mut bytes, sync) = sets.convert(&[0, 0, 1, kind, 9]).unwrap().unwrap();
+            assert_eq!(kind == 5, sync);
+            assert_eq!(to_annex_b(&mut bytes, sync), Some(()));
+        }
+        assert!(sets.convert(&[0, 0, 1]).is_err());
     }
 }

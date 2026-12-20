@@ -6,3 +6,9 @@ mod h264;
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 pub mod receiver;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod host;
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub mod topology;
