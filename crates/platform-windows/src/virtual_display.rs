@@ -1,6 +1,8 @@
-//! A non-inheritable file owns a single IddCx monitor. There is no command
-//! to enumerate other leases, capture frames, or remove a peer's monitor.
+//! The native backend owns an IddCx monitor with a device handle. The
+//! signed VirtualDrivers backend leases an inactive Windows display path.
+mod pool;
 use crate::topology;
+pub use pool::{prepare, watch};
 use std::{
     os::windows::io::{FromRawHandle, OwnedHandle},
     path::PathBuf,
@@ -45,6 +47,10 @@ fn interface() -> Option<Vec<u16>> {
 }
 
 pub fn available() -> bool {
+    native_available() || pool::installed()
+}
+
+fn native_available() -> bool {
     let Some(root) = std::env::var_os("ProgramFiles") else {
         return false;
     };
@@ -57,17 +63,30 @@ pub fn available() -> bool {
 }
 
 pub fn installation_hint() -> &'static str {
-    "Extend requires the signed Local Display driver. Run Install.ps1 from the signed package as administrator, then open Local Display.exe in Program Files\\Local Display as a normal user. Mirror works without the driver."
+    "Run Install.cmd from the Windows development kit to set up the signed virtual display driver, then reopen Local Display. Mirror works without it."
 }
 
 pub(crate) struct Lease {
     serial: u32,
     pub(crate) monitor: isize,
-    _device: OwnedHandle,
+    backend: Backend,
+}
+
+enum Backend {
+    Native { _device: OwnedHandle },
+    Pool(pool::Guard),
 }
 
 impl Lease {
     pub(crate) fn create(serial: u32, width: u32, height: u32, hz: u32) -> Result<Self, String> {
+        if !native_available() {
+            let (guard, monitor) = pool::Guard::attach(serial, width, height, hz)?;
+            return Ok(Self {
+                serial,
+                monitor,
+                backend: Backend::Pool(guard),
+            });
+        }
         let path = interface().ok_or_else(|| installation_hint().to_owned())?;
         let request = [1u32, serial, width, height, hz];
         let mut target = [0u32; 3];
@@ -105,13 +124,16 @@ impl Lease {
         let mut lease = Self {
             serial,
             monitor: 0,
-            _device: device,
+            backend: Backend::Native { _device: device },
         };
         lease.monitor = topology::activate(serial, width, height, hz, target)?;
         lease.verify()?;
         Ok(lease)
     }
     pub(crate) fn verify(&self) -> Result<(), String> {
+        if let Backend::Pool(guard) = &self.backend {
+            guard.check()?;
+        }
         topology::verify(self.serial, self.monitor)
     }
 }
@@ -119,6 +141,6 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         topology::release(self.serial);
-        // Closing _device invokes the same file cleanup as process termination.
+        // Drop the device or signal the watcher only after input is revoked.
     }
 }

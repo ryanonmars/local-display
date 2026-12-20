@@ -24,6 +24,28 @@ fn main() -> std::process::ExitCode {
         std::process::exit(code);
     }
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    // The monitor watcher uses redirected handles. Run before GPUI and the
+    // console/log initialization, including in the GUI-subsystem executable.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let [command] = args.as_slice() {
+        use display_platform_windows::virtual_display;
+        if command == "--vdd-watch" {
+            return if virtual_display::watch().is_ok() {
+                std::process::ExitCode::SUCCESS
+            } else {
+                std::process::ExitCode::FAILURE
+            };
+        }
+        if command == "--prepare-vdd" {
+            return match virtual_display::prepare() {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("{error}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     #[cfg(all(windows, not(debug_assertions)))]
     let startup = windows_startup::Startup::init(&args);
     #[cfg(not(all(windows, not(debug_assertions))))]

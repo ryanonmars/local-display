@@ -18,3 +18,6 @@ pub mod virtual_display;
 
 #[cfg(any(test, all(windows, target_arch = "x86_64")))]
 pub mod input;
+
+#[cfg(any(test, all(windows, target_arch = "x86_64")))]
+mod pool_protocol;

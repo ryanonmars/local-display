@@ -1,5 +1,8 @@
 //! Use Windows desktop pixels for topology (including on mixed-DPI desktops).
 //! DPI affects the size of content on the monitor, not its desktop bounds.
+mod pool;
+pub use pool::{attach_pool, detach_pool, pool_targets, prepare_pool};
+
 use std::{
     collections::BTreeMap,
     sync::Mutex,
@@ -171,7 +174,16 @@ impl Config {
     }
 
     fn apply(&self) -> Result<(), String> {
-        for operation in [SDC_VALIDATE, SDC_APPLY] {
+        self.apply_with_persistence(false)
+    }
+
+    fn apply_with_persistence(&self, save: bool) -> Result<(), String> {
+        let flags = if save {
+            SDC_APPLY | SDC_SAVE_TO_DATABASE
+        } else {
+            SDC_APPLY
+        };
+        for operation in [SDC_VALIDATE, flags] {
             // SAFETY: Both slices live until the call returns. No global
             // extend preset, no SDC_ALLOW_CHANGES or display reset.
             let status = unsafe {
@@ -270,6 +282,12 @@ fn rate(path: &Path) -> Option<u32> {
         .map(|v| v as u32)
 }
 
+fn next_generation() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 pub fn activate(
     id: u32,
     width: u32,
@@ -277,8 +295,6 @@ pub fn activate(
     hz: u32,
     target: Target,
 ) -> Result<isize, String> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
     let dimensions = (width, height, hz);
     let start = Instant::now();
     let mut configured = false;
@@ -292,7 +308,7 @@ pub fn activate(
                 owned.insert(
                     id,
                     Lease {
-                        generation: NEXT.fetch_add(1, Ordering::Relaxed),
+                        generation: next_generation(),
                         target,
                         monitor,
                         dimensions,
@@ -302,6 +318,7 @@ pub fn activate(
             }
             if !configured
                 && start.elapsed() > Duration::from_millis(800)
+                && let Ok(_guard) = pool::topology_lock()
                 && let Ok(config) = Config::query(QDC_ALL_PATHS)
             {
                 match config.extended(target, dimensions).and_then(|c| c.apply()) {
@@ -337,6 +354,7 @@ pub fn move_display(id: u32, generation: u64, x: i32, y: i32) -> Result<(), Stri
         .get(&id)
         .filter(|l| l.generation == generation)
         .ok_or(CHANGED)?;
+    let _guard = pool::topology_lock()?;
     let mut config = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
     if config.resolve(lease.target, lease.dimensions) != Some(lease.monitor) {
         return Err(CHANGED.into());

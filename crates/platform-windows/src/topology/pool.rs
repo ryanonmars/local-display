@@ -1,0 +1,408 @@
+//! A preinstalled fixed monitor pool. Only the install step persists a
+//! topology. Each stream temporarily activates one exact adapter target.
+use super::*;
+use std::collections::BTreeSet;
+use windows::{
+    Win32::{
+        Devices::DeviceAndDriverInstallation::{
+            CM_DRP_HARDWAREID, CM_Get_DevNode_Registry_PropertyW, CM_LOCATE_DEVNODE_NORMAL,
+            CM_Locate_DevNodeW, CR_SUCCESS,
+        },
+        Foundation::{CloseHandle, HANDLE, LUID, WAIT_ABANDONED, WAIT_OBJECT_0},
+        System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject},
+    },
+    core::{PCWSTR, w},
+};
+
+// The monitor watchdog runs in a separate process. Serialize every CCD
+// transaction, including cleanup after an abandoned mutex. Always take this
+// after OWNED and re-query the current paths inside the lock.
+pub(super) struct Guard(HANDLE);
+impl Drop for Guard {
+    fn drop(&mut self) {
+        // SAFETY: The same thread acquired this non-inheritable mutex.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub(super) fn topology_lock() -> Result<Guard, String> {
+    // SAFETY: No inherited handles, bounded wait and balanced closure.
+    unsafe {
+        let handle = CreateMutexW(None, false, w!("Local\\LocalDisplay.Topology.v1"))
+            .map_err(|e| e.to_string())?;
+        match WaitForSingleObject(handle, 5000) {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => Ok(Guard(handle)),
+            _ => {
+                let _ = CloseHandle(handle);
+                Err("Another Windows display change is still in progress.".into())
+            }
+        }
+    }
+}
+
+fn check_hardware(instance: &str) -> Result<(), String> {
+    let device: Vec<u16> = instance.encode_utf16().chain([0]).collect();
+    let mut node = 0;
+    let mut ids = [0u16; 1024];
+    let mut bytes = size_of_val(&ids) as u32;
+    let mut kind = 0;
+    // SAFETY: Device ID is NUL-terminated. The property buffer is measured
+    // in bytes and its type and length are checked before parsing MULTI_SZ.
+    unsafe {
+        if CM_Locate_DevNodeW(&mut node, PCWSTR(device.as_ptr()), CM_LOCATE_DEVNODE_NORMAL)
+            != CR_SUCCESS
+            || CM_Get_DevNode_Registry_PropertyW(
+                node,
+                CM_DRP_HARDWAREID,
+                Some(&mut kind),
+                Some(ids.as_mut_ptr().cast()),
+                &mut bytes,
+                0,
+            ) != CR_SUCCESS
+            || kind != 7
+            || !bytes.is_multiple_of(2)
+            || bytes as usize > size_of_val(&ids)
+        {
+            return Err(MISSING.into());
+        }
+    }
+    let ids = &ids[..bytes as usize / 2];
+    if !ids.ends_with(&[0, 0])
+        || !ids
+            .split(|c| *c == 0)
+            .take_while(|id| !id.is_empty())
+            .any(|id| text(id).eq_ignore_ascii_case(r"Root\MttVDD"))
+    {
+        return Err(MISSING.into());
+    }
+    Ok(())
+}
+
+const MISSING: &str = "The dedicated virtual display adapter is unavailable.";
+const PRIMARY: &str =
+    "Select a physical monitor as your main Windows display before disconnecting virtual displays.";
+
+// The driver package and instance are verified at installation. Match the
+// entire device instance, never a friendly name, adapter ordinal or prefix.
+fn matches_instance(interface: &str, instance: &str) -> bool {
+    let Some(path) = interface
+        .strip_prefix(r"\\?\")
+        .or_else(|| interface.strip_prefix(r"\??\"))
+    else {
+        return false;
+    };
+    let Some((device, guid)) = path.split_once("#{") else {
+        return false;
+    };
+    guid.ends_with('}')
+        && !guid.contains('#')
+        && device.replace('#', "\\").eq_ignore_ascii_case(instance)
+}
+
+fn adapter_path(luid: LUID) -> Option<String> {
+    let mut name = DISPLAYCONFIG_ADAPTER_NAME {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME,
+            size: size_of::<DISPLAYCONFIG_ADAPTER_NAME>() as u32,
+            adapterId: luid,
+            id: 0,
+        },
+        ..Default::default()
+    };
+    // SAFETY: The header begins this writable packet of the indicated size.
+    (unsafe { DisplayConfigGetDeviceInfo(&mut name.header) } == 0)
+        .then(|| text(&name.adapterDevicePath))
+}
+
+struct Pool {
+    available: BTreeSet<Target>,
+    enabled: BTreeSet<Target>,
+}
+
+impl Config {
+    fn dedicated_pool(&self, instance: &str) -> Result<Pool, String> {
+        check_hardware(instance)?;
+        self.pool(instance, adapter_path)
+    }
+
+    fn pool(
+        &self,
+        instance: &str,
+        mut lookup: impl FnMut(LUID) -> Option<String>,
+    ) -> Result<Pool, String> {
+        let normalized = instance.to_ascii_uppercase();
+        let suffix = normalized.strip_prefix(r"ROOT\DISPLAY\").ok_or(MISSING)?;
+        if suffix.len() != 4 || !suffix.bytes().all(|c| c.is_ascii_digit()) {
+            return Err(MISSING.into());
+        }
+        let mut visited = BTreeSet::new();
+        let mut adapter = None;
+        for path in &self.paths {
+            let luid = path.targetInfo.adapterId;
+            if visited.insert((luid.LowPart, luid.HighPart))
+                && lookup(luid).is_some_and(|name| matches_instance(&name, instance))
+                && adapter.replace(luid).is_some()
+            {
+                return Err("The virtual display adapter identity is ambiguous.".into());
+            }
+        }
+        let adapter = adapter.ok_or(MISSING)?;
+        let mut available = BTreeSet::new();
+        let mut enabled = BTreeSet::new();
+        for path in self
+            .paths
+            .iter()
+            .filter(|p| p.targetInfo.adapterId == adapter)
+        {
+            if path.targetInfo.targetAvailable.as_bool() {
+                available.insert(target(path));
+            }
+            if active(path) {
+                enabled.insert(target(path));
+            }
+        }
+        Ok(Pool { available, enabled })
+    }
+
+    fn excluding(mut self, removed: &BTreeSet<Target>) -> Result<Self, String> {
+        self.paths
+            .retain(|p| active(p) && !removed.contains(&target(p)));
+        // Reject last-display removal and independent primary removal. A
+        // cloned primary is safe if its original desktop source remains.
+        if !self.paths.iter().any(|p| {
+            self.source(p)
+                .is_some_and(|s| s.position == POINTL::default())
+        }) {
+            return Err(PRIMARY.into());
+        }
+        // Reindex retained modes, preserving shared clone sources exactly.
+        let mut indices = BTreeMap::new();
+        let mut modes = Vec::new();
+        let mut remap = |index: u32| -> Result<u32, String> {
+            if index == DISPLAYCONFIG_PATH_MODE_IDX_INVALID {
+                return Ok(index);
+            }
+            let mode = self.modes.get(index as usize).ok_or(CHANGED)?;
+            Ok(*indices.entry(index).or_insert_with(|| {
+                modes.push(*mode);
+                (modes.len() - 1) as u32
+            }))
+        };
+        for p in &mut self.paths {
+            // SAFETY: Non-virtual-mode-aware CCD paths use full mode indices.
+            unsafe {
+                p.sourceInfo.Anonymous.modeInfoIdx = remap(p.sourceInfo.Anonymous.modeInfoIdx)?;
+                p.targetInfo.Anonymous.modeInfoIdx = remap(p.targetInfo.Anonymous.modeInfoIdx)?;
+            }
+        }
+        self.modes = modes;
+        Ok(self)
+    }
+}
+
+pub fn pool_targets(instance: &str) -> Result<Vec<Target>, String> {
+    let owned = OWNED.lock().unwrap();
+    let pool = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
+    Ok(pool
+        .available
+        .difference(&pool.enabled)
+        .copied()
+        .filter(|t| !owned.values().any(|lease| lease.target == *t))
+        .collect())
+}
+
+pub fn prepare_pool(instance: &str, count: usize) -> Result<(), String> {
+    if count == 0 {
+        return Err(MISSING.into());
+    }
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(20) {
+        {
+            let owned = OWNED.lock().unwrap();
+            if !owned.is_empty() {
+                return Err("Disconnect active displays before setup.".into());
+            }
+            let _guard = topology_lock()?;
+            if let Ok(config) = Config::query(QDC_ALL_PATHS)
+                && let Ok(pool) = config.dedicated_pool(instance)
+                && pool.available.len() == count
+                && pool.enabled.is_subset(&pool.available)
+            {
+                config
+                    .excluding(&pool.enabled)?
+                    .apply_with_persistence(true)?;
+                let check = Config::query(QDC_ALL_PATHS)?.dedicated_pool(instance)?;
+                if !check.enabled.is_empty() || check.available != pool.available {
+                    return Err(CHANGED.into());
+                }
+                return Ok(());
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err(format!(
+        "Windows did not report exactly {count} virtual display targets for this adapter."
+    ))
+}
+
+pub fn attach_pool(
+    id: u32,
+    width: u32,
+    height: u32,
+    hz: u32,
+    target: Target,
+    instance: &str,
+) -> Result<isize, String> {
+    let dimensions = (width, height, hz);
+    let mut owned = OWNED.lock().unwrap();
+    let _guard = topology_lock()?;
+    if owned.contains_key(&id) || owned.values().any(|l| l.target == target) {
+        return Err(CHANGED.into());
+    }
+    let config = Config::query(QDC_ALL_PATHS)?;
+    let pool = config.dedicated_pool(instance)?;
+    if !pool.available.contains(&target) || pool.enabled.contains(&target) {
+        return Err(CHANGED.into());
+    }
+    config.extended(target, dimensions)?.apply()?;
+    // CCD applies synchronously. Resolve the exact, independently active GDI
+    // source before handing the monitor to capture. Roll back our own change
+    // if the requested video mode did not survive driver negotiation.
+    if let Ok(current) = Config::query(QDC_ONLY_ACTIVE_PATHS)
+        && current
+            .dedicated_pool(instance)
+            .is_ok_and(|p| p.enabled.contains(&target))
+        && let Some(monitor) = current.resolve(target, dimensions)
+    {
+        owned.insert(
+            id,
+            Lease {
+                generation: next_generation(),
+                target,
+                monitor,
+                dimensions,
+            },
+        );
+        return Ok(monitor);
+    }
+    deactivate(target, instance)?;
+    Err(CHANGED.into())
+}
+
+pub fn detach_pool(target: Target, instance: &str) -> Result<(), String> {
+    let _owned = OWNED.lock().unwrap();
+    let _guard = topology_lock()?;
+    deactivate(target, instance)
+}
+
+fn deactivate(target: Target, instance: &str) -> Result<(), String> {
+    let config = Config::query(QDC_ALL_PATHS)?;
+    let pool = config.dedicated_pool(instance)?;
+    if !pool.enabled.contains(&target) {
+        return if pool.available.contains(&target) {
+            Ok(())
+        } else {
+            Err(MISSING.into())
+        };
+    }
+    config.excluding(&BTreeSet::from([target]))?.apply()?;
+    let current = Config::query(QDC_ONLY_ACTIVE_PATHS)?;
+    if current.paths.iter().any(|p| super::target(p) == target) {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const INSTANCE: &str = r"ROOT\DISPLAY\0001";
+    fn config() -> Config {
+        let mut config = Config {
+            paths: Vec::new(),
+            modes: Vec::new(),
+        };
+        for (adapter, id, x) in [(1, 0, 0), (2, 0, 1920), (2, 1, 3840)] {
+            let luid = LUID {
+                LowPart: adapter,
+                HighPart: 0,
+            };
+            let mut path = Path {
+                flags: DISPLAYCONFIG_PATH_ACTIVE,
+                ..Default::default()
+            };
+            path.sourceInfo.adapterId = luid;
+            path.targetInfo.adapterId = luid;
+            path.targetInfo.targetAvailable = true.into();
+            path.sourceInfo.id = id;
+            path.targetInfo.id = id;
+            path.sourceInfo.Anonymous.modeInfoIdx = config.modes.len() as u32;
+            path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+            config.paths.push(path);
+            config.modes.push(Mode {
+                infoType: DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE,
+                adapterId: luid,
+                id,
+                Anonymous: DISPLAYCONFIG_MODE_INFO_0 {
+                    sourceMode: DISPLAYCONFIG_SOURCE_MODE {
+                        position: POINTL { x, y: 0 },
+                        width: 1920,
+                        height: 1080,
+                        ..Default::default()
+                    },
+                },
+            });
+        }
+        config
+    }
+
+    #[test]
+    fn exact_adapter_only_and_duplicate_routes_do_not_free_an_active_target() {
+        let mut config = config();
+        config.paths[2].flags = 0;
+        let mut alternate = config.paths[1];
+        alternate.flags = 0;
+        alternate.sourceInfo.id = 1;
+        config.paths.push(alternate);
+        let pool = config
+            .pool(INSTANCE, |luid| {
+                Some(if luid.LowPart == 2 {
+                    r"\\?\root#display#0001#{guid}".into()
+                } else {
+                    r"\\?\ROOT#DISPLAY#00010#{guid}".into()
+                })
+            })
+            .unwrap();
+        assert_eq!(pool.available, BTreeSet::from([[2, 0, 0], [2, 0, 1]]));
+        assert_eq!(pool.enabled, BTreeSet::from([[2, 0, 0]]));
+        assert!(
+            config
+                .pool(INSTANCE, |_| Some(r"\\?\ROOT#DISPLAY#0001#{guid}".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn removing_one_virtual_target_preserves_others_and_refuses_primary_removal() {
+        let remaining = config().excluding(&BTreeSet::from([[2, 0, 0]])).unwrap();
+        assert_eq!(remaining.paths.len(), 2);
+        assert_eq!(
+            remaining
+                .source(remaining.independent([2, 0, 1]).unwrap())
+                .unwrap()
+                .position
+                .x,
+            3840
+        );
+        assert!(remaining.independent([1, 0, 0]).is_some());
+        assert!(config().excluding(&BTreeSet::from([[1, 0, 0]])).is_err());
+        assert!(
+            config()
+                .excluding(&BTreeSet::from([[1, 0, 0], [2, 0, 0], [2, 0, 1]]))
+                .is_err()
+        );
+    }
+}
