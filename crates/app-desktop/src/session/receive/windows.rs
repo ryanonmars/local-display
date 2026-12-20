@@ -3,8 +3,12 @@ use display_protocol::Presentation;
 use display_receiver::{
     Activity, ReceiverProgress, Report, Request, SessionResult, Sink, SinkReport, run_with,
 };
-use display_transport::{PairedEndpoint, video::VideoFrame};
-use std::{net::SocketAddr, time::Duration};
+use display_transport::{
+    PairedEndpoint,
+    cursor::{Event, Shape},
+    video::VideoFrame,
+};
+use std::{cell::RefCell, net::SocketAddr, rc::Rc, time::Duration};
 use tokio::sync::watch;
 
 pub async fn run(
@@ -30,6 +34,7 @@ pub async fn run(
         );
         Ok(WindowsSink {
             receiver,
+            cursor: Rc::default(),
             presented: 0,
             dropped: 0,
             render_ns: 0,
@@ -40,7 +45,16 @@ pub async fn run(
     .await
 }
 
+// The transport filters stale revisions and expires a lost hide. Keep only
+// the newest state between native event polls, even when video is idle.
+#[derive(Default)]
+struct CursorUpdates {
+    shape: Option<Shape>,
+    position: Option<(u16, u16)>,
+}
+
 struct WindowsSink {
+    cursor: Rc<RefCell<CursorUpdates>>,
     receiver: Receiver,
     presented: u64,
     dropped: u64,
@@ -98,6 +112,20 @@ impl WindowsSink {
 impl Sink for WindowsSink {
     const EVENT_INTERVAL: Option<Duration> = Some(Duration::from_millis(8));
 
+    fn cursor_listener(&self) -> Option<Box<dyn FnMut(Event)>> {
+        let updates = self.cursor.clone();
+        Some(Box::new(move |event| {
+            let mut cursor = updates.borrow_mut();
+            match event {
+                Event::Shape(shape) => {
+                    cursor.shape = Some(shape);
+                    cursor.position = None;
+                }
+                Event::Position(p) => cursor.position = p.visible.then_some((p.x, p.y)),
+            }
+        }))
+    }
+
     fn decode(&mut self, mut frame: VideoFrame, _: std::time::Duration) -> SessionResult<Activity> {
         let result = self.receiver.decode_and_present(
             &mut frame.bytes,
@@ -112,6 +140,16 @@ impl Sink for WindowsSink {
             return Ok(None);
         }
         let result = self.receiver.poll_frames()?;
+        let mut cursor = self.cursor.borrow_mut();
+        if let Some(shape) = cursor.shape.take() {
+            self.receiver.set_cursor_shape(
+                (shape.width, shape.height),
+                shape.geometry,
+                shape.rgba,
+            )?;
+        }
+        self.receiver.place_cursor(cursor.position)?;
+        drop(cursor);
         Ok(Some(self.record(result, false)))
     }
 

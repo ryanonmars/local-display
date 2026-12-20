@@ -562,7 +562,7 @@ impl Desktop {
     }
 
     fn displays(&self, p: Palette, motion_enabled: bool, cx: &Context<Self>) -> Div {
-        let receiver_only = cfg!(windows) && self.preview.is_none();
+        let receiver_only = self.hosting().is_none() && self.preview.is_none();
         let available_heading = if receiver_only {
             "Available hosts"
         } else {
@@ -573,7 +573,9 @@ impl Desktop {
             cx,
             "Displays",
             if receiver_only {
-                "Use this computer as a display. Start sharing from your Mac."
+                "Receive only. Hardware mirroring is unavailable on this PC."
+            } else if cfg!(windows) && self.preview.is_none() {
+                "Mirror your main display or receive a display from another computer."
             } else {
                 "Extend or mirror your desktop to a trusted display."
             },

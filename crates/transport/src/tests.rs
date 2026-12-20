@@ -227,6 +227,40 @@ async fn cursor_requires_bilateral_capability_and_preserves_statistics() {
 }
 
 #[tokio::test]
+async fn desktop_cursor_never_grants_input_or_decoder_receipts() {
+    let a = Identity::generate().unwrap();
+    let b = Identity::generate().unwrap();
+    let local = SocketAddr::from(([127, 0, 0, 1], 0));
+    let pin = |identity: &Identity| {
+        let cert = identity.certificate_der();
+        TrustedPeer::verify(cert, fingerprint(cert)).unwrap()
+    };
+    for (host, cursor) in [
+        (
+            PairedEndpoint::bind_with_input(local, &a, &pin(&b), true, false).unwrap(),
+            true,
+        ),
+        (
+            PairedEndpoint::bind_with_input(local, &a, &pin(&b), false, false).unwrap(),
+            true,
+        ),
+        (with_cursor(&a, &b), false),
+        (endpoint(&a, &b), false),
+    ] {
+        let receiver = PairedEndpoint::bind_desktop_cursor(local, &b, &pin(&a)).unwrap();
+        let (server, client) =
+            tokio::try_join!(host.accept(), receiver.connect(host.local_addr().unwrap())).unwrap();
+        for peer in [server, client] {
+            assert_eq!(peer.supports_desktop_cursor(), cursor);
+            assert_eq!(peer.supports_cursor(), cursor);
+            assert!(peer.supports_session_statistics());
+            assert!(!peer.supports_input());
+            assert!(!peer.supports_receipts());
+        }
+    }
+}
+
+#[tokio::test]
 async fn cursor_filters_reordered_positions_and_expires_a_lost_hide() {
     use cursor::{Event, Position, Shape};
     let a = Identity::generate().unwrap();

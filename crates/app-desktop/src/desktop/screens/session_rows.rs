@@ -14,7 +14,6 @@ impl Desktop {
         if let Some(preview) = &self.preview {
             return preview.session.is_some_and(design_preview::Session::busy);
         }
-        #[cfg(target_os = "macos")]
         if self.hosting().is_some_and(|host| {
             let host = host.read(cx);
             host.busy() || host.permission_pending()
@@ -33,9 +32,11 @@ impl Desktop {
             return !self.session_busy(cx);
         }
         #[cfg(target_os = "macos")]
+        if display_platform_macos::updater::status().installing {
+            return false;
+        }
         if let Some(host) = self.hosting() {
             return self.incoming.is_none()
-                && !display_platform_macos::updater::status().installing
                 && !self
                     .receiver()
                     .is_some_and(|receiver| receiver.read(cx).busy())
@@ -74,7 +75,6 @@ impl Desktop {
                 Permission | Granted | Denied => None,
             };
         }
-        #[cfg(target_os = "macos")]
         if let Some(session) = self
             .hosting()
             .and_then(|host| host.read(cx).peer_session(pin))
@@ -115,7 +115,6 @@ impl Desktop {
             cx.notify();
             return;
         }
-        #[cfg(target_os = "macos")]
         if let Some(host) = self.hosting() {
             host.update(cx, |host, cx| host.stop_peer(pin, cx));
         }
@@ -128,7 +127,6 @@ impl Desktop {
         if let Some(preview) = &mut self.preview {
             preview.session = None;
         }
-        #[cfg(target_os = "macos")]
         if let Some(host) = self.hosting() {
             host.update(cx, |host, cx| host.dismiss_peer_error(pin, cx));
         }
@@ -150,7 +148,7 @@ impl Desktop {
     }
 
     fn can_share_with(&self, pin: Pin) -> bool {
-        (cfg!(target_os = "macos") || self.preview.is_some())
+        (self.hosting().is_some() || self.preview.is_some())
             && self.trusted.contains_key(&pin)
             && self
                 .available
@@ -275,17 +273,13 @@ impl Desktop {
                 .receiver()
                 .is_some_and(|receiver| receiver.read(cx).peer_session(pin).is_some()),
         };
-        #[cfg(target_os = "macos")]
         let link = self
             .hosting()
             .and_then(|host| host.read(cx).connection_type(pin))
             .unwrap_or("Local network");
-        #[cfg(not(target_os = "macos"))]
-        let link = "Local network";
         let show_statistics = self.show_statistics.contains(&pin);
         let show_details = self.show_stat_details.contains(&pin);
         let (label, copy, color, phase) = match &session {
-            #[cfg(target_os = "macos")]
             Waiting => (
                 "Waiting for receiver",
                 "The other computer will open a display window when it accepts.".into(),
@@ -382,7 +376,6 @@ impl Desktop {
         };
         #[cfg(not(target_os = "macos"))]
         let input: Option<Div> = None;
-        #[cfg(target_os = "macos")]
         let settings = self
             .hosting()
             .and_then(|host| host.read(cx).displayed(pin))
@@ -397,8 +390,6 @@ impl Desktop {
                 )
                 .min_h(px(27.))
             });
-        #[cfg(not(target_os = "macos"))]
-        let settings: Option<Div> = None;
         display_card(p)
             .when(!compact, |card| {
                 card.child(self.display_card_art(

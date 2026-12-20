@@ -173,6 +173,10 @@ impl Renderer {
         }
     }
 
+    pub(super) fn video_rect(&self) -> RECT {
+        letterboxed(self.source, self.size)
+    }
+
     pub fn needs_resize(&self, size: (u32, u32)) -> bool {
         self.size != size
     }
@@ -376,7 +380,7 @@ impl Renderer {
         };
         let source = rectangle(0, 0, width, height);
         let target = rectangle(0, 0, out_width, out_height);
-        let destination = letterboxed(self.source, self.size);
+        let destination = self.video_rect();
         let black = D3D11_VIDEO_COLOR {
             Anonymous: D3D11_VIDEO_COLOR_0 {
                 RGBA: D3D11_VIDEO_COLOR_RGBA {

@@ -93,7 +93,6 @@ impl Screen {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn has_geometry(&self) -> bool {
         [
             self.x,
@@ -249,7 +248,6 @@ impl Arrangement {
         self.pending = true;
     }
 
-    #[cfg(any(target_os = "macos", test))]
     fn production(mut screens: Vec<Screen>, live_mirror: bool) -> Self {
         screens.retain(Screen::has_geometry);
         Self {
@@ -265,7 +263,6 @@ impl Arrangement {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
     pub(super) fn update_production(&mut self, screens: Vec<Screen>, live_mirror: bool) -> bool {
         let mut next = Self::production(screens, live_mirror);
         if self.screens == next.screens && self.live_mirror == next.live_mirror && !self.pending {
@@ -617,6 +614,34 @@ impl Arrangement {
 }
 
 impl Desktop {
+    #[cfg(windows)]
+    pub(super) fn sync_displays(&mut self, cx: &mut Context<Self>) {
+        if self.page != super::Page::Arrangement || self.preview.is_some() {
+            return;
+        }
+        let screens = display_platform_windows::topology::displays()
+            .into_iter()
+            .map(|display| Screen {
+                id: display.id,
+                lease_id: None,
+                name: format!("Display {}", display.id),
+                x: display.x as f32,
+                y: display.y as f32,
+                width: display.width as f32,
+                height: display.height as f32,
+                pixel_width: display.width,
+                pixel_height: display.height,
+                refresh_millihertz: display.refresh_millihertz,
+                main: display.main,
+                remote: false,
+                mirrors: None,
+            })
+            .collect();
+        if self.arrangement.update_production(screens, false) {
+            cx.notify();
+        }
+    }
+
     fn submit_arrangement(&mut self, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if self.preview.is_none()
@@ -681,7 +706,12 @@ impl Desktop {
             } else {
                 "Drag an extension to arrange your workspace."
             }
-        } else if layout.live_mirror {
+        } else if layout.live_mirror
+            || (cfg!(windows)
+                && self
+                    .hosting()
+                    .is_some_and(|host| host.read(cx).active_mirror().is_some()))
+        {
             "The receiver mirrors a host display."
         } else if preview {
             "Select a display to see its details."
@@ -697,8 +727,10 @@ impl Desktop {
             "This arrangement cannot be moved safely."
         } else if cfg!(target_os = "macos") {
             "Extend your desktop to arrange a display."
+        } else if layout.screens.is_empty() {
+            "Display geometry is unavailable."
         } else {
-            "Display geometry is unavailable in this build."
+            "Arrange your displays in Windows Settings."
         };
         let message = if layout.applying || layout.pending {
             detail(subtitle, p)
@@ -743,6 +775,15 @@ impl Desktop {
                         )
                     })
                     .when(!preview && !layout.applying && !layout.pending, |header| {
+                        #[cfg(windows)]
+                        let header = header.child(design::button(
+                            "windows-display-settings",
+                            "Windows display settings…",
+                            p,
+                            Button::Quiet,
+                            cx,
+                            |_, _, cx| cx.open_url("ms-settings:display"),
+                        ));
                         #[cfg(target_os = "macos")]
                         if let Some(host) = self.hosting() {
                             let host = host.read(cx);

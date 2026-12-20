@@ -5,7 +5,6 @@ mod arrangement_sync;
 pub(crate) use arrangement_sync::probe_placement;
 mod design;
 mod design_preview;
-#[cfg(target_os = "macos")]
 mod hosting;
 mod modes;
 mod motion;
@@ -124,7 +123,6 @@ struct Live {
     pair_generation: u64,
     pair_status: Option<pairing::Status>,
     nearby: Vec<NearbyDevice>,
-    #[cfg(target_os = "macos")]
     hosting: Option<gpui::Entity<hosting::Hosting>>,
     #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
     receiver: Option<gpui::Entity<receiver::ReceiverControl>>,
@@ -157,6 +155,8 @@ impl Desktop {
             cx.observe_window_activation(window, |view, window, cx| {
                 if window.is_window_active() {
                     view.refresh_trust(cx);
+                    #[cfg(windows)]
+                    view.sync_displays(cx);
                     #[cfg(target_os = "macos")]
                     if view.network_blocked()
                         || view.live.as_ref().is_some_and(|live| live.browse_retry)
@@ -207,8 +207,8 @@ impl Desktop {
         };
         if use_services {
             this.live = Some(Live {
-                #[cfg(target_os = "macos")]
-                hosting: Some(cx.new(|cx| hosting::Hosting::new(window, cx))),
+                hosting: hosting::available()
+                    .then(|| cx.new(|cx| hosting::Hosting::new(window, cx))),
                 #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
                 receiver: Some(
                     cx.new(|cx| receiver::ReceiverControl::new(this.config.default_mode, cx)),
@@ -219,10 +219,11 @@ impl Desktop {
             if let Some(hosting) = this.hosting() {
                 hosting.update(cx, |host, cx| host.set_preferences(&this.config, cx));
             }
-            #[cfg(target_os = "macos")]
             if let Some(hosting) = this.hosting() {
                 cx.observe(&hosting, |view, _, cx| {
+                    #[cfg(target_os = "macos")]
                     view.sync_updater(cx);
+                    #[cfg(target_os = "macos")]
                     view.sync_displays(cx);
                     view.record_latest_report(cx);
                     cx.notify();
@@ -452,6 +453,10 @@ impl Desktop {
             cx.notify();
             return;
         };
+        // A failed outbound session must not mask a new incoming session from this peer.
+        if let Some(host) = self.hosting() {
+            host.update(cx, |host, cx| host.dismiss_peer_error(offer.pin, cx));
+        }
         // The media client verifies the current trust record again before opening the window.
         let address = std::net::SocketAddr::new(offer.source.ip(), crate::session::DISPLAY_PORT);
         let started = receiver.update(cx, |view, cx| {
@@ -496,7 +501,6 @@ impl Desktop {
                 tracing::warn!(%error, "could not read trusted devices");
             }
         }
-        #[cfg(target_os = "macos")]
         if let Some(host) = self.hosting() {
             host.update(cx, |host, cx| host.recheck_trust(&self.trusted, cx));
         }
@@ -715,7 +719,6 @@ impl Desktop {
             if self.preview.is_some() {
                 self.prepare_preview_arrangement();
             } else {
-                #[cfg(target_os = "macos")]
                 self.sync_displays(cx);
             }
         }
@@ -814,10 +817,8 @@ impl Desktop {
             };
             self.run_preview_steps(&[(Duration::from_millis(1400), terminal)], cx);
             cx.notify();
-            #[cfg(target_os = "macos")]
             return;
         }
-        #[cfg(target_os = "macos")]
         {
             let Some((trusted, available)) = self.trusted.get(&pin).zip(self.available.get(&pin))
             else {
@@ -904,9 +905,9 @@ impl Desktop {
 
     fn forget(&mut self, pin: Pin, window: &mut Window, cx: &mut Context<Self>) {
         if self.preview.is_none() {
-            #[cfg(target_os = "macos")]
             if let Some(host) = self.hosting() {
                 host.update(cx, |host, cx| host.forget_receiver(pin, cx));
+                #[cfg(target_os = "macos")]
                 self.sync_displays(cx);
             }
             #[cfg(any(target_os = "macos", all(windows, target_arch = "x86_64")))]
@@ -919,10 +920,10 @@ impl Desktop {
                 return;
             }
             #[cfg(target_os = "macos")]
-            if arrangement_sync::forget(pin)
-                .and(modes::forget(pin))
-                .is_err()
-            {
+            let removed = arrangement_sync::forget(pin).and(modes::forget(pin));
+            #[cfg(windows)]
+            let removed = modes::forget(pin);
+            if removed.is_err() {
                 self.notice = Some((
                     "Device forgotten. Its display preferences could not be removed.".into(),
                     true,
@@ -967,7 +968,6 @@ impl Desktop {
         true
     }
 
-    #[cfg(target_os = "macos")]
     fn hosting(&self) -> Option<gpui::Entity<hosting::Hosting>> {
         self.live.as_ref()?.hosting.clone()
     }
@@ -1011,7 +1011,7 @@ fn known_platform(device: &PairedDevice) -> Option<OperatingSystem> {
 fn relevant(peer: &AvailableDevice) -> bool {
     match desktop_os() {
         OperatingSystem::Mac => peer.can_receive || peer.can_host,
-        OperatingSystem::Windows => peer.can_host,
+        OperatingSystem::Windows => peer.can_host || (peer.can_receive && hosting::available()),
         OperatingSystem::Ios | OperatingSystem::IpadOs => false,
     }
 }

@@ -34,6 +34,7 @@ use zeroize::Zeroize;
 const TLS_NAME: &str = "local-display.invalid";
 const ALPN: &[u8] = b"local-display/1";
 const STATISTICS_ALPN: &[u8] = b"local-display/1+stats";
+const DESKTOP_CURSOR_ALPN: &[u8] = b"local-display/1+stats+cursor1+desktop1";
 const CURSOR_ALPN: &[u8] = b"local-display/1+stats+cursor1";
 const RECEIPT_ALPN: &[u8] = b"local-display/1+stats+cursor1+decode1";
 const INPUT_ALPN: &[u8] = b"local-display/1+stats+cursor1+input1";
@@ -43,12 +44,13 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 const LEGACY_PROTOCOLS: &[&[u8]] = &[STATISTICS_ALPN, ALPN];
 const CURSOR_PROTOCOLS: &[&[u8]] = &[CURSOR_ALPN, STATISTICS_ALPN, ALPN];
 const RECEIPT_PROTOCOLS: &[&[u8]] = &[RECEIPT_ALPN, CURSOR_ALPN, STATISTICS_ALPN, ALPN];
-const INPUT_PROTOCOLS: &[&[u8]] = &[INPUT_ALPN, STATISTICS_ALPN, ALPN];
+const INPUT_PROTOCOLS: &[&[u8]] = &[INPUT_ALPN, DESKTOP_CURSOR_ALPN, STATISTICS_ALPN, ALPN];
 const FEEDBACK_INPUT_PROTOCOLS: &[&[u8]] = &[
     FEEDBACK_INPUT_ALPN,
     RECEIPT_ALPN,
     CURSOR_ALPN,
     INPUT_ALPN,
+    DESKTOP_CURSOR_ALPN,
     STATISTICS_ALPN,
     ALPN,
 ];
@@ -177,6 +179,22 @@ impl PairedEndpoint {
         full_credit: bool,
     ) -> Result<Self, TransportError> {
         Self::bind_media(local, identity, peer, full_credit, true)
+    }
+
+    /// Async desktop receivers can compose a cursor without synchronous
+    /// decode receipts or permission to send input. Older hosts embed it.
+    pub fn bind_desktop_cursor(
+        local: SocketAddr,
+        identity: &Identity,
+        peer: &TrustedPeer,
+    ) -> Result<Self, TransportError> {
+        Self::media_protocols(
+            local,
+            identity,
+            peer,
+            false,
+            &[DESKTOP_CURSOR_ALPN, STATISTICS_ALPN, ALPN],
+        )
     }
 
     /// Offer pointer input separately for each media policy. A mirror or
@@ -402,6 +420,7 @@ impl PeerConnection {
 
     pub fn supports_session_statistics(&self) -> bool {
         self.negotiated(INPUT_ALPN)
+            || self.supports_desktop_cursor()
             || self.negotiated(STATISTICS_ALPN)
             || self.negotiated(CURSOR_ALPN)
             || self.supports_receipts()
@@ -415,8 +434,15 @@ impl PeerConnection {
         self.negotiated(INPUT_ALPN) || self.negotiated(FEEDBACK_INPUT_ALPN)
     }
 
+    pub fn supports_desktop_cursor(&self) -> bool {
+        self.negotiated(DESKTOP_CURSOR_ALPN)
+    }
+
     pub fn supports_cursor(&self) -> bool {
-        (self.negotiated(CURSOR_ALPN) || self.negotiated(INPUT_ALPN) || self.supports_receipts())
+        (self.supports_desktop_cursor()
+            || self.negotiated(CURSOR_ALPN)
+            || self.negotiated(INPUT_ALPN)
+            || self.supports_receipts())
             && self.0.max_datagram_size().is_some_and(|size| size >= 17)
     }
 

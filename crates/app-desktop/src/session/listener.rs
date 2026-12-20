@@ -4,7 +4,6 @@ use display_transport::{
     media_listener::{MediaListener, MediaPolicy, MediaReceiver},
 };
 use std::{
-    fs::File,
     net::{Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
     thread::{self, JoinHandle},
@@ -18,11 +17,13 @@ struct HostListener {
     identity: Arc<Identity>,
     stop: Option<oneshot::Sender<()>>,
     thread: Option<JoinHandle<()>>,
-    _port_lock: File,
+    #[cfg(target_os = "macos")]
+    _port_lock: std::fs::File,
 }
 
 impl HostListener {
     fn start(identity: Arc<Identity>, peer: &TrustedPeer) -> SessionResult<Self> {
+        #[cfg(target_os = "macos")]
         let port_lock = crate::app_profile::lock_host()?;
         let runtime = runtime()?;
         let media = {
@@ -50,6 +51,7 @@ impl HostListener {
             identity,
             stop: Some(stop),
             thread: Some(thread),
+            #[cfg(target_os = "macos")]
             _port_lock: port_lock,
         })
     }
@@ -82,7 +84,7 @@ impl Reservation {
         let listener = host.as_ref().expect("listener started");
         if listener.identity.certificate_der() != identity.certificate_der() {
             return Err(
-                "The Mac’s identity changed. Disconnect its existing displays first.".into(),
+                "This computer’s identity changed. Disconnect its existing displays first.".into(),
             );
         }
         match listener.media.register(peer.clone(), addresses, policy) {

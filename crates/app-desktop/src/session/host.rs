@@ -1,3 +1,4 @@
+use super::finish_control;
 use super::statistics::ProcessUsage;
 use super::{HostProgress, SessionResult, wait_for_stop};
 use display_platform_macos::{
@@ -12,7 +13,7 @@ use display_receiver::statistics::{
     CONTROL_TIMEOUT, ControlOutput, REPORT_INTERVAL, average_us, milli_rate, path_sample,
 };
 use display_transport::{
-    PairedEndpoint, PeerConnection, SendStream, TransportError,
+    PairedEndpoint, PeerConnection, TransportError,
     feedback::{Outcome, ReceiptGuard, Sequence},
     media_listener::MediaReceiver,
     video::{FrameWriteProgress, VideoFrame, write_frame, write_frame_with_progress},
@@ -238,13 +239,13 @@ async fn serve_session(
     // A cursor-only peer may have matched a lower ALPN on an automatic
     // offer. Preserve its embedded cursor unless explicitly testing it.
     let cursor_override = std::env::var_os("LOCAL_DISPLAY_INDEPENDENT_CURSOR");
-    // Mirror feedback must survive a stalled video frame. Only the new
-    // input-capable Mirror protocol has agreed to the independent cursor.
+    // Async desktop receivers explicitly opt in without input or receipts.
     let separate_cursor = connection.supports_cursor()
-        && match kind {
-            SessionKind::Extend => feedback || cursor_override.as_deref() == Some("1".as_ref()),
-            SessionKind::Mirror => connection.supports_input(),
-        }
+        && (connection.supports_desktop_cursor()
+            || match kind {
+                SessionKind::Extend => feedback || cursor_override.as_deref() == Some("1".as_ref()),
+                SessionKind::Mirror => connection.supports_input(),
+            })
         && super::cursor::available().await;
     // Diagnostic overrides can hold feedback constant in regular-GOP trials.
     // The native backend independently falls back if readback fails.
@@ -626,13 +627,6 @@ impl CompletedWrites {
         }
         self
     }
-}
-
-async fn finish_control(stream: &mut SendStream, final_message: &Control) -> SessionResult {
-    timeout(CONTROL_TIMEOUT, write_control(stream, final_message)).await??;
-    stream.finish()?;
-    let _ = timeout(CONTROL_TIMEOUT, stream.stopped()).await;
-    Ok(())
 }
 
 fn check_start(

@@ -193,7 +193,7 @@ async fn run(
             OperatingSystem::IpadOs => MachinePlatform::IpadOs,
         },
         protocol_version: VERSION,
-        can_host: os == OperatingSystem::Mac,
+        can_host: super::hosting::available(),
         can_receive: cfg!(any(target_os = "macos", target_arch = "x86_64")),
     };
     let mut endpoint = PresenceEndpoint::bind((Ipv4Addr::UNSPECIFIED, 0).into(), identity, local)?;

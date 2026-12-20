@@ -8,7 +8,6 @@ mod host;
 mod input;
 #[cfg(target_os = "macos")]
 mod lifecycle_check;
-#[cfg(target_os = "macos")]
 mod listener;
 mod receive;
 #[cfg(target_os = "macos")]
@@ -18,15 +17,15 @@ mod transport_probe;
 mod trial_trace;
 #[cfg(target_os = "macos")]
 mod window;
+#[cfg(any(windows, test))]
+mod windows_host;
 #[cfg(target_os = "macos")]
 pub(crate) use window::receiver_overlay_preview;
 
 #[cfg(target_os = "macos")]
 use display_platform_macos::stream::capture_access_available;
-#[cfg(target_os = "macos")]
 use display_protocol::SessionStatistics;
 use display_protocol::{DisplayMode, SessionKind};
-#[cfg(target_os = "macos")]
 use display_receiver::wait_for_stop;
 pub(crate) use display_receiver::{ReceiverProgress, Request, SessionResult};
 #[cfg(target_os = "macos")]
@@ -40,7 +39,6 @@ use tokio::{runtime::Builder, sync::watch};
 
 #[cfg(target_os = "macos")]
 use self::receive::{PaintMetrics, ViewSender};
-#[cfg(target_os = "macos")]
 use std::sync::Arc;
 
 pub(crate) use display_protocol::DISPLAY_PORT;
@@ -114,7 +112,6 @@ fn loopback(args: &[OsString]) -> SessionResult {
     window::run(request, true, loopback_worker(request))
 }
 
-#[cfg(target_os = "macos")]
 #[derive(Clone)]
 pub(crate) enum HostProgress {
     Waiting,
@@ -122,6 +119,7 @@ pub(crate) enum HostProgress {
     Active {
         kind: SessionKind,
         mode: DisplayMode,
+        #[cfg(target_os = "macos")]
         display_id: u32,
         link: &'static str,
         statistics: Arc<SessionStatistics>,
@@ -146,7 +144,6 @@ pub(crate) fn open_local_host(
     )
 }
 
-#[cfg(target_os = "macos")]
 pub(crate) fn open_paired_host(
     label: &str,
     expected: [u8; 32],
@@ -155,12 +152,22 @@ pub(crate) fn open_paired_host(
     scale: Option<u32>,
     progress: watch::Sender<HostProgress>,
     authorization: watch::Receiver<bool>,
-) -> SessionResult<(window::Completion, watch::Sender<bool>)> {
+) -> SessionResult<(
+    tokio::sync::oneshot::Receiver<SessionResult>,
+    watch::Sender<bool>,
+)> {
     if scale.is_some() && (request.kind != SessionKind::Extend || !matches!(scale, Some(1 | 2))) {
         return Err("Only extended displays support a desktop scale of 1× or 2×.".into());
     }
+    #[cfg(target_os = "macos")]
     if !capture_access_available() {
         return Err(CAPTURE_ACCESS_ERROR.into());
+    }
+    #[cfg(windows)]
+    if request.kind != SessionKind::Mirror
+        || !display_core::config::supports_desktop_mode(request.mode)
+    {
+        return Err("Windows hosting requires a supported mirror mode.".into());
     }
     let identity = Arc::new(display_pairing::load_identity()?);
     let trusted = display_pairing::load_trusted_peer(label)?;
@@ -172,6 +179,9 @@ pub(crate) fn open_paired_host(
     let route = *addresses
         .first()
         .ok_or("This display is no longer available.")?;
+    #[cfg(windows)]
+    drop(authorization);
+    #[cfg(target_os = "macos")]
     let input = input::Authorization {
         label: label.to_owned(),
         pin: expected,
@@ -183,6 +193,9 @@ pub(crate) fn open_paired_host(
     };
 
     // Preserve the media capabilities of the existing mode-specific listeners.
+    #[cfg(windows)]
+    let policy = MediaPolicy::Legacy;
+    #[cfg(target_os = "macos")]
     let policy = match std::env::var("LOCAL_DISPLAY_INDEPENDENT_CURSOR").as_deref() {
         Err(std::env::VarError::NotPresent)
             if request.kind == SessionKind::Extend
@@ -205,7 +218,7 @@ pub(crate) fn open_paired_host(
     let (stop, mut cancel) = watch::channel(false);
     let (finished, completion) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
-        .name("local-display-mac-host".into())
+        .name("local-display-host".into())
         .spawn(move || {
             let result = runtime().map_err(Into::into).and_then(|runtime| {
                 runtime.block_on(async {
@@ -213,7 +226,10 @@ pub(crate) fn open_paired_host(
                         (Ipv4Addr::UNSPECIFIED, 0).into(),
                         &identity,
                         Availability {
+                            #[cfg(target_os = "macos")]
                             platform: MachinePlatform::Mac,
+                            #[cfg(windows)]
+                            platform: MachinePlatform::Windows,
                             protocol_version: display_protocol::VERSION,
                             can_host: true,
                             can_receive: true,
@@ -230,7 +246,11 @@ pub(crate) fn open_paired_host(
                     match reply {
                         OfferReply::Accepted => {
                             progress.send_replace(HostProgress::Starting);
-                            host::serve_with_mode(reservation.receiver(), cancel, request.kind, request.mode, scale, &progress, &input).await
+                            #[cfg(target_os = "macos")]
+                            let result = host::serve_with_mode(reservation.receiver(), cancel, request.kind, request.mode, scale, &progress, &input).await;
+                            #[cfg(windows)]
+                            let result = windows_host::serve(reservation.receiver(), cancel, request, &progress).await;
+                            result
                         }
                         OfferReply::Declined => Err("The other computer declined this display request.".into()),
                         OfferReply::Busy => Err("The other computer is busy. Finish its current activity and try again.".into()),
@@ -528,7 +548,11 @@ fn receiver_endpoint_for(
         SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
         SocketAddr::V6(_) => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
     };
-    Ok(PairedEndpoint::bind(local, &identity, trusted)?)
+    #[cfg(windows)]
+    let endpoint = PairedEndpoint::bind_desktop_cursor(local, &identity, trusted)?;
+    #[cfg(target_os = "macos")]
+    let endpoint = PairedEndpoint::bind(local, &identity, trusted)?;
+    Ok(endpoint)
 }
 
 #[cfg(target_os = "windows")]
@@ -726,4 +750,17 @@ mod tests {
                 .contains("CaptureUnavailable")
         );
     }
+}
+
+async fn finish_control(
+    stream: &mut display_transport::SendStream,
+    final_message: &display_protocol::Control,
+) -> SessionResult {
+    use display_protocol::write_control;
+    use display_receiver::statistics::CONTROL_TIMEOUT;
+    use tokio::time::timeout;
+    timeout(CONTROL_TIMEOUT, write_control(stream, final_message)).await??;
+    stream.finish()?;
+    let _ = timeout(CONTROL_TIMEOUT, stream.stopped()).await;
+    Ok(())
 }

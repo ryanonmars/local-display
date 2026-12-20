@@ -68,6 +68,7 @@ impl Desktop {
             })
             .unwrap_or_else(|| device.name.clone());
         let info = match current {
+            Some(_) if cfg!(windows) => "Restarting briefly pauses mirroring.",
             Some(_) => "Restarting briefly disconnects the display. Move open windows first.",
             None if plan.kind == SessionKind::Mirror => {
                 "Fits the main display without changing its resolution."
@@ -168,6 +169,9 @@ impl Desktop {
                 design::segments(p).children(
                     [SessionKind::Extend, SessionKind::Mirror]
                         .into_iter()
+                        .filter(|kind| {
+                            !cfg!(windows) || self.preview.is_some() || *kind == SessionKind::Mirror
+                        })
                         .enumerate()
                         .map(|(i, kind)| {
                             let selected = kind == choice.kind;

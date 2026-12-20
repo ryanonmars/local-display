@@ -167,7 +167,9 @@ impl Desktop {
                     )),
             )
             .child(general)
-            .child(display)
+            .when(self.hosting().is_some() || self.preview.is_some(), |page| {
+                page.child(display)
+            })
             .child(settings_group("Privacy & security", privacy, p));
         #[cfg(target_os = "macos")]
         let settings = settings.children(self.software_updates(p, cx));

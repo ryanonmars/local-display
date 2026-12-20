@@ -4,6 +4,7 @@
 //! messages and decoder output while waiting for packets. Window closure is a local stop.
 
 pub mod benchmark;
+mod cursor;
 mod decoder;
 mod diagnostics;
 mod renderer;
@@ -98,6 +99,7 @@ pub struct PresentationTrace {
 pub struct Receiver {
     last_frame: Option<Frame>,
     decoder: Decoder,
+    cursor: Option<cursor::Cursor>,
     renderer: Renderer,
     window: NativeWindow,
     _runtime: MediaRuntime,
@@ -156,6 +158,7 @@ impl Receiver {
         let mut receiver = Self {
             last_frame: None,
             decoder,
+            cursor: None,
             renderer,
             window,
             _runtime: runtime,
@@ -176,6 +179,33 @@ impl Receiver {
         self.detailed_timing = enabled;
         self.decoder.set_detailed_timing(enabled);
         self.renderer.set_detailed_timing(enabled);
+    }
+
+    /// A premultiplied RGBA image with logical size and hotspot in display fractions.
+    pub fn set_cursor_shape(
+        &mut self,
+        size: (u16, u16),
+        geometry: [f32; 4],
+        rgba: Vec<u8>,
+    ) -> Result<(), ReceiverError> {
+        if self.cursor.is_none() {
+            self.cursor = Some(cursor::Cursor::new(
+                self.window.hwnd(),
+                &self.renderer.device,
+            )?);
+        }
+        if let Some(cursor) = &mut self.cursor {
+            cursor.upload(&self.renderer.device, size, geometry, rgba)?;
+        }
+        Ok(())
+    }
+
+    /// Normalized hotspot in 0..=65535, or None to hide the remote cursor.
+    pub fn place_cursor(&mut self, position: Option<(u16, u16)>) -> Result<(), ReceiverError> {
+        if let Some(cursor) = &mut self.cursor {
+            cursor.place(self.renderer.video_rect(), position)?;
+        }
+        Ok(())
     }
 
     /// Dispatch native messages and return false after the receiver window closes.

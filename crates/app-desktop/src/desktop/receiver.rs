@@ -27,7 +27,6 @@ fn next_preset<T: Copy + PartialEq>(current: T, choices: &[T]) -> T {
 
 #[derive(Clone, Debug)]
 pub(super) enum PeerSession {
-    #[cfg(target_os = "macos")]
     Waiting,
     Connecting,
     Connected {
@@ -504,7 +503,7 @@ impl Render for ReceiverControl {
             );
             panel = panel
                 .child(div().text_sm().child(self.target.as_ref().map_or_else(
-                    || "Choose a paired Mac in Displays, or connect by address.".into(),
+                    || "Choose a paired computer in Displays, or connect by address.".into(),
                     |name| format!("Selected host: {name}"),
                 )))
                 .child(
@@ -571,7 +570,7 @@ impl Render for ReceiverControl {
                             div()
                                 .text_sm()
                                 .text_color(palette.muted)
-                                .child("Pair with a nearby Mac to receive a display.")
+                                .child("Pair with a nearby computer to receive a display.")
                         } else {
                             trust_buttons
                         })

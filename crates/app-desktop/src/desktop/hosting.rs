@@ -1,20 +1,38 @@
+use super::{PairedDevice, Pin, receiver::PeerSession};
+#[cfg(target_os = "macos")]
 use super::{
-    PairedDevice, Palette, Pin,
+    Palette,
     design::{self, Button},
     permission::{Access, Onboarding, Preferences},
-    receiver::PeerSession,
 };
 use crate::session::HostProgress;
 use display_core::display::{Choice, Receiver};
+#[cfg(target_os = "macos")]
 use display_platform_macos::{
     input,
     permissions::{load_host_onboarding, open_screen_recording_settings, save_host_onboarding},
     stream::{capture_access_available, request_capture_access},
 };
-use display_protocol::{DisplayMode, SessionKind};
-use gpui::{Context, Render, Window, div, prelude::*};
+#[cfg(target_os = "macos")]
+use display_protocol::DisplayMode;
+use display_protocol::SessionKind;
+use gpui::{Context, Window};
+#[cfg(target_os = "macos")]
+use gpui::{Render, div, prelude::*};
 use std::{collections::BTreeMap, net::SocketAddr};
 use tokio::sync::watch;
+
+pub(super) fn available() -> bool {
+    #[cfg(windows)]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(display_platform_windows::host::available)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+}
 
 pub(super) struct RemoteReceiver {
     pub pin: [u8; 32],
@@ -68,6 +86,7 @@ impl HostedDisplay {
         self.receiver = None;
     }
 
+    #[cfg(target_os = "macos")]
     fn captured(&self) -> Option<(SessionKind, DisplayMode, u32)> {
         match self.progress {
             HostProgress::Active {
@@ -80,11 +99,14 @@ impl HostedDisplay {
         }
     }
 
-    fn active(&self) -> Option<(SessionKind, DisplayMode, u32)> {
+    fn active(&self) -> Option<SessionKind> {
         if *self.stop.borrow() {
             return None;
         }
-        self.captured()
+        match self.progress {
+            HostProgress::Active { kind, .. } => Some(kind),
+            _ => None,
+        }
     }
 }
 
@@ -101,20 +123,27 @@ fn current_session(
 }
 
 pub(super) struct Hosting {
+    #[cfg(target_os = "macos")]
     onboarding: Onboarding,
     sessions: Sessions,
     failures: BTreeMap<Pin, String>,
+    #[cfg(target_os = "macos")]
     pub(super) accessibility: bool,
+    #[cfg(target_os = "macos")]
     pending_receiver: Option<RemoteReceiver>,
+    #[cfg(target_os = "macos")]
     notice: Option<String>,
     generation: u64,
+    #[cfg(target_os = "macos")]
     theme: display_core::config::Appearance,
+    #[cfg(target_os = "macos")]
     local_mode: DisplayMode,
 }
 
 impl Hosting {
-    pub(super) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        cx.observe_window_activation(window, |view, window, cx| {
+    pub(super) fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+        #[cfg(target_os = "macos")]
+        cx.observe_window_activation(_window, |view, window, cx| {
             if window.is_window_active() {
                 view.check(cx);
             }
@@ -128,16 +157,23 @@ impl Hosting {
         })
         .detach();
 
+        #[cfg(target_os = "macos")]
         let prefs = Preferences::from_bits(load_host_onboarding());
         Self {
+            #[cfg(target_os = "macos")]
             onboarding: Onboarding::new(prefs, capture_access_available()),
             sessions: BTreeMap::new(),
             failures: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
             accessibility: input::available(),
+            #[cfg(target_os = "macos")]
             pending_receiver: None,
+            #[cfg(target_os = "macos")]
             notice: None,
             generation: 0,
+            #[cfg(target_os = "macos")]
             theme: Default::default(),
+            #[cfg(target_os = "macos")]
             local_mode: display_core::config::Config::new("Local Display")
                 .expect("valid name")
                 .default_mode,
@@ -150,9 +186,17 @@ impl Hosting {
         }
         let kind = receiver.choice.kind;
         self.failures.remove(&receiver.pin);
+        #[cfg(target_os = "macos")]
         self.choose(kind, Some(receiver), cx);
+        #[cfg(windows)]
+        if kind == SessionKind::Mirror {
+            self.start_session(kind, Some(receiver), cx);
+        }
     }
+}
 
+#[cfg(target_os = "macos")]
+impl Hosting {
     pub(super) fn choose_local(&mut self, kind: SessionKind, cx: &mut Context<Self>) {
         if !self.busy() {
             self.choose(kind, None, cx);
@@ -269,7 +313,9 @@ impl Hosting {
         self.clear_pending();
         self.start_session(kind, receiver, cx);
     }
+}
 
+impl Hosting {
     fn start_session(
         &mut self,
         kind: SessionKind,
@@ -279,9 +325,10 @@ impl Hosting {
         let key = receiver.as_ref().map(|peer| peer.pin);
         let (send, mut progress) = watch::channel(HostProgress::Waiting);
         let (input, authorization) = watch::channel(
-            receiver
-                .as_ref()
-                .is_some_and(|peer| display_pairing::remote_input_allowed(&peer.label, peer.pin)),
+            cfg!(target_os = "macos")
+                && receiver.as_ref().is_some_and(|peer| {
+                    display_pairing::remote_input_allowed(&peer.label, peer.pin)
+                }),
         );
         let session = match &receiver {
             Some(peer) => {
@@ -299,6 +346,7 @@ impl Hosting {
                     authorization,
                 )
             }
+            #[cfg(target_os = "macos")]
             None => crate::session::open_local_host(
                 cx,
                 crate::session::Request {
@@ -307,6 +355,8 @@ impl Hosting {
                 },
                 send,
             ),
+            #[cfg(windows)]
+            None => return,
         };
         let (completion, stop) = match session {
             Ok(session) => session,
@@ -347,6 +397,7 @@ impl Hosting {
                         {
                             peer.remember();
                         }
+                        #[cfg(target_os = "macos")]
                         if session
                             .input
                             .as_ref()
@@ -391,7 +442,10 @@ impl Hosting {
                     }
                     _ => {}
                 }
+                #[cfg(target_os = "macos")]
                 view.check(cx);
+                #[cfg(windows)]
+                cx.notify();
             });
         })
         .detach();
@@ -402,11 +456,15 @@ impl Hosting {
         if let Some(pin) = key {
             self.failures.insert(pin, error);
         } else {
-            self.notice = Some(error);
+            #[cfg(target_os = "macos")]
+            {
+                self.notice = Some(error);
+            }
         }
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Hosting {
     pub(super) fn show_session(&self) -> bool {
         self.sessions.contains_key(&None) || self.permission_pending() || self.notice.is_some()
@@ -435,12 +493,15 @@ impl Hosting {
     pub(super) fn open_settings(&mut self, cx: &mut Context<Self>) {
         self.settings(cx);
     }
+}
 
+impl Hosting {
     pub(super) fn forget_receiver(&mut self, pin: Pin, cx: &mut Context<Self>) {
         if let Some(session) = self.sessions.get_mut(&Some(pin)) {
             session.forget();
         }
         self.failures.remove(&pin);
+        #[cfg(target_os = "macos")]
         if self
             .pending_receiver
             .as_ref()
@@ -451,6 +512,7 @@ impl Hosting {
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn set_remote_input(&self, pin: Pin, allowed: bool) {
         if let Some(grant) = self
             .sessions
@@ -465,6 +527,7 @@ impl Hosting {
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn request_input_access(&mut self, cx: &mut Context<Self>) {
         self.accessibility = input::available() || input::request_access();
         cx.notify();
@@ -514,6 +577,7 @@ impl Hosting {
             }
         }
         self.failures.retain(|pin, _| trusted.contains_key(pin));
+        #[cfg(target_os = "macos")]
         if self
             .pending_receiver
             .as_ref()
@@ -533,22 +597,31 @@ impl Hosting {
     }
 
     pub(super) fn permission_pending(&self) -> bool {
-        self.onboarding.prefs.pending.is_some()
+        #[cfg(target_os = "macos")]
+        {
+            self.onboarding.prefs.pending.is_some()
+        }
+        #[cfg(windows)]
+        {
+            false
+        }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn active_extensions(&self) -> impl Iterator<Item = (u32, Pin)> + '_ {
         self.sessions.iter().filter_map(|(&pin, session)| {
-            let (kind, _, id) = session.active()?;
+            let (kind, _, id) = session.captured().filter(|_| !*session.stop.borrow())?;
             (kind == SessionKind::Extend).then_some((id, pin?))
         })
     }
 
     pub(super) fn active_mirror(&self) -> Option<Pin> {
-        self.sessions.iter().find_map(|(&pin, session)| {
-            (session.active()?.0 == SessionKind::Mirror).then_some(pin?)
-        })
+        self.sessions
+            .iter()
+            .find_map(|(&pin, session)| (session.active()? == SessionKind::Mirror).then_some(pin?))
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn captured_displays(
         &self,
     ) -> impl Iterator<Item = (SessionKind, DisplayMode, u32)> + '_ {
@@ -635,6 +708,7 @@ impl Hosting {
     }
 }
 
+#[cfg(target_os = "macos")]
 impl Render for Hosting {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Palette::new(self.theme, window.appearance());

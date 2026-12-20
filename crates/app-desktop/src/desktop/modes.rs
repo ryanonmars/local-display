@@ -34,7 +34,6 @@ pub(super) fn save(pin: Option<Pin>, choice: Choice) -> io::Result<()> {
     choice.save(&path)
 }
 
-#[cfg(target_os = "macos")]
 pub(super) fn forget(pin: Pin) -> io::Result<()> {
     Choice::forget(&path(Some(pin))?)
 }
@@ -44,6 +43,13 @@ pub(super) struct Editor {
     pub receiver: Receiver,
     pub draft: Choice,
     pub active: Option<Choice>,
+}
+
+fn supported_choice(mut choice: Choice, live: bool) -> Choice {
+    if live && cfg!(windows) {
+        choice.kind = display_protocol::SessionKind::Mirror;
+    }
+    choice
 }
 
 impl Editor {
@@ -61,6 +67,7 @@ impl Editor {
             refresh_millihertz: config.default_mode.refresh_millihertz,
             scaling: Scaling::Automatic,
         });
+        let defaults = supported_choice(defaults, live);
         Self {
             defaults,
             draft: defaults,
@@ -82,7 +89,8 @@ impl Editor {
         } else {
             None
         };
-        self.draft = saved.unwrap_or(self.defaults).for_receiver(self.receiver);
+        self.draft =
+            supported_choice(saved.unwrap_or(self.defaults), live).for_receiver(self.receiver);
     }
 }
 
@@ -108,7 +116,6 @@ impl Desktop {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     pub(super) fn open_display_settings(&mut self, pin: Pin, cx: &mut Context<Self>) {
         let Some(host) = self.hosting() else { return };
         let Some(peer) = host.read(cx).displayed(pin) else {
@@ -122,11 +129,9 @@ impl Desktop {
     }
 
     pub(super) fn display_settings_active(&self, pin: Pin, cx: &Context<Self>) -> bool {
-        #[cfg(target_os = "macos")]
         if let Some(peer) = self.hosting().and_then(|host| host.read(cx).displayed(pin)) {
             return Some(peer.choice) == self.modes.active;
         }
-        let _ = (pin, cx);
         false
     }
 
@@ -139,7 +144,6 @@ impl Desktop {
             if !self.display_settings_active(pin, cx) {
                 return;
             }
-            #[cfg(target_os = "macos")]
             if let Some(host) = self.hosting() {
                 host.update(cx, |host, cx| {
                     host.reconfigure(pin, choice, self.modes.defaults, cx)
@@ -149,6 +153,41 @@ impl Desktop {
             cx.notify();
         } else {
             self.connect(pin, cx);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use display_protocol::SessionKind;
+
+    #[test]
+    fn outbound_preferences_preserve_video_settings_and_respect_host_capabilities() {
+        let saved = Choice {
+            kind: SessionKind::Extend,
+            resolution: Some((1920, 1080)),
+            refresh_millihertz: 60_000,
+            scaling: Scaling::Automatic,
+        };
+        assert_eq!(supported_choice(saved, false), saved);
+        #[cfg(target_os = "macos")]
+        assert_eq!(supported_choice(saved, true), saved);
+        #[cfg(windows)]
+        {
+            let live = supported_choice(saved, true);
+            assert_eq!(
+                live,
+                Choice {
+                    kind: SessionKind::Mirror,
+                    ..saved
+                }
+            );
+            let desktop = Receiver {
+                target: Target::Desktop,
+                panel: None,
+            };
+            assert!(desktop.resolve(live).workspace.is_none());
         }
     }
 }
