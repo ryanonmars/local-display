@@ -6,6 +6,24 @@ IMPORTANT: This file was signed by Sparkle. Any modifications to this file requi
     <channel>
         <title>Local Display</title>
         <item>
+            <title>0.1.2</title>
+            <pubDate>Fri, 18 Dec 2026 22:36:53 -0500</pubDate>
+            <sparkle:version>5</sparkle:version>
+            <sparkle:shortVersionString>0.1.2</sparkle:shortVersionString>
+            <sparkle:minimumSystemVersion>12.3</sparkle:minimumSystemVersion>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <description sparkle:format="markdown"><![CDATA[Local Display 0.1.2 adds simultaneous extended displays on Apple Silicon Macs.
+
+- Connect multiple trusted receivers over Wi-Fi or IP-capable wired connections. Each receiver has its own display settings, statistics, and disconnect control.
+- See all screens in Arrangement and drag each extended display independently. Saved positions return as the required displays reconnect.
+- Remote input remains authorized per device. Disconnecting one receiver leaves the other sessions running.
+
+Use the DMG to install Local Display on an Apple Silicon Mac. Existing compatible iPhone and iPad TestFlight builds can receive from this release. Keep Local Display open on each receiver while it is in use.
+
+]]></description>
+            <enclosure url="https://github.com/ryanonmars/local-display/releases/download/v0.1.2/local-display-v0.1.2-macos-arm64.zip" length="8795959" type="application/octet-stream" sparkle:edSignature="4b7rlUa05DcBdSjmKJLqQtcfBhlladJUSBqKhXHIR6JFoApCEsSOKrw/vv/gOs8aGAgqmnkN/BRcYka95tvaDQ=="/>
+        </item>
+        <item>
             <title>0.1.1</title>
             <pubDate>Thu, 17 Dec 2026 20:09:44 -0500</pubDate>
             <sparkle:version>4</sparkle:version>
@@ -43,6 +61,6 @@ Remote input is off by default. Permission lasts across sessions for that device
     </channel>
 </rss>
 <!-- sparkle-signatures:
-edSignature: 0YVKhQ13/Kx1+zIC02mDIZgQN2IUiYZJGuPjrjlRfSfecjiuuFkPsd5xEtekfuJyK+Mwo6c2Malm+BBJ0HbgCQ==
-length: 3427
+edSignature: 7w7O7HGtqtQV9kJVDB2k+IoXB3s+vXv+UyrE6G7VcQ2hw19EO29CXTC2tUBOp6APKL3TmCTHEFzKIO/oD9gaCQ==
+length: 4907
 -->
